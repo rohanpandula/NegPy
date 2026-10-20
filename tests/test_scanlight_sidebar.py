@@ -2640,6 +2640,6 @@ def test_fine_nudge_buttons_follow_on_screen_direction():
     w = _sidebar()
     buttons = {b.text(): b for b in w.findChildren(QPushButton) if b.text().endswith(" mm")}
     buttons["+1 mm"].click()
-    w.controller.capture_transport.assert_called_with("nudge -1.0", ANY)
+    w.controller.capture_transport.assert_called_with("nudge 1.0", ANY)
     buttons["-0.1 mm"].click()
-    w.controller.capture_transport.assert_called_with("nudge 0.1", ANY)
+    w.controller.capture_transport.assert_called_with("nudge -0.1", ANY)

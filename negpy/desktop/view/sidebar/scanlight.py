@@ -560,10 +560,9 @@ class ScanlightSidebar(QWidget):
 
         fine = QHBoxLayout()
         fine.addWidget(hint_label(tr("Fine position"), tr("Nudge the carriage without changing the frame")), 1)
-        # The Dock's millimetre axis runs opposite to the on-screen −/+ order.
-        for shown, delta in ((-1.0, 1.0), (-0.1, 0.1), (0.1, -0.1), (1.0, -1.0)):
-            button = QPushButton(tr("{delta} mm", delta=f"{shown:+g}"))
-            button.setToolTip(tr("Nudge the carriage {delta} mm", delta=f"{shown:+g}"))
+        for delta in (-1.0, -0.1, 0.1, 1.0):
+            button = QPushButton(tr("{delta} mm", delta=f"{delta:+g}"))
+            button.setToolTip(tr("Nudge the carriage {delta} mm", delta=f"{delta:+g}"))
             button.clicked.connect(partial(self._on_transport, f"nudge {delta}"))
             fine.addWidget(button)
         foot.addLayout(fine)
