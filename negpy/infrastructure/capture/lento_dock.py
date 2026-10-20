@@ -234,6 +234,7 @@ class LentoDock:
         self._motion(f"FRAME GOTO {int(index)}")
 
     def position_mm(self) -> float:
+        """Carriage offset from the current frame baseline, in millimetres."""
         with self._lock:
             if self._closed:
                 return 0.0
@@ -246,8 +247,8 @@ class LentoDock:
         match = re.search(r"mm=(-?[\d.]+)", line)
         return float(match.group(1)) if match else 0.0
 
-    def move_to_mm(self, mm: float) -> None:
-        """Absolute carriage move. Small values are fine positioning."""
+    def move_mm(self, delta: float) -> None:
+        """Relative carriage move. ``MOVEBL`` takes a distance, not a position."""
         self.off()
         with self._lock:
             if self._closed:
@@ -256,14 +257,14 @@ class LentoDock:
                 self._serial.reset_input_buffer()
             except Exception:
                 pass
-            self._serial.write(f"MOVEBL {max(0.0, mm):.2f} 2000\r\n".encode())
+            self._serial.write(f"MOVEBL {delta:.2f} 2000\r\n".encode())
             reply = self._wait_for(("OK", "ERR"), 90.0)
         if reply != "OK":
-            raise RuntimeError(f"Lento Dock rejected move to {mm:.2f} mm")
+            raise RuntimeError(f"Lento Dock rejected a {delta:.2f} mm move")
         self._wait_ready()
 
     def nudge_mm(self, delta: float) -> None:
-        self.move_to_mm(self.position_mm() + delta)
+        self.move_mm(delta)
 
     def frame_position(self) -> tuple[int, int]:
         """Current frame index / total, as the Dock reports it (-1 = before first)."""
