@@ -12,6 +12,8 @@
   [![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/JySNzUWgwy)
 </div>
 
+> **Fork note:** this local fork adds first-class **Lento Dock** support (RGB copy-stand light, frame stepping/jump, insert/eject, auto-advance). Upstream is [marcinz606/NegPy](https://github.com/marcinz606/NegPy).
+
 NegPy turns scans of film negatives and slides into finished pictures. I wrote it because I wanted a tool made for film scans that does more than invert them. It models film and photographic paper, and adds the conveniences of a lab scanner. It is written in Python and runs on Linux, macOS and Windows.
 
 ![NegPy main window](docs/media/0650.webp)

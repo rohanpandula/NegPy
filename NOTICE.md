@@ -51,3 +51,8 @@ traces of the Kodak VISION3 50D, 200T, 250D and 500T dye curves (H-1-5203,
 H-1-5207, H-1-5213, H-1-5219), resampled to 5 nm, under the same license. The
 Kodak consumer and VERITA 200D crosstalk estimates in crosstalk/ are fitted with
 it.
+
+
+The Lento Dock serial protocol in negpy/infrastructure/capture/lento_dock.py is
+ported from Inversa, Copyright (c) 2026 Rohan Pandula, GPL-3.0.
+https://github.com/rohanpandula/inversa

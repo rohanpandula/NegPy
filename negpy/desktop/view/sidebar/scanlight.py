@@ -20,12 +20,14 @@ from PyQt6.QtCore import QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction, QImage, QPixmap, QStandardItemModel
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
+    QComboBox,
     QHBoxLayout,
     QInputDialog,
     QListView,
     QMenu,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -540,6 +542,34 @@ class ScanlightSidebar(QWidget):
         )
         self.keep_light_btn.setChecked(self._settings.keep_light_on)
         self.keep_light_btn.setFixedWidth(ICON_BUTTON_WIDTH)
+        frames = QHBoxLayout()
+        self.frame_label = hint_label(tr("Frame —"), tr("Lento Dock frame position"))
+        frames.addWidget(self.frame_label, 1)
+        self.prev_btn = icon_button("fa5s.chevron-left", tr("Previous frame"))
+        self.next_btn = icon_button("fa5s.chevron-right", tr("Next frame"))
+        self.goto_spin = QSpinBox()
+        self.goto_spin.setRange(1, 99)
+        self.goto_spin.setToolTip(tr("Frame number to jump to"))
+        self.goto_btn = icon_button("fa5s.location-arrow", tr("Jump to the frame number"))
+        frames.addWidget(self.prev_btn)
+        frames.addWidget(self.next_btn)
+        frames.addWidget(self.goto_spin)
+        frames.addWidget(self.goto_btn)
+        foot.addLayout(frames)
+
+        transport = QHBoxLayout()
+        transport.addWidget(hint_label(tr("Lento Dock film"), ""), 1)
+        self.format_combo = QComboBox()
+        self.format_combo.addItems(["FULL", "HALF", "645", "6X6", "6X7", "6X9"])
+        self.format_combo.setToolTip(tr("Film format the transport steps for"))
+        transport.addWidget(self.format_combo)
+        self.insert_btn = icon_button("fa5s.arrow-right", tr("Insert film (clear the sensors first)"))
+        self.stop_btn = icon_button("fa5s.hand-paper", tr("Stop the film transport"))
+        self.eject_btn = icon_button("fa5s.arrow-left", tr("Eject the film"))
+        transport.addWidget(self.insert_btn)
+        transport.addWidget(self.stop_btn)
+        transport.addWidget(self.eject_btn)
+        foot.addLayout(transport)
         actions = QHBoxLayout()
         actions.addWidget(self.lv_btn, 1)
         actions.addWidget(self.retake_btn)
@@ -562,6 +592,13 @@ class ScanlightSidebar(QWidget):
         self.keep_light_btn.toggled.connect(self._on_keep_light_toggled)
         self.scan_btn.clicked.connect(self._on_scan)
         self.retake_btn.clicked.connect(self._on_retake)
+        self.insert_btn.clicked.connect(lambda: self._on_transport("insert"))
+        self.stop_btn.clicked.connect(lambda: self._on_transport("stop"))
+        self.eject_btn.clicked.connect(lambda: self._on_transport("eject"))
+        self.prev_btn.clicked.connect(lambda: self._on_transport("prev"))
+        self.next_btn.clicked.connect(lambda: self._on_transport("next"))
+        self.goto_btn.clicked.connect(lambda: self._on_transport(f"goto {self.goto_spin.value()}"))
+        self.format_combo.activated.connect(lambda _i: self._on_transport(f"format {self.format_combo.currentText()}"))
         self.preset_combo.activated.connect(self._on_preset_selected)
         self.capture_btn.currentChanged.connect(lambda _i: self._push_light())
         self.preset_save_btn.clicked.connect(self._on_preset_save)
@@ -584,6 +621,7 @@ class ScanlightSidebar(QWidget):
         self.controller.capture_focus_magnifier_unavailable.connect(self._on_magnifier_unavailable)
         self.controller.capture_finished.connect(self._on_finished)
         self.controller.capture_cancelled.connect(self._on_cancelled)
+        self.controller.capture_frame_status.connect(self._on_frame_status)
         self.controller.capture_error.connect(self._on_error)
         self.controller.capture_status.connect(self._on_status)
         self.controller.capture_live_view_started.connect(self._on_live_view_started)
@@ -642,6 +680,12 @@ class ScanlightSidebar(QWidget):
                 r, g, b = framing_levels(r, g, b, rgb_only=not self._light_has_white)
             self.controller.set_scanlight_color(r, g, b, 0, self._settings.port)
         self._update_settings_from_ui()
+
+    def _on_frame_status(self, text: str) -> None:
+        self.frame_label.setText(tr("Frame {position}", position=text))
+
+    def _on_transport(self, action: str) -> None:
+        self.controller.capture_transport(action, self._settings.port)
 
     def _on_light_off(self) -> None:
         self.controller.set_scanlight_color(0, 0, 0, 0, self._settings.port)

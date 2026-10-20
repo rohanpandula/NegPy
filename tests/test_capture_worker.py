@@ -23,11 +23,17 @@ class CancellingCamera:
 
 
 class FakeLight:
+    def __init__(self) -> None:
+        self.advance_calls = 0
+
     def set_color(self, **_channels) -> None:
         pass
 
     def off(self) -> None:
         pass
+
+    def advance(self) -> None:
+        self.advance_calls += 1
 
 
 class FailingControlCamera:
@@ -136,8 +142,9 @@ def test_single_capture_emits_one_file_and_no_triplet(tmp_path, monkeypatch):
             return path
 
     worker = CaptureWorker()
+    light = FakeLight()
     monkeypatch.setattr(worker, "_acquire_camera", lambda: Camera())
-    monkeypatch.setattr(worker, "_ensure_light", lambda _port: FakeLight())
+    monkeypatch.setattr(worker, "_ensure_light", lambda _port: light)
     finished = []
     worker.finished.connect(finished.append)
 
@@ -148,6 +155,27 @@ def test_single_capture_emits_one_file_and_no_triplet(tmp_path, monkeypatch):
     )
 
     assert finished == [[str(tmp_path / "Roll01_Frame002.ARW")]]
+    assert light.advance_calls == 1
+
+
+def test_retake_does_not_advance_the_dock(tmp_path, monkeypatch):
+    class Camera:
+        def capture(self, out_path: str, shutter=None, iso=None, aperture=None) -> str:
+            path = os.path.splitext(out_path)[0] + ".ARW"
+            with open(path, "wb") as raw:
+                raw.truncate(8 * 1024 * 1024)
+            return path
+
+    worker = CaptureWorker()
+    light = FakeLight()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: Camera())
+    monkeypatch.setattr(worker, "_ensure_light", lambda _port: light)
+    worker.run_capture(
+        CaptureRequest(
+            roll_name="Roll01", frame_number=2, output_folder=str(tmp_path), levels=(200, 180, 255), settle_s=0, single_capture=True, is_retake=True
+        )
+    )
+    assert light.advance_calls == 0
 
 
 @pytest.mark.parametrize("outcome", ["success", "error", "cancel"])

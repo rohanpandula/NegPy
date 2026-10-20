@@ -592,6 +592,9 @@ class AppController(QObject):
     scan_meter_requested = pyqtSignal(MeterRequest)
     scan_exposure_metered = pyqtSignal(object, int)  # per-channel exposures, the frame metered
     scan_meter_error = pyqtSignal(str)
+    capture_transport_requested = pyqtSignal(str, str)
+    capture_transport_done = pyqtSignal(str)
+    capture_frame_status = pyqtSignal(str)
     capture_light_requested = pyqtSignal(int, int, int, int, str)
     capture_requested = pyqtSignal(CaptureRequest)
     capture_light_set = pyqtSignal(int, int, int, int)
@@ -1105,6 +1108,9 @@ class AppController(QObject):
         self.scan_worker.exposure_metered.connect(self.scan_exposure_metered.emit)
         self.scan_worker.meter_error.connect(self.scan_meter_error.emit)
         self.capture_light_requested.connect(self.capture_worker.set_light)
+        self.capture_transport_requested.connect(self.capture_worker.transport)
+        self.capture_worker.transport_done.connect(self.capture_transport_done.emit)
+        self.capture_worker.frame_status.connect(self.capture_frame_status.emit)
         self.capture_requested.connect(self.capture_worker.run_capture)
         self.capture_worker.light_set.connect(self.capture_light_set.emit)
         self.capture_worker.progress.connect(self.capture_progress.emit)
@@ -6787,6 +6793,11 @@ class AppController(QObject):
         """Live light control (no capture): RGB for preview, or white (w) for focus."""
         self._ensure_capture_thread()
         self.capture_light_requested.emit(r, g, b, w, port)
+
+    def capture_transport(self, action: str, port: str = "") -> None:
+        """Insert/eject/stop film on a Lento Dock."""
+        self._ensure_capture_thread()
+        self.capture_transport_requested.emit(action, port)
 
     def start_capture(self, req: CaptureRequest) -> None:
         """Start a capture; the Scanlight sidebar tracks state via signals."""

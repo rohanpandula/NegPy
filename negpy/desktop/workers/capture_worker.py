@@ -8,6 +8,7 @@ from negpy.kernel.system.i18n import mark, tr
 
 import math
 import os
+from functools import partial
 import threading
 import time
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ from negpy.infrastructure.capture.gphoto import (
     list_cameras,
 )
 from negpy.infrastructure.capture.protocol import describe_hardware, has_ir_channel, has_white_channel
-from negpy.infrastructure.capture.scanlight import Scanlight
+from negpy.infrastructure.capture.factory import open_light
 from negpy.infrastructure.capture.settings import WhiteCaptureMode
 from negpy.kernel.system.logging import get_logger
 from negpy.services.capture.calibration import (
@@ -172,10 +173,12 @@ class CaptureWorker(QObject):
     presence_polled = pyqtSignal(bool, bool)  # a usable camera is on the bus, the Scanlight answers
     poll_status = pyqtSignal(dict)  # {usb_ok, usb_model, light_ok, light_detail}
     light_temp_polled = pyqtSignal(object)  # Scanlight LED temperature °C, or None (light-only, safe mid-scan)
+    transport_done = pyqtSignal(str)
+    frame_status = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
-        self._light: Optional[Scanlight] = None
+        self._light: Optional[object] = None
         self._light_port = ""
         self._idle_light = (0, 0, 0, 0)  # the last live-control color, put back after a sensor measurement
         self._cancel = threading.Event()
@@ -253,7 +256,7 @@ class CaptureWorker(QObject):
 
     # ----- light -----
 
-    def _ensure_light(self, port: str) -> Scanlight:
+    def _ensure_light(self, port: str) -> object:
         # Reuse the held connection only while it is the same port and still alive. An
         # unplugged Scanlight leaves a dead handle, and without the health check we would reuse
         # it and never re-detect the device after it is plugged back in.
@@ -265,9 +268,37 @@ class CaptureWorker(QObject):
             except Exception:
                 logger.exception("error closing previous Scanlight connection")
             self._light = None
-        self._light = Scanlight(port or None)
+        self._light = open_light(port or None)
         self._light_port = port
         return self._light
+
+    @pyqtSlot(str, str)
+    def transport(self, action: str, port: str) -> None:
+        """Film transport for a Dock: insert, eject, stop, advance."""
+        try:
+            light = self._ensure_light(port)
+            verb, _, argument = action.partition(" ")
+            if verb == "goto":
+                move = partial(light.goto_frame, int(argument))
+            elif verb == "next":
+                move = light.advance
+            elif verb == "prev":
+                move = light.prev
+            elif verb == "format":
+                move = partial(light.format, argument)
+            else:
+                move = getattr(light, verb, None)
+            if move is None:
+                raise RuntimeError(f"{type(light).__name__} has no {verb} transport")
+            self.status.emit(tr("Film transport: {action}…", action=verb.upper()))
+            move()
+            if hasattr(light, "frame_position"):
+                index, count = light.frame_position()
+                self.frame_status.emit(f"{index + 1} / {count}")
+            self.transport_done.emit(action)
+        except Exception as e:
+            logger.warning("transport %s failed: %s", action, e)
+            self.error.emit(tr("Film transport: {e}", e=e))
 
     @pyqtSlot(int, int, int, int, str)
     def set_light(self, r: int, g: int, b: int, w: int, port: str) -> None:
@@ -282,9 +313,24 @@ class CaptureWorker(QObject):
             # A missing Scanlight is a persistent condition the Light LED already shows, so keep
             # it out of the shared status line, where it would linger and go stale.
             if not ("auto-discover" in msg or "No serial ports" in msg):
-                self.error.emit(tr("Scanlight: {e}", e=e))
+                self.error.emit(tr("Light: {e}", e=e))
 
     # ----- capture -----
+
+    def _advance_transport(self, req: CaptureRequest, light=None) -> None:
+        """Roll the Dock to the next frame after a successful shot (not a retake)."""
+        light = light or self._light
+        if req.is_retake or light is None:
+            return
+        advance = getattr(light, "advance", None)
+        if advance is None:
+            return
+        self.status.emit(tr("Advancing film…"))
+        try:
+            advance()
+        except Exception as e:
+            # A failed advance must not discard RAW files that already landed.
+            self.status.emit(tr("Film advance failed: {error}", error=str(e)))
 
     @pyqtSlot(CaptureRequest)
     def run_capture(self, req: CaptureRequest) -> None:
@@ -311,6 +357,7 @@ class CaptureWorker(QObject):
                     shutter=(req.shutters[0] or None),
                     cancel=self._cancel,
                 )
+                self._advance_transport(req)
                 self.finished.emit([path])
                 return
 
@@ -369,6 +416,7 @@ class CaptureWorker(QObject):
                     settle_s=req.settle_s,
                     cancel=self._cancel,
                 )
+                self._advance_transport(req, light)
                 self.finished.emit(_with_ir([path]))
                 return
 
@@ -385,7 +433,9 @@ class CaptureWorker(QObject):
             )
             if req.single_capture:  # one narrowband exposure, imported as an ordinary single RAW
                 self.status.emit(tr("Capturing…"))
-                self.finished.emit(_with_ir([service.capture_rgb_single(settings, cancel=self._cancel)]))
+                path = service.capture_rgb_single(settings, cancel=self._cancel)
+                self._advance_transport(req, light)
+                self.finished.emit(_with_ir([path]))
                 return
 
             if tuple(req.channels) != ("R", "G", "B"):  # a subset of the visible exposures, each shot alone
@@ -409,6 +459,7 @@ class CaptureWorker(QObject):
                             cancel=self._cancel,
                         )
                     )
+                self._advance_transport(req, light)
                 self.finished.emit(_with_ir(paths))
                 return
 
@@ -426,6 +477,7 @@ class CaptureWorker(QObject):
                 on_channel=_on_channel,
             )
 
+            self._advance_transport(req, light)
             self.finished.emit(_with_ir(result.paths))
         except Exception as e:
             self._cleanup_partial_frame(req)  # keep the folder a clean multiple of 3 for NegPy's grouper
@@ -586,10 +638,17 @@ class CaptureWorker(QObject):
         except Exception:
             logger.exception("camera poll failed")
         try:
-            fw, hw = self._ensure_light(port).get_fw_version()
-            status["light_ok"], status["light_detail"] = True, f"{describe_hardware(hw)} (fw{fw})"
-            status["light_has_white"] = has_white_channel(hw)
-            status["light_has_ir"] = has_ir_channel(hw)
+            light = self._ensure_light(port)
+            fw, hw = light.get_fw_version()
+            if getattr(light, "model", ""):
+                status["light_ok"] = True
+                status["light_detail"] = f"Lento Dock {light.model}mm (fw {light.fw})"
+                status["light_has_white"] = True
+                status["light_has_ir"] = False
+            else:
+                status["light_ok"], status["light_detail"] = True, f"{describe_hardware(hw)} (fw{fw})"
+                status["light_has_white"] = has_white_channel(hw)
+                status["light_has_ir"] = has_ir_channel(hw)
         except Exception:
             pass
         self.poll_status.emit(status)

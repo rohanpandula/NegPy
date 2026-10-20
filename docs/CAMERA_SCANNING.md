@@ -45,6 +45,26 @@ shows the setup hint.
 
 Put the camera in **PC Remote** mode and plug it in over USB. NegPy detects it.
 
+### Lento Dock
+
+A Lento Dock is an RGB copy-stand panel with a motorised film transport. NegPy finds it as
+the light source when no Scanlight is attached (or when `NEGPY_DOCK_PORT=/dev/cu.usbserial-…`
+names it) and uses it for white-light, trichrome and IR-less capture. It has no temperature
+sensor and no infrared channel, so the temperature readout and IR controls stay off.
+
+Film transport sits on the scanning card: **◀ / ▶** step one frame, the number box plus
+**Jump** goes to an absolute frame, **Insert** feeds a strip (clear the sensors first),
+**Stop** halts the motor and **Eject** releases the strip. **Scan** advances one frame after a
+successful shot; **Retake** does not. The format combo sets the transport step (35 mm FULL/HALF,
+120 645–6X9). The counter reads the Dock's own position, so skipped frames stay
+visible. Motion is polled to a stop before the next shutter, because `FRAME
+NEXT` acknowledges while the carriage is still moving.
+
+Calibration is unchanged: **Calibrate on Film Base…** and **Meter** drive the Dock's R/G/B
+duties like they drive a Scanlight. Use **Single Capture** for white light; the Dock's
+continuous mode is kept lit for the exposure and the previous panel mode is restored after
+the capture.
+
 > On macOS the system camera daemon claims a free PTP camera and keeps it for minutes, so
 > NegPy claims the body as soon as the Camera Scanning panel sees it. While that panel is
 > open, Preview, Photos, Image Capture and other tethering software cannot use the camera.
