@@ -10,7 +10,7 @@ from dataclasses import replace
 from unittest.mock import ANY, MagicMock
 
 import pytest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QPushButton
 
 from negpy.desktop.view.sidebar.scanlight import _BUILTIN_PRESETS, ScanlightSidebar
 from negpy.infrastructure.capture.settings import ScanlightSettings, WhiteCaptureMode
@@ -2634,3 +2634,12 @@ def test_a_missed_poll_keeps_the_white_presets_offered():
     w._on_poll_status(_poll(usb_ok=True, usb_model="Canon") | {"light_has_white": True})
     w._on_poll_status(_poll(usb_ok=True, usb_model="Canon", light_ok=False) | {"light_has_white": True})
     assert not any(_white_rows_hidden(w))
+
+
+def test_fine_nudge_buttons_follow_on_screen_direction():
+    w = _sidebar()
+    buttons = {b.text(): b for b in w.findChildren(QPushButton) if b.text().endswith(" mm")}
+    buttons["+1 mm"].click()
+    w.controller.capture_transport.assert_called_with("nudge -1.0", ANY)
+    buttons["-0.1 mm"].click()
+    w.controller.capture_transport.assert_called_with("nudge 0.1", ANY)
