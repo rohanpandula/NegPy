@@ -58,7 +58,8 @@ Film transport sits on the scanning card: **◀ / ▶** step one frame, the numb
 successful shot; **Retake** does not. The format combo sets the transport step (35 mm FULL/HALF,
 120 645–6X9). **Fine position** buttons nudge the carriage 0.1 or 1 mm without
 changing the frame number. The counter reads the Dock's own position, so skipped
-frames stay visible. Motion is polled to a stop before the next shutter, because `FRAME
+frames stay visible. NegPy disables the Dock's auto-align and start calibration
+so a triplet cannot drift between channels; use the fine nudge buttons instead. Motion is polled to a stop before the next shutter, because `FRAME
 NEXT` acknowledges while the carriage is still moving.
 
 Calibration is unchanged: **Calibrate on Film Base…** and **Meter** drive the Dock's R/G/B

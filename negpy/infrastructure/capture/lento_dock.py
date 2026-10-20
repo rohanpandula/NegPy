@@ -82,6 +82,8 @@ class LentoDock:
         self._format = "FULL"
         self._pitch = 38.0
         self._frame_index = 0
+        self._lit = False
+        self._dark = True
         self._readline(3.0)  # boot banner
         try:
             self._serial.reset_input_buffer()
@@ -97,8 +99,24 @@ class LentoDock:
                 self.fw = value
             elif key == "model":
                 self.model = value
+        # Auto-align and auto-calibration move the carriage mid-exposure; fixed
+        # pitch plus the fine nudge buttons keeps a triplet on one frame.
+        for setting in ("autoalign 0", "startcal 0"):
+            self._serial.write(f"FILMCFG {setting}\r\n".encode())
+            self._wait_for(("FILMCFG ",), 1.5)
         self._serial.write(b"CONTHOLD 1\r\n")
         self._wait_for(("OK", "ERR"), 1.0)
+        self._serial.write(b"EXPMODE CONT\r\n")
+        self._wait_for(("OK", "ERR", "EXPMODE="), 1.5)
+        self._serial.write(b"CONT 1 100\r\n")
+        self._wait_for(("OK", "ERR"), 1.0)
+        self._on = True
+        self._lit = True
+        self._dark = False
+        # CONT 1 makes the Dock nudge the carriage once; let it land before the
+        # first channel so frame 1 is not smeared.
+        time.sleep(2.5)
+        self._wait_ready()
         self._hold_thread = threading.Thread(target=self._hold_loop, name="dock-hold", daemon=True)
         self._hold_thread.start()
 
@@ -167,19 +185,22 @@ class LentoDock:
                 self._request("EXPMODE CONT")
                 self._request(f"CONTDELAY {LIGHT_DELAY_MS}")
                 self._request("CONTHOLD 1")
-                self._request(f"CONTRGB {duty[0]} {duty[1]} {duty[2]}")
-                self._request(f"CONT 1 {self._level}")
                 self._on = True
-            else:
-                self._request(f"CONTRGB {duty[0]} {duty[1]} {duty[2]}")
+            self._request(f"CONTRGB {duty[0]} {duty[1]} {duty[2]}")
+            if not self._lit:
+                self._request(f"CONT 1 {self._level}")
+                self._lit = True
+            self._dark = False
 
     def off(self) -> None:
+        # Keep the CONT program armed: re-sending EXPMODE on every channel makes
+        # the Dock shift the carriage ~2.9 mm and blurs a triplet.
         with self._lock:
-            if not self._on:
+            if not self._on or self._dark:
                 return
-            self._on = False
+            self._dark = True
         try:
-            self._request("CONT 0")
+            self._request("CONTRGB 0 0 0")
         except Exception:
             logger.debug("Dock off failed", exc_info=True)
 
@@ -318,6 +339,10 @@ class LentoDock:
             return
         try:
             self.off()
+            try:
+                self._request("CONT 0", 1.0)
+            except Exception:
+                pass
             try:
                 self._wait_ready(3.0)
             except Exception:

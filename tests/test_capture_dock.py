@@ -18,7 +18,9 @@ class FakeSerial:
     def write(self, raw):
         command = raw.decode().strip()
         self.commands.append(command)
-        if command.startswith("VER"):
+        if command.startswith("FILMCFG"):
+            self.lines = ["FILMCFG rollpresence=1 autoalign=0 startcal=0"]
+        elif command.startswith("VER"):
             self.lines = ["VER fw=1.0.224 model=35 mcu=STM32"]
         elif command.startswith("PING"):
             if self.ping_busy:
@@ -51,14 +53,14 @@ def make_dock():
     return dock, serial
 
 
-def test_set_color_arms_continuous_once_then_only_changes_rgb():
+def test_set_color_keeps_the_program_armed_and_only_changes_rgb():
     dock, serial = make_dock()
     dock.set_color(255, 0, 0)
-    assert "EXPMODE CONT" in serial.commands
     assert "CONTRGB 1000 0 0" in serial.commands
-    assert "CONT 1 100" in serial.commands
+    assert "CONT 1 100" not in serial.commands
     serial.commands.clear()
     dock.set_color(0, 128, 0)
+    assert "EXPMODE CONT" not in serial.commands
     assert serial.commands == ["CONTRGB 0 501 0"]
     dock.close()
     assert "CONT 0" in serial.commands
@@ -74,7 +76,7 @@ def test_off_is_idempotent_and_advance_waits_for_settle():
     assert any(c == "PING" for c in serial.commands)
     dock.off()
     dock.off()
-    assert serial.commands.count("CONT 0") == 1
+    assert serial.commands.count("CONTRGB 0 0 0") == 1
 
 
 def test_white_overrides_channels():
