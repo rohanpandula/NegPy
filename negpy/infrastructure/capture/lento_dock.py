@@ -233,6 +233,38 @@ class LentoDock:
     def goto_frame(self, index: int) -> None:
         self._motion(f"FRAME GOTO {int(index)}")
 
+    def position_mm(self) -> float:
+        with self._lock:
+            if self._closed:
+                return 0.0
+            try:
+                self._serial.reset_input_buffer()
+            except Exception:
+                pass
+            self._serial.write(b"POS?\r\n")
+            line = self._wait_for(("POS ",), 2.0)
+        match = re.search(r"mm=(-?[\d.]+)", line)
+        return float(match.group(1)) if match else 0.0
+
+    def move_to_mm(self, mm: float) -> None:
+        """Absolute carriage move. Small values are fine positioning."""
+        self.off()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Lento Dock disconnected")
+            try:
+                self._serial.reset_input_buffer()
+            except Exception:
+                pass
+            self._serial.write(f"MOVEBL {max(0.0, mm):.2f} 2000\r\n".encode())
+            reply = self._wait_for(("OK", "ERR"), 90.0)
+        if reply != "OK":
+            raise RuntimeError(f"Lento Dock rejected move to {mm:.2f} mm")
+        self._wait_ready()
+
+    def nudge_mm(self, delta: float) -> None:
+        self.move_to_mm(self.position_mm() + delta)
+
     def frame_position(self) -> tuple[int, int]:
         """Current frame index / total, as the Dock reports it (-1 = before first)."""
         with self._lock:

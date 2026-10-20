@@ -286,6 +286,8 @@ class CaptureWorker(QObject):
                 move = light.prev
             elif verb == "format":
                 move = partial(light.format, argument)
+            elif verb == "nudge":
+                move = partial(light.nudge_mm, float(argument))
             else:
                 move = getattr(light, verb, None)
             if move is None:

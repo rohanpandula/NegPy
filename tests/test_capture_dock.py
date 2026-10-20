@@ -106,3 +106,25 @@ def test_format_and_stop_commands():
     dock.stop()
     assert "FORMAT HALF" in serial.commands
     assert "STOP" in serial.commands
+
+
+def test_nudge_uses_absolute_position():
+    dock, serial = make_dock()
+    serial.lines = []
+
+    original = serial.write
+
+    def with_pos(raw):
+        original(raw)
+        if b"POS?" in raw:
+            serial.lines = ["POS steps=28 mm=1.00"]
+        elif b"MOVEBL" in raw:
+            serial.lines = ["OK"]
+        elif b"PING" in raw:
+            serial.lines = ["STATE link=1 state=IDLE busy=0"]
+        else:
+            serial.lines = ["OK"]
+
+    serial.write = with_pos
+    dock.nudge_mm(0.1)
+    assert "MOVEBL 1.10 2000" in serial.commands

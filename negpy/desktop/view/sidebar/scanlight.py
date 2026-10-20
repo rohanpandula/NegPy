@@ -12,6 +12,7 @@ import json
 import os
 import re
 from dataclasses import asdict, dataclass, fields, replace
+from functools import partial
 
 import cv2
 import numpy as np
@@ -556,6 +557,15 @@ class ScanlightSidebar(QWidget):
         frames.addWidget(self.goto_spin)
         frames.addWidget(self.goto_btn)
         foot.addLayout(frames)
+
+        fine = QHBoxLayout()
+        fine.addWidget(hint_label(tr("Fine position"), tr("Nudge the carriage without changing the frame")), 1)
+        for delta in (-1.0, -0.1, 0.1, 1.0):
+            button = QPushButton(tr("{delta} mm", delta=f"{delta:+g}"))
+            button.setToolTip(tr("Nudge the carriage {delta} mm", delta=f"{delta:+g}"))
+            button.clicked.connect(partial(self._on_transport, f"nudge {delta}"))
+            fine.addWidget(button)
+        foot.addLayout(fine)
 
         transport = QHBoxLayout()
         transport.addWidget(hint_label(tr("Lento Dock film"), ""), 1)
