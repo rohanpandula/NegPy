@@ -115,3 +115,17 @@ def test_nudge_is_a_relative_move():
 
     dock.nudge_mm(0.1)
     assert "MOVEBL 0.10 2000" in serial.commands
+
+
+def test_frame_position_detects_loaded_film_without_moving():
+    dock, serial = make_dock()
+    original = serial.write
+
+    def with_film(raw):
+        original(raw)
+        if b"FILMIN" in raw:
+            serial.lines = ["FILMIN raw=1700 film=YES"]
+
+    serial.write = with_film
+    assert dock.frame_position() == (0, 1)
+    assert "MOVEBL" not in serial.commands

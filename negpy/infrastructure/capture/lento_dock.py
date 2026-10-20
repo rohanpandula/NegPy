@@ -289,7 +289,17 @@ class LentoDock:
     def frame_position(self) -> tuple[int, int]:
         """Our frame index / total. The Dock resets its counter on every stop."""
         with self._lock:
-            if self._closed or not self._frame_index:
+            if self._closed:
+                return -1, 0
+            if not self._frame_index:
+                try:
+                    self._serial.reset_input_buffer()
+                    self._serial.write(b"FILMIN\r\n")
+                    if "film=YES" in self._wait_for(("FILMIN ",), 1.5):
+                        self._frame_index = 1
+                except Exception:
+                    pass
+            if not self._frame_index:
                 return -1, 0
         return self._frame_index - 1, self._frame_index
 
