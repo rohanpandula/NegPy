@@ -10,6 +10,7 @@ from negpy.features.exposure.models import RenderIntent
 from negpy.features.exposure.processor import PhotometricProcessor
 from negpy.features.finish.logic import apply_carrier, apply_vignette, carrier_tone_exposures, linear_carrier_tone
 from negpy.features.finish.models import FinishConfig
+from negpy.features.finish.noritsu import apply_noritsu
 from negpy.features.finish.trichroma import apply_trichroma
 from negpy.features.lab.logic import apply_saturation
 from negpy.features.process.models import ProcessMode
@@ -87,4 +88,6 @@ class FinishProcessor:
             )
         if self.config.look == "trichroma":
             image = apply_trichroma(image)
+        elif self.config.look == "noritsu":
+            image = apply_noritsu(image)
         return image

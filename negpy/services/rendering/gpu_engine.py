@@ -2753,9 +2753,20 @@ class GPUEngine:
 
     @staticmethod
     def _with_look(result: np.ndarray, settings: WorkspaceConfig) -> np.ndarray:
-        from negpy.features.finish.trichroma import apply_trichroma
+        if settings.finish.look not in ("trichroma", "noritsu"):
+            return result
+        from negpy.kernel.image.logic import working_oetf_encode
 
-        return apply_trichroma(result) if settings.finish.look == "trichroma" else result
+        linear = working_oetf_decode(result)
+        if settings.finish.look == "trichroma":
+            from negpy.features.finish.trichroma import apply_trichroma
+
+            linear = apply_trichroma(linear)
+        else:
+            from negpy.features.finish.noritsu import apply_noritsu
+
+            linear = apply_noritsu(linear)
+        return working_oetf_encode(linear)
 
     def _process_tiled(
         self,

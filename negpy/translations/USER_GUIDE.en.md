@@ -618,6 +618,7 @@ How the print is presented, at the end of the pipeline.
 **Color Science**: the print's colour response, applied last.
 
 *   **Trichroma (recovered)** (default): the recovered SP-500/HR-500 Frontier print look.
+*   **Noritsu (recovered)**: the recovered LS-600/RD5X tail, fitted on installer-boundary job pairs.
 *   **Neutral**: no print colour response. Use it for black and white, or when grading elsewhere.
 
 **Vignette** (printer's edge burn):

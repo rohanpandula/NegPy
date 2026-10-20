@@ -20,8 +20,11 @@ class FinishSidebar(BaseSidebar):
         self.layout.addWidget(section_subheader(tr("COLOR SCIENCE")))
         self.look_combo = QComboBox()
         self.look_combo.addItem(tr("Trichroma (recovered)"), "trichroma")
+        self.look_combo.addItem(tr("Noritsu (recovered)"), "noritsu")
         self.look_combo.addItem(tr("Neutral"), "neutral")
-        self.look_combo.setToolTip(tr("Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look"))
+        self.look_combo.setToolTip(
+            tr("Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Noritsu is the recovered LS-600/RD5X tail")
+        )
         self.layout.addWidget(self.look_combo)
 
         self.layout.addWidget(section_subheader(tr("VIGNETTE")))

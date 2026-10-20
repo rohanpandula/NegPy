@@ -56,3 +56,12 @@ it.
 The Lento Dock serial protocol in negpy/infrastructure/capture/lento_dock.py is
 ported from Inversa, Copyright (c) 2026 Rohan Pandula, GPL-3.0.
 https://github.com/rohanpandula/inversa
+
+The Noritsu finish look in negpy/features/finish/noritsu.py and
+noritsu_lut.npz is fitted from numeric behaviour recovered from Noritsu
+LS-600/RD5X software by a clean-room reverse-engineering effort. No Noritsu
+binaries are distributed; the cube is generated numeric knowledge. Noritsu is a
+trademark of Noritsu Koki Co., Ltd.; NegPy is not affiliated with or endorsed by
+it. The reconstruction tooling is MIT licensed and carries the same
+"derived by reverse engineering, not official" caveat.
+

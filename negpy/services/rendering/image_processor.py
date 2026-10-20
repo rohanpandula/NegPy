@@ -892,7 +892,7 @@ class ImageProcessor:
         if needs_tiling and crop_preview_full:
             prefer_gpu = False
 
-        if prefer_gpu and self.engine_gpu and settings.finish.look == "neutral":
+        if prefer_gpu and self.engine_gpu and settings.finish.look in ("neutral", "trichroma", "noritsu"):
             try:
                 if needs_tiling:
                     processed, gpu_metrics = self.engine_gpu.process(
@@ -1461,7 +1461,7 @@ class ImageProcessor:
         if self._is_flat(params):
             prefer_gpu = False
 
-        if prefer_gpu and self.engine_gpu and settings.finish.look == "neutral":
+        if prefer_gpu and self.engine_gpu and params.finish.look in ("neutral", "trichroma", "noritsu"):
             # Mirrors run_pipeline's base_hash, so a multi-preset batch of one frame
             # reuses the source upload and the meter cache.
             export_hash = export_token + f"|res{w_raw}x{h_raw}|half{half}:{split_x}:{crop_rect}:{gutter_thickness}"
@@ -1889,7 +1889,7 @@ class ImageProcessor:
             if self._is_flat(params):
                 prefer_gpu = False
 
-            if prefer_gpu and self.engine_gpu and params.finish.look == "neutral":
+            if prefer_gpu and self.engine_gpu and params.finish.look in ("neutral", "trichroma", "noritsu"):
                 buffer, _ = self.engine_gpu.process(
                     f32_buffer,
                     params,
