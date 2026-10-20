@@ -18,6 +18,7 @@ import numpy as np
 from dataclasses import replace
 
 from negpy.domain.models import WorkspaceConfig
+from negpy.features.finish.models import FinishConfig
 from negpy.features.exposure import print_lut
 from negpy.features.exposure.models import ExposureConfig
 from negpy.features.exposure.papers import PAPER_PROFILES, PaperProfile
@@ -101,6 +102,7 @@ def _make_base_settings() -> WorkspaceConfig:
             white_point_offset=0.0,
             black_point_offset=0.0,
         ),
+        finish=replace(FinishConfig(), look="neutral"),
     )
 
 

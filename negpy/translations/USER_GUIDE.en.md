@@ -615,6 +615,11 @@ Right-click a stroke, scratch or line on the canvas to delete it.
 
 How the print is presented, at the end of the pipeline.
 
+**Color Science**: the print's colour response, applied last.
+
+*   **Trichroma (recovered)** (default): the recovered SP-500/HR-500 Frontier print look.
+*   **Neutral**: no print colour response. Use it for black and white, or when grading elsewhere.
+
 **Vignette** (printer's edge burn):
 
 *   **Burn** (-2.0 to 2.0 stops): positive darkens the edges, negative lightens them. 0 is off.

@@ -2722,7 +2722,7 @@ class GPUEngine:
         self._init_resources()
         self.evict_stale_textures()
         if self.requires_tiling(img, settings, render_size_ref):
-            return self._process_tiled(
+            result, metrics = self._process_tiled(
                 img,
                 settings,
                 scale_factor,
@@ -2734,6 +2734,7 @@ class GPUEngine:
                 render_size_ref=render_size_ref,
                 film_base=film_base,
             )
+            return self._with_look(result, settings), metrics
         tex_final, metrics = self.process_to_texture(
             img,
             settings,
@@ -2747,7 +2748,14 @@ class GPUEngine:
             render_size_ref=render_size_ref,
             film_base=film_base,
         )
-        return self._readback_downsampled(tex_final), metrics
+        result = self._readback_downsampled(tex_final)
+        return self._with_look(result, settings), metrics
+
+    @staticmethod
+    def _with_look(result: np.ndarray, settings: WorkspaceConfig) -> np.ndarray:
+        from negpy.features.finish.trichroma import apply_trichroma
+
+        return apply_trichroma(result) if settings.finish.look == "trichroma" else result
 
     def _process_tiled(
         self,

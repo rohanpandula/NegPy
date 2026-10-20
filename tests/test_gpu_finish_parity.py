@@ -97,7 +97,7 @@ class TestGpuFinishParity(unittest.TestCase):
             self.skipTest("GPU engine not initialised")
 
         settings = WorkspaceConfig()
-        settings = replace(settings, finish=replace(settings.finish, border_size=1.0, border_bottom_weight=2.0))
+        settings = replace(settings, finish=replace(settings.finish, look="neutral", border_size=1.0, border_bottom_weight=2.0))
         img = _test_image()
         gpu = self._render(processor, settings, img, prefer_gpu=True, size_ref=512.0)
 

@@ -10,6 +10,7 @@ from PIL import Image
 
 from negpy.domain.models import ExportResolutionMode, WorkspaceConfig
 from negpy.desktop.workers.export import ContactSheetJob, ExportWorker
+from negpy.features.finish.models import FinishConfig
 from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
 from negpy.services.export.contact_sheet_layout import ContactSheetSettings, SheetFormat
 from negpy.services.export.contact_sheet_roll import FrameFacts, SheetFrame, SheetLook
@@ -53,7 +54,7 @@ class TestRenderDisplayArraySize(unittest.TestCase):
     def _render(self, target_long_px: int, prefer_gpu: bool):
         return self.proc.render_display_array(
             self.path,
-            WorkspaceConfig(),
+            WorkspaceConfig(finish=FinishConfig(look="neutral")),
             "hash-1",
             target_long_px=target_long_px,
             prefer_gpu=prefer_gpu,

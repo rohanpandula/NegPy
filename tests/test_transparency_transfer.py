@@ -62,7 +62,7 @@ def _e6_config(positive_source=False, **exposure_overrides):
         **exposure_overrides,
     }
     exposure = replace(cfg.exposure, **overrides)
-    return replace(cfg, process=process, exposure=exposure)
+    return replace(cfg, process=process, exposure=exposure, finish=replace(cfg.finish, look="neutral"))
 
 
 CAMERA_WB = [1.9375, 1.0, 1.43359375]

@@ -91,7 +91,7 @@ def _config(sub_path: str):
         separation_damping=0.5,
     )
     geometry = replace(cfg.geometry, autocrop_offset=0)
-    return replace(cfg, process=process, exposure=exposure, geometry=geometry)
+    return replace(cfg, process=process, exposure=exposure, geometry=geometry, finish=replace(cfg.finish, look="neutral"))
 
 
 def _image() -> np.ndarray:

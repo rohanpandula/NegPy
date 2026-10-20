@@ -1,7 +1,7 @@
 from negpy.kernel.system.i18n import tr
 import qtawesome as qta
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QColorDialog
+from PyQt6.QtWidgets import QColorDialog, QComboBox
 
 from negpy.desktop.view.sidebar.base import BaseSidebar
 from negpy.desktop.view.styles.templates import field_row, section_subheader, wrap_tooltip
@@ -16,6 +16,13 @@ class FinishSidebar(BaseSidebar):
 
     def _init_ui(self) -> None:
         conf = self.state.config.finish
+
+        self.layout.addWidget(section_subheader(tr("COLOR SCIENCE")))
+        self.look_combo = QComboBox()
+        self.look_combo.addItem(tr("Trichroma (recovered)"), "trichroma")
+        self.look_combo.addItem(tr("Neutral"), "neutral")
+        self.look_combo.setToolTip(tr("Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look"))
+        self.layout.addWidget(self.look_combo)
 
         self.layout.addWidget(section_subheader(tr("VIGNETTE")))
 
@@ -75,6 +82,9 @@ class FinishSidebar(BaseSidebar):
         self.color_btn.setIcon(qta.icon("fa5s.square", color=hex_color))
 
     def _connect_signals(self) -> None:
+        self.look_combo.currentIndexChanged.connect(
+            lambda _i: self.update_config_section("finish", persist=True, render=True, look=str(self.look_combo.currentData()))
+        )
         self.vignette_burn_slider.valueChanged.connect(
             lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, vignette_stops=v)
         )
@@ -152,6 +162,7 @@ class FinishSidebar(BaseSidebar):
         conf = self.state.config.finish
         self.block_signals(True)
         try:
+            self.look_combo.setCurrentIndex(max(0, self.look_combo.findData(conf.look)))
             self.vignette_burn_slider.setValue(conf.vignette_stops)
             self.vignette_size_slider.setValue(conf.vignette_size)
             self.vignette_roundness_slider.setValue(conf.vignette_roundness)
@@ -169,6 +180,7 @@ class FinishSidebar(BaseSidebar):
 
     def block_signals(self, blocked: bool) -> None:
         widgets = [
+            self.look_combo,
             self.vignette_burn_slider,
             self.vignette_size_slider,
             self.vignette_roundness_slider,

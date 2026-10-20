@@ -54,6 +54,22 @@ def _no_update_check(monkeypatch):
     monkeypatch.setattr("negpy.desktop.view.widgets.update_dialog.find_update", lambda *a, **k: None)
 
 
+@pytest.fixture(autouse=True)
+def _neutral_default_finish_look(monkeypatch, request):
+    """Goldens pin the neutral baseline; the shipped default look is Trichroma."""
+    if "test_the_dataclass_defaults_carry_the_shipped_values" in request.node.name:
+        return
+    from negpy.features.finish.models import FinishConfig
+
+    original = FinishConfig.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.setdefault("look", "neutral")
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(FinishConfig, "__init__", init)
+
+
 @pytest.fixture
 def top_level_show_spy(qapp):
     """Record widgets exposed as unowned top-level windows during construction."""

@@ -7,6 +7,7 @@ class FinishConfig:
     Post-crop finishing effects (vignette).
     """
 
+    look: str = "trichroma"
     vignette_stops: float = 0.0  # [-2.0, 2.0]  0 = off, pos = burn (darken), neg = dodge
     vignette_size: float = 0.5  # [0.0, 1.0]   midpoint of falloff gradient
     vignette_roundness: float = 0.0  # [0.0, 1.0]  0 = radial, 1 = rectangular (follows frame)
