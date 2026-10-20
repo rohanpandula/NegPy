@@ -1,0 +1,695 @@
+from negpy.kernel.system.i18n import tr
+from collections.abc import Callable
+from typing import Optional
+
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QKeyEvent, QKeySequence, QShortcut
+from PyQt6.QtWidgets import QApplication, QWidget
+
+from negpy.desktop.session import ToolMode
+from negpy.services.assets import rolls
+from negpy.desktop.view.confirm import confirm_close_roll, confirm_remove_from_roll, confirm_reset_frames
+from negpy.desktop.view.widgets.granular_settings_dialog import open_paste_dialog, open_sticky_dialog, open_sync_bounds_dialog
+from negpy.desktop.view.shortcut_registry import (
+    REGISTRY,
+    load_bindings,
+    load_slider_steps,
+    save_bindings,
+    save_slider_steps,
+    set_current_bindings,
+    slider_step_for,
+)
+from negpy.desktop.view.slider_shortcut_groups import SLIDER_GROUP_BY_ACTION, SLIDER_GROUPS, SliderShortcutGroup, sign_for_action
+from negpy.desktop.view.frame_merge_action import SCOPE_FRAME, SCOPE_ROLL, SCOPE_SELECTION, merge_to_tiff
+from negpy.desktop.view.sidecar_action import load_edit_from_sidecar
+from negpy.desktop.view.file_actions import move_selected_to_trash, show_current_in_folder
+from negpy.desktop.view.slider_targets import slider_widget_map
+from negpy.desktop.view.widgets.collapsible import hidden_by_gating
+
+
+def _toggle_if_live(button) -> None:
+    """Toggle a panel button only while it can be used: a grayed-out or gated one keeps its setting."""
+    if button.isEnabled() and not hidden_by_gating(button):
+        button.toggle()
+
+
+def _context_undo(controller) -> None:
+    """Undo the active retouch tool's last stroke, else the last edit."""
+    if controller.session.state.active_tool == ToolMode.CLONE:
+        controller.undo_last_clone()
+    elif controller.session.state.active_tool in (ToolMode.DUST_PICK, ToolMode.SCRATCH_PICK, ToolMode.SCRATCH_LINE):
+        controller.undo_last_retouch()
+    else:
+        controller.session.undo()
+
+
+def _fire_tab_header(right, action: str) -> None:
+    """The tab in front answers for its own cards; a tab that owns no settings has no
+    header and nothing happens."""
+    header = right.active_tab_header()
+    if header is None:
+        return
+    if action == "cards":
+        header.cards_btn.click()
+        return
+    signal = {"reset": header.reset_requested, "revert": header.roll_revert_requested}.get(action, header.apply_requested)
+    signal.emit()
+
+
+def _reset_roll(window, controller) -> None:
+    count = len(controller.session.asset_model.visible_actual_indices_ordered())
+    if count and confirm_reset_frames(window, count, roll=True) and controller.session.reset_roll_settings(scope="roll"):
+        controller.request_render()
+
+
+def close_roll_label(state) -> str:
+    return tr("Close Roll…") if state.active_roll_id else tr("Unload All…")
+
+
+def _close_roll(window, controller) -> None:
+    """Empty the Film Strip: the open roll, or every loaded frame when no roll is open."""
+    session = controller.session
+    if not session.state.uploaded_files:
+        return
+    roll_id = session.state.active_roll_id
+    name = None
+    if roll_id:
+        name = (rolls.roll_for_id(session.repo, roll_id) or {}).get("name") or tr("this roll")
+    if confirm_close_roll(window, name):
+        session.clear_files()
+
+
+def remove_from_roll(window, controller) -> None:
+    """Take the selected frames out of the open roll, after a confirmation."""
+    state = controller.state
+    if not state.active_roll_id or not state.uploaded_files:
+        return
+    indices = list(state.selected_indices) or [state.selected_file_idx]
+    count = len(controller.roll_removal(indices))
+    name = (rolls.roll_for_id(controller.session.repo, state.active_roll_id) or {}).get("name") or tr("this roll")
+    if count and confirm_remove_from_roll(window, count, name):
+        controller.request_remove_from_roll(indices)
+
+
+def _reset_selected(window, controller) -> None:
+    count = len(controller.session.state.selected_indices)
+    if count and confirm_reset_frames(window, count) and controller.session.reset_roll_settings(scope="selection"):
+        controller.request_render()
+
+
+def _step_file(controller, step: int) -> None:
+    """Previous/next file, or the neighbor paper while the paper strip is up."""
+    if not controller.step_paper_strip(step):
+        (controller.session.next_file if step > 0 else controller.session.prev_file)()
+
+
+def _zoom_light_table(window, steps: int) -> None:
+    if window.light_table_active():
+        window.file_browser.light_table_view.zoom(steps)
+
+
+def _context_cancel(controller, window) -> None:
+    """Esc ladder: whatever has taken the canvas over goes first — a test strip, any peek,
+    the before/after split — then the grain focuser loupe, then an armed zone, then
+    in-progress tool geometry (polyline points, straighten line, zone pins), then the tool
+    itself, or the Zone Overlay when no tool is armed."""
+    if window.light_table_active():
+        window.set_light_table(False)
+        return
+    if controller.state.test_strip and controller.state.test_strip_expanded is not None:
+        controller.show_paper_strip(None)
+        return
+    if controller.state.test_strip or controller.state.test_strip_pending:
+        controller.toggle_test_strip(force=False)
+        return
+    if controller.state.pick_better or controller.state.pick_better_pending:
+        controller.toggle_pick_better(force=False)
+        return
+    if controller.state.negative_peek:
+        controller.toggle_negative_peek(force=False)
+        return
+    if controller.state.embedded_peek:
+        controller.toggle_embedded_peek(force=False)
+        return
+    if controller.state.flatfield_peek:
+        controller.toggle_flatfield_peek(force=False)
+        return
+    if controller.state.flat_peek:
+        controller.toggle_flat_peek(force=False)
+        return
+    if controller.state.compare_mode:
+        controller.toggle_compare()
+        return
+    if controller.state.grain_focuser:
+        controller.toggle_grain_focuser(force=False)
+        return
+    if controller.state.zone_arm_target is not None:
+        controller._disarm_zone_target()
+        return
+    if controller.state.zone_pins:
+        controller.clear_zone_pins()
+        return
+    if window.canvas.overlay.cancel_in_progress():
+        return
+    if controller.state.active_tool == ToolMode.NONE and controller.state.zones_overlay:
+        controller.toggle_zones_overlay(force=False)
+        return
+    controller.cancel_active_tool()
+
+
+def _toggle_tool_button(window, tab_key: str, button) -> None:
+    """Reveal the tool's tab first: the tab-switch suspend/restore logic only runs
+    on switches, so activating a tool while its tab is hidden would leave it live
+    with its controls off-screen."""
+    window.right_panel.show_tab_by_key(tab_key)
+    # toggle() bypasses the enabled state: a gated tool must not arm, but an armed one always goes down.
+    if button.isChecked() or (button.isEnabled() and not hidden_by_gating(button)):
+        button.toggle()
+    else:
+        window.controller.set_status(tr("{value} not available", value=button.text().strip()), 1500, kind="warning")
+
+
+def _slider_name(slider: object, group: SliderShortcutGroup) -> str:
+    label = getattr(slider, "label", None)
+    return label.text() if label is not None else group.label.replace(" ↑/↓", "")
+
+
+def _show_shortcuts(window) -> None:
+    from negpy.desktop.view.widgets.shortcuts_overlay import ShortcutsOverlay
+
+    dlg = ShortcutsOverlay(window.shortcut_manager, window, repo=window.controller.session.repo)
+    dlg.exec()
+
+
+def _open_preferences(window, controller) -> None:
+    # Deferred: the dialog reaches the toolbar for the canvas palette, which imports this module.
+    from negpy.desktop.view.widgets.preferences_dialog import open_preferences
+
+    open_preferences(window, controller)
+
+
+SPACE_PAN_DELAY_MS = 200
+
+
+class SpacePanKeyFilter(QObject):
+    """Track Space so left-drag can pan while a pointer-driven canvas tool is active."""
+
+    space_held_changed = pyqtSignal(bool)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self._app = QApplication.instance()
+        if self._app is None:
+            raise RuntimeError("Space pan requires an active QApplication")
+        self._space_down = False
+        self._space_consumed = False
+        self._pending_target: Optional[QWidget] = None
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self._on_space_timeout)
+        self._replay_guard = False
+        self._app.installEventFilter(self)
+        self._app.focusChanged.connect(self._on_focus_changed)
+
+    def _inside_window(self, widget: Optional[QWidget]) -> bool:
+        return widget is not None and (widget is self.window or self.window.isAncestorOf(widget))
+
+    def _clear_pending_space(self) -> None:
+        self._hold_timer.stop()
+        self._pending_target = None
+
+    def _set_space_down(self, held: bool) -> None:
+        if held != self._space_down:
+            self._space_down = held
+            self.space_held_changed.emit(held)
+
+    def _replay_short_press(self, target: QWidget) -> None:
+        self._replay_guard = True
+        try:
+            press = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ", False, 1)
+            release = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ", False, 1)
+            QApplication.sendEvent(target, press)
+            QApplication.sendEvent(target, release)
+        finally:
+            self._replay_guard = False
+
+    def _on_space_timeout(self) -> None:
+        if self._pending_target is None:
+            return
+        self._clear_pending_space()
+        self._set_space_down(True)
+        self._space_consumed = True
+
+    def _on_focus_changed(self, _old, new) -> None:
+        if self._pending_target is not None and not self._inside_window(new):
+            self._clear_pending_space()
+            self._space_consumed = False
+        if not self._inside_window(new):
+            self._set_space_down(False)
+
+    def eventFilter(self, watched, event) -> bool:
+        if self._replay_guard:
+            return False
+
+        event_type = event.type()
+        if event_type in (QEvent.Type.ApplicationDeactivate, QEvent.Type.WindowDeactivate):
+            if event_type == QEvent.Type.ApplicationDeactivate or not self.window.isActiveWindow():
+                self._clear_pending_space()
+                self._set_space_down(False)
+                self._space_consumed = False
+            return False
+
+        if event_type not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) or event.key() != Qt.Key.Key_Space:
+            return False
+
+        if event.isAutoRepeat():
+            return self._space_consumed
+
+        if event_type == QEvent.Type.KeyPress:
+            target = watched if isinstance(watched, QWidget) else QApplication.focusWidget()
+            if not self.window.isActiveWindow() or not self._inside_window(target):
+                self._clear_pending_space()
+                self._set_space_down(False)
+                return False
+            self._clear_pending_space()
+            self._pending_target = target
+            self._hold_timer.start(SPACE_PAN_DELAY_MS)
+            return True
+
+        if self._pending_target is not None:
+            target = self._pending_target
+            self._clear_pending_space()
+            self._replay_short_press(target)
+            return True
+
+        consumed = self._space_consumed
+        self._space_consumed = False
+        self._set_space_down(False)
+        return consumed
+
+    def uninstall(self) -> None:
+        self._clear_pending_space()
+        self._set_space_down(False)
+        self._space_consumed = False
+        self._app.removeEventFilter(self)
+        try:
+            self._app.focusChanged.disconnect(self._on_focus_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+
+# Same threshold as Space: a press held past it is a hold, not a tap.
+KEY_HOLD_MS = SPACE_PAN_DELAY_MS
+
+
+class KeyHold(QObject):
+    """Tells a tap of a shortcut key from a hold. The shortcut reports the press; this watches
+    the release, which a QShortcut never sees. One key at a time: a second press ends the first."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self._key: Optional[int] = None
+        self._callbacks: tuple[Optional[Callable[[], None]], ...] = (None, None, None)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(KEY_HOLD_MS)
+        self._timer.timeout.connect(self._on_held)
+
+    def press(
+        self,
+        key: int,
+        on_tap: Optional[Callable[[], None]] = None,
+        on_hold: Optional[Callable[[], None]] = None,
+        on_end: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """on_tap runs on a quick release; on_hold once the press outlasts KEY_HOLD_MS, and on_end on its release."""
+        if self._key is not None:
+            self._finish()
+        self._key = key
+        self._callbacks = (on_tap, on_hold, on_end)
+        QApplication.instance().installEventFilter(self)
+        self._timer.start()
+
+    def _on_held(self) -> None:
+        on_hold = self._callbacks[1]
+        if on_hold is not None:
+            on_hold()
+
+    def _finish(self) -> None:
+        QApplication.instance().removeEventFilter(self)
+        on_tap, _on_hold, on_end = self._callbacks
+        callback = on_tap if self._timer.isActive() else on_end
+        self._timer.stop()
+        self._key = None
+        self._callbacks = (None, None, None)
+        if callback is not None:
+            callback()
+
+    def eventFilter(self, watched, event) -> bool:
+        event_type = event.type()
+        if event_type in (QEvent.Type.ApplicationDeactivate, QEvent.Type.WindowDeactivate):
+            # The release lands in another window, or nowhere.
+            if event_type == QEvent.Type.ApplicationDeactivate or not self.window.isActiveWindow():
+                self._finish()
+            return False
+        if event_type in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and event.key() == self._key:
+            if event.isAutoRepeat():
+                return True
+            if event_type == QEvent.Type.KeyRelease:
+                self._finish()
+        return False
+
+
+class ShortcutManager:
+    def __init__(self, window):
+        self.window = window
+        self.bindings = load_bindings(window.controller.session.repo)
+        self.slider_steps = load_slider_steps(window.controller.session.repo)
+        self._shortcuts: list[QShortcut] = []
+        self._actions = self._build_actions()
+        self.key_hold = KeyHold(window)
+        self._held_actions = self._build_held_actions()
+        self.apply_bindings(self.bindings)
+
+    def _build_held_actions(self) -> dict[str, Callable[[int], None]]:
+        """Keys that act differently when held. Only the key does: a menu item has no release,
+        so menus and action_for() keep the plain toggle."""
+        controller = self.window.controller
+        held = {
+            action_id: self._spring_loaded(flag, toggle)
+            for action_id, flag, toggle in (
+                ("toggle_negative_peek", "negative_peek", controller.toggle_negative_peek),
+                ("toggle_flat_peek", "flat_peek", controller.toggle_flat_peek),
+                ("toggle_embedded_peek", "embedded_peek", controller.toggle_embedded_peek),
+            )
+        }
+        held["toggle_compare"] = lambda key: self.key_hold.press(
+            key, on_tap=controller.toggle_compare, on_hold=controller.begin_compare_hold, on_end=controller.end_compare_hold
+        )
+        return held
+
+    def _spring_loaded(self, flag: str, toggle: Callable[..., None]) -> Callable[[int], None]:
+        """Toggles on press; a held press puts the flag back on release. A refused toggle
+        changed nothing, so its release does nothing."""
+        state = self.window.controller.state
+
+        def press(key: int) -> None:
+            before = bool(getattr(state, flag))
+            toggle()
+            if bool(getattr(state, flag)) != before:
+                self.key_hold.press(key, on_end=lambda: toggle(force=before))
+
+        return press
+
+    def _slider_adjuster(self, getter: Callable[[], object], action_id: str) -> Callable[[], None]:
+        group = SLIDER_GROUP_BY_ACTION[action_id]
+
+        def _adjust() -> None:
+            slider = getter()
+            # A window-wide QShortcut fires from any tab, so the gating a mouse gets for free on a
+            # disabled or mode-hidden control has to be applied here by hand.
+            if not slider.isEnabled() or hidden_by_gating(slider):
+                self.window.controller.set_status(tr("{value} not available", value=_slider_name(slider, group)), 1500, kind="warning")
+                return
+            step = slider_step_for(group.id, self.slider_steps)
+            slider.adjust_by(step * sign_for_action(action_id))
+            self._announce(slider, group)
+
+        return _adjust
+
+    def _announce(self, slider: object, group: SliderShortcutGroup) -> None:
+        """Report the new value in the HUD. Nothing else does: the slider may sit on a
+        hidden tab, and its value box only appears under the pointer."""
+        name = _slider_name(slider, group)
+        spin = getattr(slider, "spin", None)
+        # The spin box already carries this slider's decimals and unit suffix.
+        value = spin.text().strip() if spin is not None else f"{slider.value():.2f}"
+        self.window.controller.set_status(tr("{value} {value1}", value=name, value1=value), 1500)
+
+    def _build_actions(self) -> dict[str, Callable[[], None]]:
+        controller = self.window.controller
+        toolbar = self.window.toolbar
+        controls = self.window.controls_panel
+        right = self.window.right_panel
+
+        actions: dict[str, Callable[[], None]] = {
+            "prev_file": lambda: _step_file(controller, -1),
+            "next_file": lambda: _step_file(controller, 1),
+            "first_file": controller.session.first_file,
+            "last_file": controller.session.last_file,
+            "toggle_keep": lambda: controller.session.toggle_mark("keeper"),
+            "toggle_advance_after_mark": lambda: self.window.file_browser.act_advance_after_mark.toggle(),
+            "hdr_merge": controller.request_hdr_merge_selected,
+            "hdr_unmerge": controller.request_unmerge_hdr,
+            # The view method, not the controller's: it carries the confirm the deletion needs.
+            "half_frame_undiptych": self.window.file_browser.prompt_undiptych,
+            "update_thumbnails_selection": (
+                lambda: controller.cancel_thumbnail_refresh()
+                if controller.thumbnail_refresh_running
+                else controller.request_thumbnail_refresh("selection")
+            ),
+            "update_thumbnails_roll": (
+                lambda: controller.cancel_thumbnail_refresh()
+                if controller.thumbnail_refresh_running
+                else controller.request_thumbnail_refresh("roll")
+            ),
+            "toggle_reject": lambda: controller.session.toggle_mark("excluded"),
+            "toggle_compare": controller.toggle_compare,
+            "rotate_ccw": lambda: toolbar.rotate(1),
+            "rotate_cw": lambda: toolbar.rotate(-1),
+            "flip_h": lambda: toolbar.flip("horizontal"),
+            "flip_v": lambda: toolbar.flip("vertical"),
+            "lock_bounds_toggle": lambda: controls.process_sidebar.lock_bounds_btn.toggle(),
+            "reanalyze_frame": lambda: controls.process_sidebar.reanalyze_frame_btn.click(),
+            "cast_average_toggle": lambda: controls.process_sidebar.use_cast_avg_btn.toggle(),
+            "metadata_preset_load": lambda: right.gear_panel.presets.apply_btn.click(),
+            "metadata_clear_gear": lambda: right.metadata_sidebar.gear_clear_btn.click(),
+            "metadata_clear_process": lambda: right.metadata_sidebar.process_clear_btn.click(),
+            "metadata_clear_scanning": lambda: right.metadata_sidebar.scan_clear_btn.click(),
+            "assign_sequential_frame": lambda: right.metadata_sidebar.frame_sequence_btn.click(),
+            "measure_chart": lambda: controls.sensor_sidebar.measure_chart_btn.click(),
+            "scan_prescan": (lambda: right.scan_sidebar.prescan_btn.click() if getattr(right, "scan_sidebar", None) is not None else None),
+            "scan_meter_frame": (
+                lambda: right.scan_sidebar.exposure_meter_btn.click() if getattr(right, "scan_sidebar", None) is not None else None
+            ),
+            "scan_as_roll": lambda: right.scan_output.as_roll_btn.toggle(),
+            "scan_folder_as_roll": lambda: right.scan_output.folder_roll_btn.toggle(),
+            "scan_new_roll": lambda: right.scan_output.new_roll_btn.click(),
+            "scanlight_keep_light_on": lambda: (
+                right.scanlight_sidebar.keep_light_btn.toggle() if not right.scanlight_sidebar.keep_light_btn.isHidden() else None
+            ),
+            "scanlight_infrared": lambda: (
+                right.scanlight_sidebar.ir_toggle.toggle() if not right.scanlight_sidebar._ir_exposure_widget.isHidden() else None
+            ),
+            "mode_color_negative": lambda: controls.process_sidebar.mode_btn.setCurrentIndex(0),
+            "mode_bw_negative": lambda: controls.process_sidebar.mode_btn.setCurrentIndex(1),
+            "mode_transparency": lambda: controls.process_sidebar.mode_btn.setCurrentIndex(2),
+            "pick_wb": lambda: controls.color_sidebar.pick_wb_btn.toggle(),
+            "manual_crop": lambda: controls.autocrop_sidebar.manual_crop_btn.toggle(),
+            "auto_skew": lambda: controls.geometry_sidebar.auto_skew_btn.click(),
+            "straighten": lambda: controls.geometry_sidebar.straighten_btn.toggle(),
+            "keystone_lines": lambda: controls.geometry_sidebar.keystone_lines_btn.toggle(),
+            "crop_guide_next": lambda: controls.autocrop_sidebar.cycle_guide(),
+            "crop_guide_orient": controller.cycle_crop_guide_orientation,
+            "auto_crop": lambda: controls.autocrop_sidebar.auto_frame_btn.toggle(),
+            "auto_crop_square": lambda: controls.autocrop_sidebar.square_btn.toggle(),
+            "crop_to_valid": lambda: controls.geometry_sidebar.crop_to_valid_btn.toggle(),
+            "lens_distortion_from_metadata": lambda: controls.lens_sidebar.metadata_distortion_btn.click(),
+            "lens_ca_from_metadata": lambda: controls.lens_sidebar.metadata_ca_btn.click(),
+            "pick_dust": lambda: _toggle_tool_button(self.window, "finish", controls.retouch_sidebar.pick_dust_btn),
+            "pick_scratch": lambda: _toggle_tool_button(self.window, "finish", controls.retouch_sidebar.pick_scratch_btn),
+            "clone_tool": lambda: _toggle_tool_button(self.window, "finish", controls.retouch_sidebar.clone_btn),
+            "pick_scratch_line": lambda: _toggle_tool_button(self.window, "finish", controls.retouch_sidebar.pick_line_btn),
+            "local_draw": lambda: _toggle_tool_button(self.window, "tone", controls.local_sidebar.draw_btn),
+            "local_oval": lambda: _toggle_tool_button(self.window, "tone", controls.local_sidebar.oval_btn),
+            "local_gradient": lambda: _toggle_tool_button(self.window, "tone", controls.local_sidebar.gradient_btn),
+            "analysis_draw": lambda: _toggle_tool_button(self.window, "roll", controls.process_sidebar.analysis_region_btn),
+            "film_base": lambda: _toggle_tool_button(self.window, "roll", controls.process_sidebar.film_base_btn),
+            "open_tools_menu": lambda: self.window.toolbar.open_tools_menu(),
+            "toggle_flat_peek": controller.toggle_flat_peek,
+            "toggle_negative_peek": controller.toggle_negative_peek,
+            "toggle_embedded_peek": controller.toggle_embedded_peek,
+            "toggle_flatfield_peek": controller.toggle_flatfield_peek,
+            "toggle_zones": controller.toggle_zones_overlay,
+            "toggle_clipping_overlay": controller.toggle_clipping_overlay,
+            "toggle_zone_hover_highlight": controller.toggle_zone_hover_highlight,
+            "toggle_parade_overlay": lambda: _toggle_if_live(right.parade_overlay_btn),
+            "toggle_scan_parade_base": lambda: _toggle_if_live(right.scan_base_btn),
+            "toggle_test_strip": controller.toggle_test_strip,
+            "toggle_paper_strip": controller.toggle_paper_strip,
+            "toggle_pick_better": controller.toggle_pick_better,
+            "finish_pick_better": controller.pick_better_finish,
+            "undo_pick_better": controller.pick_better_undo,
+            "toggle_ring_around": controller.toggle_ring_around,
+            "toggle_grain_focuser": controller.toggle_grain_focuser,
+            "toggle_lith": controller.toggle_lith,
+            "toggle_cyanotype": controller.toggle_cyanotype,
+            "toggle_sabattier": controller.toggle_sabattier,
+            "toggle_printing_notes": controller.toggle_printing_notes,
+            "toggle_cursor_probe": controller.toggle_cursor_probe,
+            "cycle_frame_info": controller.cycle_canvas_info,
+            "toggle_soft_proof": lambda: controller.set_soft_proof(not controller.state.soft_proof_enabled),
+            "cancel_tool": lambda: _context_cancel(controller, self.window),
+            "show_library": self.window.show_library,
+            "focus_search": self.window.focus_search,
+            "search_library": self.window.file_browser.search_library,
+            "library_discovery_filters": self.window.right_panel.library_tree.edit_discovery_filters,
+            "toggle_sticky_zoom": lambda: controller.session.set_sticky_zoom(not controller.session.state.sticky_zoom),
+            "toggle_sticky_settings": lambda: controller.session.set_sticky_settings_enabled(
+                not controller.session.state.sticky_settings_enabled
+            ),
+            "toggle_invert_zoom_scroll": lambda: controller.session.set_invert_zoom_scroll(not controller.session.state.invert_zoom_scroll),
+            "toggle_shortcut_hints": lambda: controller.session.set_shortcut_hints(not controller.session.state.shortcut_hints),
+            "toggle_film_strip": self.window.toggle_film_strip,
+            "toggle_toolbar_mode": self.window.toolbar.toggle_mode,
+            "toggle_right_panel": self.window.toggle_controls_dock,
+            "reset_panel_layout": self.window.reset_panel_layout,
+            "edit_toolbar": toolbar.open_toolbar_editor,
+            "tab_favourites": lambda: right.show_tab_by_key("favourites"),
+            "tab_roll": lambda: right.show_tab_by_key("roll"),
+            "tab_geometry": lambda: right.show_tab_by_key("geometry"),
+            "tab_tone": lambda: right.show_tab_by_key("tone"),
+            "tab_color": lambda: right.show_tab_by_key("color"),
+            "tab_finish": lambda: right.show_tab_by_key("finish"),
+            "tab_export": lambda: right.show_tab_by_key("export"),
+            "tab_metadata": lambda: right.show_tab_by_key("metadata"),
+            "tab_history": lambda: right.show_tab_by_key("history"),
+            "tab_gear_items": lambda: right.show_gear_section_by_key("items"),
+            "tab_gear_presets": lambda: right.show_gear_section_by_key("presets"),
+            "tab_scan": lambda: right.show_tab_by_key("scan"),
+            "fit_view": self.window.canvas.fit_to_window,
+            "zoom_100": self.window.canvas.zoom_to_original,
+            "zoom_200": lambda: self.window.canvas.zoom_to_percent(200.0),
+            "export": controller.request_export,
+            "export_linear_output": controller.request_linear_output_export,
+            "merge_frame": lambda: merge_to_tiff(self.window, controller, SCOPE_FRAME),
+            "merge_selected": lambda: merge_to_tiff(self.window, controller, SCOPE_SELECTION),
+            "merge_roll": lambda: merge_to_tiff(self.window, controller, SCOPE_ROLL),
+            "copy": controller.session.copy_settings,
+            "copy_with_bounds": controller.session.copy_settings_with_bounds,
+            "paste": lambda: open_paste_dialog(self.window, controller),
+            "sync_bounds": lambda: open_sync_bounds_dialog(self.window, controller.session),
+            "reset_roll": lambda: _reset_roll(self.window, controller),
+            "close_roll": lambda: _close_roll(self.window, controller),
+            "remove_from_roll": lambda: remove_from_roll(self.window, controller),
+            "reset_tab": lambda: _fire_tab_header(right, "reset"),
+            "reset_tab_to_roll": lambda: _fire_tab_header(right, "revert"),
+            "reset_to_roll": controller.revert_frame_to_roll,
+            "undo_roll_push": controller.undo_roll_push,
+            "load_sidecar": lambda: load_edit_from_sidecar(self.window, controller),
+            "show_in_folder": lambda: show_current_in_folder(controller),
+            "move_to_trash": lambda: move_selected_to_trash(self.window, controller),
+            "apply_tab": lambda: _fire_tab_header(right, "apply"),
+            "toggle_tab_cards": lambda: _fire_tab_header(right, "cards"),
+            "roll_batch_analysis": controller.request_batch_normalization,
+            "analyze_all_scenes": controller.request_analyze_all_scenes,
+            "roll_settings": lambda: self.window.file_browser.roll_settings_btn.click(),
+            "contact_sheet": lambda: right.export_sidebar.contact_sheet_btn.click(),
+            "save_as_roll": lambda: self.window.file_browser.save_roll_action.trigger(),
+            "import_roll": lambda: self.window.right_panel.library_tree.prompt_import_folder(),
+            "index_library": lambda: self.window.right_panel.library_tree.index_action.trigger(),
+            "metadata_infer_gear": lambda: right.metadata_sidebar.gear_infer_btn.click(),
+            "toggle_gear_catalog": lambda: right.gear_panel.items.show_catalog_btn.click(),
+            "toggle_semantic_search": lambda: self.window.file_browser.semantic_action.trigger(),
+            "toggle_positive_source": lambda: controls.process_sidebar.positive_source_btn.click(),
+            "persistent_settings": lambda: open_sticky_dialog(self.window, controller),
+            "open_preferences": lambda: _open_preferences(self.window, controller),
+            "save_work_print": self.window.right_panel.history_panel.save_work_print,
+            "apply_work_print_metadata": lambda: self.window.right_panel.history_panel.apply_metadata_btn.click(),
+            "undo": lambda: _context_undo(controller),
+            "redo": controller.session.redo,
+            "show_shortcuts": lambda: _show_shortcuts(self.window),
+            "show_tour": self.window.show_tutorial,
+            "command_palette": self.window.show_command_palette,
+            "toggle_side_panels": self.window.toggle_side_panels,
+            "toggle_reference": self.window.toggle_reference,
+            "toggle_light_table": lambda: self.window.set_light_table(not self.window.light_table_active()),
+            "light_table_zoom_in": lambda: _zoom_light_table(self.window, 1),
+            "light_table_zoom_out": lambda: _zoom_light_table(self.window, -1),
+            "show_analysis_help": self.window.right_panel.show_analysis_help,
+            "check_for_updates": lambda: self.window.update_notice.check_for_updates(),
+            "show_about": self.window.show_about,
+            "toggle_hq": controller.toggle_hq_preview,
+            # Button clicks, so the shortcut runs the same gating and toast the mouse gets.
+            "toggle_optical_removal": controls.retouch_sidebar.auto_dust_btn.click,
+            "toggle_right_click_excludes": controls.retouch_sidebar.right_click_btn.click,
+            "toggle_ir_removal": controls.retouch_sidebar.ir_dust_btn.click,
+            "toggle_flat_field": controls.flatfield_sidebar.enable_btn.click,
+            "batch_autocrop": controls.autocrop_sidebar.auto_crop_all_btn.click,
+            "toggle_auto_density": controls.tone_sidebar.auto_density_action.trigger,
+            "toggle_auto_grade": controls.tone_sidebar.auto_grade_action.trigger,
+            "toggle_auto_both": controls.tone_sidebar.auto_both_action.trigger,
+            "toggle_hold_black": controls.tone_sidebar.hold_black_action.trigger,
+            "preset_apply": controls.presets_sidebar.apply_btn.click,
+            "preset_save": controls.presets_sidebar.save_btn.click,
+        }
+
+        widgets = slider_widget_map(controls)
+        for group in SLIDER_GROUPS:
+            getter = widgets[group.id]
+            actions[group.inc_action] = self._slider_adjuster(getter, group.inc_action)
+            actions[group.dec_action] = self._slider_adjuster(getter, group.dec_action)
+        return actions
+
+    def action_for(self, action_id: str) -> Optional[Callable[[], None]]:
+        """The handler a shortcut runs. The macOS menu bar dispatches through this, so a
+        menu item and its key can never drift apart."""
+        return self._actions.get(action_id)
+
+    def apply_bindings(self, bindings: dict[str, str]) -> None:
+        self.bindings = dict(bindings)
+        set_current_bindings(self.bindings)
+        for shortcut in self._shortcuts:
+            shortcut.setParent(None)
+        self._shortcuts.clear()
+
+        for action_id, callback in self._actions.items():
+            key = self.bindings.get(action_id, "")
+            if not key:
+                continue
+            shortcut = QShortcut(QKeySequence(key), self.window)
+            held = self._held_actions.get(action_id)
+            if held is not None:
+                # Autorepeat would re-run the press while the key is down.
+                shortcut.setAutoRepeat(False)
+                shortcut.activated.connect(lambda held=held, k=QKeySequence(key)[0].key(): held(k))
+            else:
+                shortcut.activated.connect(callback)
+            self._shortcuts.append(shortcut)
+
+        self.window.controls_panel.apply_shortcut_tooltips()
+        self.window.right_panel.apply_shortcut_tooltips()
+        self.window.toolbar.apply_shortcut_tooltips()
+        # The macOS menu bar carries key equivalents of its own; a rebind has to reach them
+        # or the retired key keeps working from the menu.
+        menus = getattr(self.window, "mac_menus", None)
+        if menus is not None:
+            menus.sync_shortcuts()
+
+    def update_bindings(self, bindings: dict[str, str]) -> None:
+        save_bindings(self.window.controller.session.repo, bindings)
+        self.apply_bindings(bindings)
+
+    def update_slider_steps(self, steps: dict[str, float]) -> None:
+        save_slider_steps(self.window.controller.session.repo, steps)
+        self.slider_steps = dict(steps)
+
+    def open_editor(self, parent=None) -> bool:
+        from negpy.desktop.view.widgets.shortcut_editor import ShortcutEditorDialog
+
+        dlg = ShortcutEditorDialog(self.bindings, self.slider_steps, parent or self.window, repo=self.window.controller.session.repo)
+        if dlg.exec():
+            self.update_bindings(dlg.bindings())
+            self.update_slider_steps(dlg.slider_steps())
+            return True
+        return False
+
+
+def setup_keyboard_shortcuts(window) -> ShortcutManager:
+    manager = ShortcutManager(window)
+    missing = [action_id for action_id, entry in REGISTRY.items() if entry.window == "main" and action_id not in manager._actions]
+    if missing:
+        raise RuntimeError(f"Shortcut actions missing handlers: {missing}")
+    return manager

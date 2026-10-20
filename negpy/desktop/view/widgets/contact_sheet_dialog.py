@@ -1,0 +1,843 @@
+from negpy.kernel.system.i18n import mark, tr
+from negpy.kernel.system.text import plural
+from dataclasses import replace
+from typing import Callable, Optional, Protocol, Sequence
+
+import numpy as np
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QImage, QPainter, QPen
+from PyQt6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+
+from negpy.desktop.view.canvas.overlay import draw_resize_handles, draw_view_badge, hit_resize_handle, resize_cursor, view_badge_width
+from negpy.desktop.view.styles.templates import (
+    field_row,
+    hint_label,
+    icon_button,
+    labeled_toggle,
+    pin_dialog_default,
+    set_hint_kind,
+    tool_toggle,
+    with_alpha,
+)
+from negpy.desktop.view.styles.theme import THEME
+from negpy.desktop.view.widgets.dialog_geometry import remember_dialog_geometry
+from negpy.desktop.view.widgets.marks import draw_mark_badge
+from negpy.desktop.view.widgets.section_help_dialog import SectionHelpDialog, has_guide
+from negpy.desktop.view.widgets.sliders import CompactSlider, SliderGroup, align_slider_columns
+from negpy.desktop.view.widgets.step_combo import StepCombo
+from negpy.domain.interfaces import IRepository
+from negpy.services.export.contact_sheet import ContactSheetService
+from negpy.services.export.contact_sheet_layout import (
+    DEFAULT_PAPER,
+    DPI_CHOICES,
+    ILFORD_PAPERS,
+    PAPER_MAX,
+    PAPER_MIN,
+    ContactSheetSettings,
+    SheetPlan,
+    best_dpi,
+    better_orientation,
+    clamp_paper,
+    dpi_allowed,
+    paper_preset,
+    plan_capacity,
+    plan_rows,
+    plan_sheets,
+    snap_paper,
+)
+from negpy.services.film_edge.geometry import FRAME_SIZES_120, SheetFormat, film_geometry
+from negpy.services.export.contact_sheet_roll import (
+    SheetFrame,
+    SheetLook,
+    StraightProof,
+    print_aspect,
+    scene_breaks,
+    scene_of,
+    scene_order,
+    turns_for,
+)
+
+_GUIDE_KEY = "contact_sheet"
+_FORMATS: tuple[SheetFormat, ...] = (SheetFormat.FULL_FRAME, SheetFormat.HALF_FRAME, SheetFormat.MEDIUM)
+_FRAME_SIZES: tuple[str, ...] = tuple(FRAME_SIZES_120)
+_CUSTOM_PAPER = len(ILFORD_PAPERS)
+_PRINTS = (tr("As Edited"), tr("Straight Proof"))
+_AS_EDITED, _STRAIGHT_PROOF = 0, 1
+_ORDERS = (mark("Date"), mark("Scene"))
+_BY_DATE, _BY_SCENE = 0, 1
+_EDITED_TILES, _PROOF_TILES, _SCENE_PROOF_TILES = 0, 1, 2
+_CANVAS_PAD = 28.0
+_TILE_REPAINT_MS = 120
+
+
+class PreviewTiles(Protocol):
+    tile_ready: object
+
+    def render(self, frames: tuple[SheetFrame, ...]) -> int: ...
+
+    def cancel(self, generation: int) -> None: ...
+
+
+def _mm(value: float) -> str:
+    return f"{value:.1f}".rstrip("0").rstrip(".")
+
+
+class SheetCanvas(QWidget):
+    paper_dragged = pyqtSignal(float, float)
+    paper_released = pyqtSignal()
+    frame_clicked = pyqtSignal(int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        # Taking focus on press commits a half-typed size box.
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setMinimumSize(420, 420)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._paper = (1.0, 1.0)
+        self._image: Optional[QImage] = None
+        self._drag: Optional[str] = None
+        self._held_scale: Optional[float] = None
+        self._held_center: Optional[QPointF] = None
+        self._readout = ""
+        self._frames: list[tuple[int, QRectF]] = []
+        self._left_out: set[int] = set()
+        self._picking = False
+        self._hover: Optional[int] = None
+
+    def set_paper(self, width: float, height: float, readout: str = "") -> None:
+        self._paper = (width, height)
+        self._readout = readout
+        self.update()
+
+    def set_image(self, image: Optional[QImage]) -> None:
+        self._image = image
+        self.update()
+
+    def set_frames(self, frames: list[tuple[int, QRectF]], left_out: set[int], picking: bool) -> None:
+        """`frames` are (frame index, window in paper mm)."""
+        self._frames = frames
+        self._left_out = set(left_out)
+        self._picking = picking
+        if not picking:
+            self._hover = None
+        self.update()
+
+    def dragging(self) -> bool:
+        return self._drag is not None
+
+    def _frame_rect(self, rect_mm: QRectF) -> QRectF:
+        s = self.px_per_mm()
+        origin = self.sheet_rect().topLeft()
+        return QRectF(origin.x() + rect_mm.x() * s, origin.y() + rect_mm.y() * s, rect_mm.width() * s, rect_mm.height() * s)
+
+    def _frame_at(self, pos: QPointF) -> Optional[int]:
+        if not self._picking:
+            return None
+        for index, rect_mm in self._frames:
+            if self._frame_rect(rect_mm).contains(pos):
+                return index
+        return None
+
+    def px_per_mm(self) -> float:
+        if self._held_scale is not None:
+            return self._held_scale
+        w, h = self._paper
+        avail_w = max(1.0, self.width() - 2 * _CANVAS_PAD)
+        avail_h = max(1.0, self.height() - 2 * _CANVAS_PAD)
+        return max(0.05, min(avail_w / w, avail_h / h))
+
+    def _center(self) -> QPointF:
+        return self._held_center if self._held_center is not None else QPointF(self.width() / 2, self.height() / 2)
+
+    def sheet_rect(self) -> QRectF:
+        s = self.px_per_mm()
+        w, h = self._paper[0] * s, self._paper[1] * s
+        center = self._center()
+        return QRectF(center.x() - w / 2, center.y() - h / 2, w, h)
+
+    def _handles(self) -> tuple[dict[str, QPointF], dict[str, QPointF]]:
+        r = self.sheet_rect()
+        corners = {"tl": r.topLeft(), "tr": r.topRight(), "br": r.bottomRight(), "bl": r.bottomLeft()}
+        edges = {
+            "top": QPointF(r.center().x(), r.top()),
+            "bottom": QPointF(r.center().x(), r.bottom()),
+            "left": QPointF(r.left(), r.center().y()),
+            "right": QPointF(r.right(), r.center().y()),
+        }
+        return corners, edges
+
+    def _handle_at(self, pos: QPointF) -> Optional[str]:
+        corners, edges = self._handles()
+        return hit_resize_handle(pos, corners) or hit_resize_handle(pos, edges)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(THEME.canvas_bg_dark_grey))
+        rect = self.sheet_rect()
+        if self._image is not None:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(rect, self._image)
+        if self._picking:
+            for index, rect_mm in self._frames:
+                rect = self._frame_rect(rect_mm)
+                if index in self._left_out:
+                    painter.fillRect(rect, with_alpha(THEME.mark_shadow, 170))
+                    draw_mark_badge(painter, rect, check=False)
+                if index == self._hover:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor(THEME.text_hint), 2))
+                    painter.drawRect(rect)
+        corners, edges = self._handles()
+        draw_resize_handles(painter, corners, edges)
+        if self._drag is not None and self._readout:
+            width = view_badge_width(painter, self._readout, dot=False)
+            draw_view_badge(painter, self._readout, (self.width() - width) / 2, THEME.space_lg, width, dot=False)
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        handle = self._handle_at(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and handle is not None:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            # Scale and center hold for the drag; a layout change would otherwise feed back into the size.
+            self._held_scale = self.px_per_mm()
+            self._held_center = self._center()
+            self._drag = handle
+            event.accept()
+            return
+        frame = self._frame_at(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and frame is not None:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.frame_clicked.emit(frame)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        pos = event.position()
+        if self._drag is None:
+            handle = self._handle_at(pos)
+            frame = None if handle is not None else self._frame_at(pos)
+            if frame != self._hover:
+                self._hover = frame
+                self.update()
+            if handle is not None:
+                self.setCursor(resize_cursor(handle))
+            elif frame is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
+            return
+        s = self.px_per_mm()
+        width, height = self._paper
+        center = self._center()
+        cx, cy = center.x(), center.y()
+        if self._drag in ("left", "right", "tl", "tr", "bl", "br"):
+            width = 2 * abs(pos.x() - cx) / s
+        if self._drag in ("top", "bottom", "tl", "tr", "bl", "br"):
+            height = 2 * abs(pos.y() - cy) / s
+        self.paper_dragged.emit(width, height)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover is not None:
+            self._hover = None
+            self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._drag is None:
+            super().mouseReleaseEvent(event)
+            return
+        self._drag = None
+        self._held_scale = None
+        self._held_center = None
+        self.paper_released.emit()
+        self.update()
+
+
+class ContactSheetDialog(QDialog):
+    """The frames arrive sorted and resolved."""
+
+    def __init__(
+        self,
+        frames: Sequence[SheetFrame],
+        film_format: SheetFormat,
+        frame_size: str,
+        settings: ContactSheetSettings,
+        look_for: Callable[[SheetFormat], SheetLook],
+        label_text: str,
+        out_dir: str,
+        tiles: Optional[PreviewTiles] = None,
+        lane_busy: Optional[Callable[[], str]] = None,
+        proof: Optional[StraightProof] = None,
+        scene_proof: Optional[StraightProof] = None,
+        parent: Optional[QWidget] = None,
+        *,
+        repo: Optional[IRepository] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(tr("Contact Sheet"))
+        self.setModal(True)
+        self.resize(1080, 760)
+
+        self._frames = tuple(frames)
+        self._format = film_format
+        self._frame_size = frame_size if frame_size in FRAME_SIZES_120 else _FRAME_SIZES[1]
+        self._look_for = look_for
+        self._label_text = label_text
+        self._out_dir = out_dir
+        self._source = tiles
+        self._lane_busy = lane_busy
+        self._repo = repo
+        self._paper = (settings.paper_width, settings.paper_height)
+        self._dpi = settings.dpi
+        # Every print variant keeps the frames' order, so one index serves all tile sets.
+        self._proof = proof if proof is not None else StraightProof(reason="")
+        self._scene_proof = scene_proof if scene_proof is not None else StraightProof(reason="")
+        self._variant_frames: list[Optional[tuple[SheetFrame, ...]]] = [
+            self._frames,
+            self._proof.frames if self._proof.available else None,
+            self._scene_proof.frames if self._scene_proof.available else None,
+        ]
+        self._variant = _EDITED_TILES
+        self._tile_sets: list[list[Optional[np.ndarray]]] = [[None] * len(self._frames) for _ in self._variant_frames]
+        self._shape_sets: list[list[Optional[tuple[int, int]]]] = [[None] * len(self._frames) for _ in self._variant_frames]
+        self._tiles_done = [0] * len(self._variant_frames)
+        self._generations: dict[int, int] = {}
+        self._tiles = self._tile_sets[_EDITED_TILES]
+        self._tile_shapes = self._shape_sets[_EDITED_TILES]
+        self._turns = [0] * len(self._frames)
+        self._has_scenes = any(scene_of(frame) for frame in self._frames)
+        self._by_scene = settings.by_scene and self._has_scenes
+        self._display = scene_order(self._frames) if self._by_scene else list(range(len(self._frames)))
+        self._page = 0
+        self._plan: Optional[SheetPlan] = None
+        self._look = look_for(film_format)
+        self._left_out: set[int] = {i for i, frame in enumerate(self._frames) if frame.asset.get("excluded")}
+
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.timeout.connect(self._render)
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(THEME.space_2xl, THEME.space_2xl, THEME.space_2xl, THEME.space_2xl)
+        root.setSpacing(THEME.space_2xl)
+
+        left = QVBoxLayout()
+        left.setSpacing(THEME.space_md)
+        self.canvas = SheetCanvas()
+        self.canvas.paper_dragged.connect(self._on_paper_dragged)
+        self.canvas.paper_released.connect(self._on_paper_released)
+        self.canvas.frame_clicked.connect(self._on_frame_clicked)
+        left.addWidget(self.canvas, 1)
+        nav = QHBoxLayout()
+        nav.addStretch()
+        self.prev_btn = icon_button("fa5s.chevron-left", tr("Previous sheet"))
+        self.prev_btn.clicked.connect(lambda: self._set_page(self._page - 1))
+        self.page_label = hint_label()
+        self.next_btn = icon_button("fa5s.chevron-right", tr("Next sheet"))
+        self.next_btn.clicked.connect(lambda: self._set_page(self._page + 1))
+        for widget in (self.prev_btn, self.page_label, self.next_btn):
+            # Keeps its height when hidden, so a drag into a second sheet does not resize the preview.
+            policy = widget.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            widget.setSizePolicy(policy)
+            nav.addWidget(widget)
+        nav.addStretch()
+        left.addLayout(nav)
+        root.addLayout(left, 1)
+
+        root.addWidget(self._build_controls(settings))
+
+        self._set_paper(*self._paper, snap=False)
+        pin_dialog_default(self.export_btn, scope=self)
+        align_slider_columns(self)
+
+        if self._source is not None and self._frames:
+            self._source.tile_ready.connect(self._on_tile_ready)
+        self._apply_variant()
+        remember_dialog_geometry(self, repo, "contact_sheet")
+
+    def _build_controls(self, settings: ContactSheetSettings) -> QWidget:
+        panel = QWidget()
+        panel.setFixedWidth(340)
+        col = QVBoxLayout(panel)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(THEME.space_lg)
+
+        self.format_btn = StepCombo.of(
+            [fmt.value for fmt in _FORMATS],
+            tr("Film format, read from the frames' Format metadata and the roll's Half Frame mode"),
+        )
+        self.format_btn.setCurrentIndex(_FORMATS.index(self._format))
+        self.format_btn.currentIndexChanged.connect(self._on_format_changed)
+        col.addLayout(field_row(tr("Film format"), self.format_btn))
+
+        self.frame_size_btn = StepCombo.of(list(_FRAME_SIZES), tr("The 120 camera's frame size"))
+        self.frame_size_btn.setCurrentIndex(_FRAME_SIZES.index(self._frame_size))
+        self.frame_size_btn.currentIndexChanged.connect(self._on_frame_size_changed)
+        self.frame_size_rail = SliderGroup(field_row(tr("Frame size"), self.frame_size_btn))
+        col.addWidget(self.frame_size_rail)
+
+        self.paper_btn = StepCombo.of(
+            [paper.label for paper in ILFORD_PAPERS] + [tr("Custom")],
+            tr("Ilford sheet size, or Custom for a size dragged or typed"),
+        )
+        # Custom names a dragged or typed size; it is shown, never picked or stepped to.
+        self.paper_btn.set_item_enabled(_CUSTOM_PAPER, False)
+        self.paper_btn.currentIndexChanged.connect(self._on_paper_choice)
+        self.turn_btn = icon_button("fa5s.sync-alt", tr("Turn the paper (swap width and height)"))
+        self.turn_btn.clicked.connect(lambda: self._set_paper(self._paper[1], self._paper[0], snap=False))
+        col.addLayout(field_row(tr("Paper"), self.paper_btn, self.turn_btn))
+
+        self.width_slider = CompactSlider(tr("Width"), PAPER_MIN, PAPER_MAX, DEFAULT_PAPER.width, step=0.1, precision=10, unit=" mm")
+        self.width_slider.setToolTip(tr("Paper width; drag the sheet's left or right edge to change it"))
+        self.height_slider = CompactSlider(tr("Height"), PAPER_MIN, PAPER_MAX, DEFAULT_PAPER.height, step=0.1, precision=10, unit=" mm")
+        self.height_slider.setToolTip(tr("Paper height; drag the sheet's top or bottom edge to change it"))
+        for slider in (self.width_slider, self.height_slider):
+            slider.valueChanged.connect(self._on_size_slider)
+            # Return commits the size box instead of pressing Export.
+            slider.spin.installEventFilter(self)
+        col.addWidget(SliderGroup(self.width_slider, self.height_slider))
+
+        self.dpi_btn = StepCombo.of(
+            [str(dpi) for dpi in DPI_CHOICES],
+            tr("Resolution of the exported sheet; the file prints at its true size at this DPI"),
+        )
+        self.dpi_btn.setCurrentIndex(DPI_CHOICES.index(self._dpi) if self._dpi in DPI_CHOICES else 1)
+        self.dpi_btn.currentIndexChanged.connect(self._on_dpi_changed)
+        col.addLayout(field_row(tr("DPI"), self.dpi_btn))
+
+        self.order_btn = StepCombo.of(
+            [tr(order) for order in _ORDERS],
+            tr("Lay the frames out in the order they were taken, or start a new strip for each scene."),
+        )
+        self.order_btn.set_item_enabled(_BY_SCENE, self._has_scenes)
+        if not self._has_scenes:
+            self.order_btn.set_item_tooltip(_BY_SCENE, tr("No frame of this roll is in a scene"))
+        self.order_btn.setCurrentIndex(_BY_SCENE if self._by_scene else _BY_DATE)
+        self.order_btn.currentIndexChanged.connect(self._on_order_changed)
+        col.addLayout(field_row(tr("Order"), self.order_btn))
+
+        self.print_btn = StepCombo.of(
+            list(_PRINTS),
+            tr("Print each frame with its own edit, or print the whole roll at one exposure and grade as a straight proof."),
+        )
+        self.print_btn.currentIndexChanged.connect(lambda _index: self._apply_variant())
+        col.addLayout(field_row(tr("Print"), self.print_btn))
+        self.proof_label = hint_label()
+        self.proof_label.setWordWrap(True)
+        col.addWidget(self.proof_label)
+
+        self.pick_btn = tool_toggle(
+            "fa5s.times-circle",
+            tr("Pick Frames"),
+            tr("Show every frame, and click one to leave it out or put it back."),
+        )
+        self.pick_btn.toggled.connect(lambda _checked: self._schedule_render())
+        col.addWidget(self.pick_btn)
+
+        toggles = QHBoxLayout()
+        toggles.setSpacing(THEME.space_md)
+        self.edge_btn = labeled_toggle(
+            "fa5s.barcode",
+            tr("Edge Print"),
+            settings.edge_print,
+            tr("Print the maker's edge markings: stock name, frame numbers and the DX barcode"),
+        )
+        self.edge_btn.toggled.connect(lambda _checked: self._restyle())
+        toggles.addWidget(self.edge_btn, 1)
+        self.label_btn = labeled_toggle(
+            "fa5s.tag", tr("Roll Label"), settings.roll_label, tr("Print the roll name, film, developer, camera and date above the strips")
+        )
+        self.label_btn.toggled.connect(self._on_label_toggled)
+        toggles.addWidget(self.label_btn, 1)
+        col.addLayout(toggles)
+        self.white_btn = labeled_toggle(
+            "fa5s.print",
+            tr("White Paper"),
+            settings.white_paper,
+            tr("Print on white paper with dark labels, to save ink on a home printer"),
+        )
+        self.white_btn.toggled.connect(lambda _checked: self._schedule_render())
+        self.film_edges_btn = labeled_toggle(
+            "fa5s.film",
+            tr("Film Edges"),
+            settings.film_edges,
+            tr(
+                "Print the frames on film strips with their perforations and edge print; off lays them upright in rows, as on the Light Table"
+            ),
+        )
+        self.edge_btn.setEnabled(settings.film_edges)
+        self.film_edges_btn.toggled.connect(self._on_film_edges_toggled)
+        second = QHBoxLayout()
+        second.setSpacing(THEME.space_md)
+        second.addWidget(self.white_btn, 1)
+        second.addWidget(self.film_edges_btn, 1)
+        col.addLayout(second)
+
+        self.summary_label = hint_label()
+        self.summary_label.setWordWrap(True)
+        col.addWidget(self.summary_label)
+        self.folder_label = hint_label(tr("Saves to {_out_dir}", _out_dir=self._out_dir) if self._out_dir else "")
+        self.folder_label.setWordWrap(True)
+        col.addWidget(self.folder_label)
+        col.addStretch()
+
+        footer = QHBoxLayout()
+        self.info_btn = icon_button("fa5s.info-circle", tr("How the contact sheet is laid out"))
+        self.info_btn.setVisible(has_guide(_GUIDE_KEY))
+        self.info_btn.clicked.connect(lambda: SectionHelpDialog(_GUIDE_KEY, tr("Contact Sheet"), self, repo=self._repo).exec())
+        footer.addWidget(self.info_btn)
+        footer.addStretch()
+        self.cancel_btn = QPushButton(tr("Cancel"))
+        self.cancel_btn.clicked.connect(self.reject)
+        self.export_btn = QPushButton(tr("Export"))
+        self.export_btn.clicked.connect(self._on_export)
+        footer.addWidget(self.cancel_btn)
+        footer.addWidget(self.export_btn)
+        col.addLayout(footer)
+
+        self.frame_size_rail.setVisible(self._format == SheetFormat.MEDIUM)
+        combos = (self.format_btn, self.frame_size_btn, self.paper_btn, self.dpi_btn, self.order_btn, self.print_btn)
+        # One width, the widest choice's, so no choice elides and the column keeps one right edge.
+        width = max(combo.minimumSizeHint().width() for combo in combos)
+        for combo in combos:
+            combo.setMinimumWidth(width)
+        return panel
+
+    def _geometry(self):
+        return film_geometry(self._format, self._frame_size)
+
+    def _label_on(self) -> bool:
+        return self.label_btn.isChecked()
+
+    def _set_paper(self, width: float, height: float, snap: bool) -> None:
+        if snap:
+            snapped = snap_paper(width, height)
+            if paper_preset(*snapped) is None:
+                # Off an Ilford size only the dragged side moves; the other keeps its exact value.
+                snapped = (
+                    snapped[0] if width != self._paper[0] else width,
+                    snapped[1] if height != self._paper[1] else height,
+                )
+            width, height = snapped
+        width, height = clamp_paper(width, height, self._geometry(), self._label_on())
+        self._paper = (round(width, 1), round(height, 1))
+        for slider, value in ((self.width_slider, self._paper[0]), (self.height_slider, self._paper[1])):
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+        preset = paper_preset(*self._paper)
+        self.paper_btn.blockSignals(True)
+        self.paper_btn.setCurrentIndex(ILFORD_PAPERS.index(preset) if preset else _CUSTOM_PAPER)
+        self.paper_btn.blockSignals(False)
+        self._refresh_choices()
+        readout = f"{_mm(self._paper[0])} × {_mm(self._paper[1])} mm" + (f" · {preset.label}" if preset else "")
+        self.canvas.set_paper(*self._paper, readout)
+        self._schedule_render()
+
+    def _refresh_choices(self) -> None:
+        geometry = self._geometry()
+        landscape = self._paper[0] > self._paper[1]
+        for i, paper in enumerate(ILFORD_PAPERS):
+            w, h = (paper.height, paper.width) if landscape else (paper.width, paper.height)
+            per_strip, strips = plan_capacity(w, h, geometry, self._label_on())
+            self.paper_btn.set_item_enabled(i, per_strip > 0 and strips > 0)
+        for i, dpi in enumerate(DPI_CHOICES):
+            self.dpi_btn.set_item_enabled(i, dpi_allowed(*self._paper, dpi))
+        allowed = best_dpi(*self._paper, self._dpi)
+        if allowed != self._dpi:
+            self._dpi = allowed
+        self.dpi_btn.blockSignals(True)
+        self.dpi_btn.setCurrentIndex(DPI_CHOICES.index(self._dpi))
+        self.dpi_btn.blockSignals(False)
+
+    def _on_paper_dragged(self, width: float, height: float) -> None:
+        self._set_paper(width, height, snap=True)
+
+    def _on_paper_released(self) -> None:
+        self._schedule_render()
+
+    def _on_size_slider(self, _value: float) -> None:
+        self._set_paper(self.width_slider.value(), self.height_slider.value(), snap=False)
+
+    def _on_paper_choice(self, index: int) -> None:
+        if index >= len(ILFORD_PAPERS):
+            return
+        paper = ILFORD_PAPERS[index]
+        if self._paper[0] > self._paper[1]:
+            self._set_paper(paper.height, paper.width, snap=False)
+        else:
+            self._set_paper(paper.width, paper.height, snap=False)
+
+    def _on_format_changed(self, index: int) -> None:
+        self._format = _FORMATS[index]
+        self.frame_size_rail.setVisible(self._format == SheetFormat.MEDIUM)
+        self._film_changed()
+
+    def _on_frame_size_changed(self, index: int) -> None:
+        self._frame_size = _FRAME_SIZES[index]
+        self._film_changed()
+
+    def _restyle(self) -> None:
+        self._look = self._look_for(self._format)
+        self._schedule_render()
+
+    def _on_film_edges_toggled(self, on: bool) -> None:
+        self.edge_btn.setEnabled(on)
+        self._schedule_render()
+
+    def _on_frame_clicked(self, index: int) -> None:
+        self._left_out ^= {index}
+        self._schedule_render()
+
+    def _shown(self) -> list[int]:
+        if self.pick_btn.isChecked():
+            return list(self._display)
+        return [i for i in self._display if i not in self._left_out]
+
+    def _breaks(self, indices: Sequence[int]) -> list[int]:
+        return scene_breaks([self._frames[i] for i in indices]) if self._by_scene else []
+
+    def _aspects(self, indices: Sequence[int]) -> list[float]:
+        """Each frame's upright print aspect, from its preview tile once that has arrived."""
+        fallback = self._geometry().window_aspect
+        return [print_aspect(self._frames[i], self._tile_shapes[i]) or fallback for i in indices]
+
+    def _plan_for(self, indices: Sequence[int]) -> SheetPlan:
+        if self.film_edges_btn.isChecked():
+            return plan_sheets(*self._paper, self._geometry(), len(indices), self._label_on(), self._breaks(indices))
+        return plan_rows(*self._paper, self._geometry(), self._aspects(indices), self._label_on(), self._breaks(indices))
+
+    def _film_changed(self) -> None:
+        geometry = self._geometry()
+        self._look = self._look_for(self._format)
+        self._turns = [turns_for(frame, geometry, shape) if shape else 0 for frame, shape in zip(self._frames, self._tile_shapes)]
+        aspects = None if self.film_edges_btn.isChecked() else self._aspects(self.numbers())
+        width, height = better_orientation(*self._paper, geometry, len(self.kept_frames()), self._label_on(), aspects)
+        self._set_paper(width, height, snap=False)
+
+    def _on_dpi_changed(self, index: int) -> None:
+        self._dpi = DPI_CHOICES[index]
+
+    def _on_label_toggled(self, _checked: bool) -> None:
+        self._set_paper(*self._paper, snap=False)
+
+    def _set_page(self, page: int) -> None:
+        self._page = page
+        self._schedule_render()
+
+    def _request_tiles(self, variant: int) -> None:
+        frames = self._variant_frames[variant]
+        if self._source is None or frames is None or variant in self._generations.values():
+            return
+        self._generations[self._source.render(frames)] = variant
+
+    def _on_order_changed(self, index: int) -> None:
+        self._by_scene = index == _BY_SCENE
+        self._display = scene_order(self._frames) if self._by_scene else list(range(len(self._frames)))
+        self._apply_variant()
+
+    def _apply_variant(self) -> None:
+        proof = self._scene_proof if self._by_scene else self._proof
+        self.print_btn.set_item_enabled(_STRAIGHT_PROOF, proof.available)
+        self.print_btn.set_item_tooltip(_STRAIGHT_PROOF, proof.reason)
+        proofing = self.print_btn.currentIndex() == _STRAIGHT_PROOF
+        if proofing and not proof.available:
+            self.print_btn.blockSignals(True)
+            self.print_btn.setCurrentIndex(_AS_EDITED)
+            self.print_btn.blockSignals(False)
+            proofing = False
+        if not proofing:
+            variant = _EDITED_TILES
+        else:
+            variant = _SCENE_PROOF_TILES if self._by_scene else _PROOF_TILES
+        self._variant = variant
+        self._tiles = self._tile_sets[variant]
+        self._tile_shapes = self._shape_sets[variant]
+        geometry = self._geometry()
+        self._turns = [turns_for(frame, geometry, shape) if shape else 0 for frame, shape in zip(self._frames, self._tile_shapes)]
+        self.proof_label.setText(proof.note if proofing else proof.reason)
+        self.proof_label.setVisible(bool(self.proof_label.text()))
+        self._request_tiles(variant)
+        self._schedule_render()
+
+    def _on_tile_ready(self, generation: int, index: int, tile) -> None:
+        variant = self._generations.get(generation)
+        if variant is None or not 0 <= index < len(self._frames):
+            return
+        self._tiles_done[variant] += 1
+        if tile is not None:
+            self._tile_sets[variant][index] = tile
+            self._shape_sets[variant][index] = tile.shape[:2]
+        if variant != self._variant:
+            return
+        if tile is not None:
+            self._turns[index] = turns_for(self._frames[index], self._geometry(), tile.shape[:2])
+        if not self._render_timer.isActive():
+            self._render_timer.start(_TILE_REPAINT_MS)
+
+    def _schedule_render(self) -> None:
+        self._render_timer.start(0)
+
+    def plan(self) -> SheetPlan:
+        """The exported plan, without the left-out frames."""
+        return self._plan_for(self.numbers())
+
+    def _render(self) -> None:
+        shown = self._shown()
+        plan = self._plan_for(shown)
+        self._plan = plan
+        pages = len(plan.pages)
+        self._page = max(0, min(self._page, pages - 1)) if pages else 0
+        self._refresh_summary(plan)
+        dpr = self.canvas.devicePixelRatioF() or 1.0
+        px_per_mm = self.canvas.px_per_mm() * dpr
+        tiles = [self._tiles[i] for i in shown]
+        turns = [self._turns[i] for i in shown]
+        sheet = ContactSheetService.render_sheet(plan, self._page, tiles, turns, px_per_mm, self.look(), draft=True, numbers=shown)
+        sheet = np.ascontiguousarray(sheet)
+        image = QImage(sheet.data, sheet.shape[1], sheet.shape[0], sheet.strides[0], QImage.Format.Format_RGB888).copy()
+        image.setDevicePixelRatio(dpr)
+        self.canvas.set_image(image)
+        self.canvas.set_frames(self._frame_windows(plan, shown), self._left_out, self.pick_btn.isChecked())
+
+    def _frame_windows(self, plan: SheetPlan, shown: list[int]) -> list[tuple[int, QRectF]]:
+        if not plan.pages:
+            return []
+        page = plan.pages[self._page]
+        if page.rows:
+            return [(shown[f.slot], QRectF(f.x, f.y, f.width, f.height)) for row in page.rows for f in row.frames]
+        geometry = plan.geometry
+        windows = []
+        for strip in page.strips:
+            for slot in range(strip.first, strip.first + strip.count):
+                left = strip.x + geometry.frame_center(slot) - strip.roll_start - geometry.frame_along / 2
+                rect = QRectF(left, strip.y + geometry.image_top, geometry.frame_along, geometry.frame_across)
+                windows.append((shown[slot], rect))
+        return windows
+
+    def _refresh_summary(self, plan: SheetPlan) -> None:
+        pages = len(plan.pages)
+        self.prev_btn.setVisible(pages > 1)
+        self.next_btn.setVisible(pages > 1)
+        self.page_label.setVisible(pages > 1)
+        self.prev_btn.setEnabled(self._page > 0)
+        self.next_btn.setEnabled(self._page < pages - 1)
+        self.page_label.setText(tr("Sheet {value} of {pages}", value=self._page + 1, pages=pages))
+        final = plan if not self.pick_btn.isChecked() else self.plan()
+        self.export_btn.setEnabled(bool(final.pages))
+        if not final.pages:
+            self.summary_label.setText(final.reason)
+            set_hint_kind(self.summary_label, "warning")
+            return
+        set_hint_kind(self.summary_label, "muted")
+        count = len(self.kept_frames())
+        frames = plural(count, "frame")
+        sheets = plural(len(final.pages), "sheet")
+        if final.pages[0].rows:
+            rows = sum(len(page.rows) for page in final.pages)
+            text = tr(
+                "{count} {frames} · {rows} {row_word} · {value1} {sheets}",
+                count=count,
+                frames=frames,
+                rows=rows,
+                row_word=plural(rows, "row"),
+                value1=len(final.pages),
+                sheets=sheets,
+            )
+        else:
+            strips = sum(len(page.strips) for page in final.pages)
+            text = tr(
+                "{count} {frames} · {strips} {strip_word} of {value} · {value1} {sheets}",
+                count=count,
+                frames=frames,
+                strips=strips,
+                strip_word=plural(strips, "strip"),
+                value=min(final.frames_per_strip, count),
+                value1=len(final.pages),
+                sheets=sheets,
+            )
+        if self._left_out:
+            text = tr("{summary} · {value} left out", summary=text, value=len(self._left_out))
+        done = self._tiles_done[self._variant]
+        if self._source is not None and done < len(self._frames):
+            text = tr("{summary} · preview {value}/{total}", summary=text, value=done, total=len(self._frames))
+        self.summary_label.setText(text)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if not self.canvas.dragging():
+            self._schedule_render()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if obj in (self.width_slider.spin, self.height_slider.spin):
+                obj.interpretText()
+                obj.clearFocus()
+                self._set_paper(self.width_slider.value(), self.height_slider.value(), snap=False)
+                return True
+        return super().eventFilter(obj, event)
+
+    def _on_export(self) -> None:
+        busy = self._lane_busy() if self._lane_busy else ""
+        if busy:
+            self.summary_label.setText(busy)
+            set_hint_kind(self.summary_label, "warning")
+            return
+        self.accept()
+
+    def done(self, result: int) -> None:
+        self._render_timer.stop()
+        if self._source is not None:
+            for generation in self._generations:
+                self._source.cancel(generation)
+            try:
+                self._source.tile_ready.disconnect(self._on_tile_ready)
+            except (TypeError, RuntimeError):
+                pass
+        super().done(result)
+
+    def settings(self) -> ContactSheetSettings:
+        return ContactSheetSettings(
+            self._paper[0],
+            self._paper[1],
+            self._dpi,
+            self._label_on(),
+            self.edge_btn.isChecked(),
+            self.order_btn.currentIndex() == _BY_SCENE,
+            self.white_btn.isChecked(),
+            self.film_edges_btn.isChecked(),
+        )
+
+    def kept_frames(self) -> tuple[SheetFrame, ...]:
+        """In sheet order, with the chosen print's configs."""
+        frames = self._variant_frames[self._variant] or self._frames
+        return tuple(frames[i] for i in self.numbers())
+
+    def straight_proof(self) -> bool:
+        return self._variant != _EDITED_TILES
+
+    def aspects(self) -> tuple[float, ...]:
+        """Each kept frame's upright print aspect, in sheet order: the export lays its rows out with these."""
+        return tuple(self._aspects(self.numbers()))
+
+    def numbers(self) -> tuple[int, ...]:
+        """Each kept frame's place on the roll, in sheet order."""
+        return tuple(i for i in self._display if i not in self._left_out)
+
+    def breaks(self) -> tuple[int, ...]:
+        return tuple(self._breaks(self.numbers()))
+
+    def film(self) -> tuple[SheetFormat, str]:
+        return self._format, self._frame_size
+
+    def look(self) -> SheetLook:
+        edge = replace(self._look.edge, printed=self.edge_btn.isChecked())
+        return replace(
+            self._look,
+            edge=edge,
+            label=self._label_text if self._label_on() else "",
+            white_paper=self.white_btn.isChecked(),
+        )

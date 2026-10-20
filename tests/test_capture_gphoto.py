@@ -1,0 +1,1152 @@
+"""GphotoCamera unit tests — a fake libgphoto2, so CI needs no camera.
+
+The fake reproduces the three behaviours that shaped the driver: a choice widget with no
+choices whose value must never be read, asynchronous property writes, and a capture that
+fails unless the event queue was drained.
+"""
+
+import json
+import logging
+import os
+import threading
+import time
+
+import cv2
+import numpy as np
+import pytest
+
+from negpy.infrastructure.capture.base import Camera
+from negpy.infrastructure.capture.gphoto import (
+    CameraClaimedError,
+    GphotoCamera,
+    GphotoError,
+    LiveViewUnsupported,
+    _pin_locale,
+    _safe_value,
+)
+
+# ---- fake libgphoto2 --------------------------------------------------------
+
+
+class _Err(Exception):
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+class _Widget:
+    def __init__(self, fake, name, value, choices, readonly=False, kind="radio"):
+        self._fake, self._name = fake, name
+        self.value, self.choices, self.readonly, self.kind = value, choices, readonly, kind
+
+    def get_type(self):
+        return {"radio": FakeGP.GP_WIDGET_RADIO, "text": FakeGP.GP_WIDGET_TEXT}[self.kind]
+
+    def get_readonly(self):
+        return self.readonly
+
+    def count_choices(self):
+        return len(self.choices)
+
+    def get_choice(self, i):
+        return self.choices[i]
+
+    def get_value(self):
+        if self.kind == "radio" and not self.choices:
+            raise AssertionError("reading a choiceless widget segfaults the real library")
+        return self.value
+
+    def set_value(self, v):
+        self._pending = v
+
+    @property
+    def pending(self):
+        return getattr(self, "_pending", self.value)
+
+
+class _File:
+    def __init__(self, data):
+        self._data = data
+
+    def get_data_and_size(self):
+        return self._data
+
+
+class _Path:
+    folder = "/"
+
+    def __init__(self, name="capt0001.ARW"):
+        self.name = name
+
+
+class _Camera:
+    def __init__(self, fake):
+        self._fake = fake
+
+    def _check(self):
+        if self._fake.gone:
+            raise _Err("[-7] I/O problem")
+
+    def init(self):
+        if self._fake.init_codes:
+            code = self._fake.init_codes.pop(0)
+            self._fake.init_attempts += 1
+            raise _Err(f"[{code}] open refused", code)
+        if self._fake.init_error:
+            raise _Err(self._fake.init_error)
+        self._fake.init_attempts += 1
+        self._fake.opened = True
+
+    def exit(self):
+        self._fake.opened = False
+
+    def get_summary(self):
+        return "Model: FAKE-1\nSerial: x"
+
+    def get_abilities(self):
+        if self._fake.abilities_error:
+            raise _Err("[-1] cannot read abilities")
+        return _Abilities(self._fake.driver_model, self._fake.operations)
+
+    def get_single_config(self, name):
+        self._check()
+        if self._fake.readback_error and self._fake.writes and self._fake.writes[-1][0] == name:
+            raise _Err("[-7] I/O problem during readback")
+        if name not in self._fake.props:
+            raise _Err(f"no property {name}")
+        return self._fake.props[name]
+
+    def set_single_config(self, name, widget):
+        if self._fake.reject_writes:
+            raise _Err("[-2] bad parameters")
+        self._fake.writes.append((name, widget.pending))
+        self._fake.settle(name, widget.pending)
+
+    def capture(self, _kind):
+        if self._fake.undrained:
+            raise _Err("[-1] unspecified error")
+        if self._fake.object_capacity is not None and self._fake.stored_objects >= self._fake.object_capacity:
+            # Fujifilm behaviour (issue #658): the tether buffer holds every un-deleted shot
+            # and the body refuses the next trigger outright once it is full.
+            raise _Err("[-1] unspecified error")
+        self._fake.undrained = True
+        self._fake.captures += 1
+        self._fake.stored_objects += 1
+        return _Path(self._fake.raw_name)
+
+    def file_get(self, _folder, _name, _kind):
+        return _File(b"RAWDATA" * 3)
+
+    def file_delete(self, _folder, _name):
+        if self._fake.reject_deletes:
+            raise _Err("[-2] bad parameters")
+        self._fake.deletes += 1
+        self._fake.stored_objects = max(0, self._fake.stored_objects - 1)
+
+    def capture_preview(self):
+        self._check()
+        if self._fake.preview_error:  # only the preview is broken; the body still answers
+            raise _Err(self._fake.preview_error)
+        if self._fake.late_events or self._fake.event_gap:
+            # Fujifilm behaviour (issue #658): post-shot events left unread block the preview.
+            raise _Err("[-1] Unspecified error")
+        if self._fake.magnifier_stalls and self._fake.props["eoszoom"].value != "1":
+            return _File(b"")  # the D3300 answers busy while enlarged
+        self._fake.previews += 1
+        return _File(b"\xff\xd8JPEG")
+
+    def wait_for_event(self, ms):
+        self._fake.event_waits.append(ms)
+        if self._fake.undrained:
+            self._fake.undrained = False
+            if self._fake.late_events:
+                self._fake.event_gap = True  # the pause that ends an impatient drain early
+            return FakeGP.GP_EVENT_CAPTURE_COMPLETE, None
+        if self._fake.event_gap:
+            self._fake.event_gap = False
+            return FakeGP.GP_EVENT_TIMEOUT, None
+        if self._fake.late_events:
+            self._fake.late_events -= 1
+            return FakeGP.GP_EVENT_CAPTURE_COMPLETE, None
+        return FakeGP.GP_EVENT_TIMEOUT, None
+
+
+class _CameraList:
+    def __init__(self, items):
+        self._items = items
+
+    def count(self):
+        return len(self._items)
+
+    def get_name(self, i):
+        return self._items[i][0]
+
+    def get_value(self, i):
+        return self._items[i][1]
+
+
+class _Abilities:
+    def __init__(self, model, operations):
+        self.model, self.operations = model, operations
+
+
+class FakeGP:
+    GP_WIDGET_RADIO, GP_WIDGET_MENU, GP_WIDGET_TEXT = 5, 6, 2
+    GP_CAPTURE_IMAGE, GP_FILE_TYPE_NORMAL = 0, 1
+    GP_EVENT_TIMEOUT, GP_EVENT_CAPTURE_COMPLETE = 0, 3
+    GP_OPERATION_CAPTURE_PREVIEW, GP_OPERATION_CONFIG = 8, 16
+    GPhoto2Error = _Err
+
+    def __init__(
+        self,
+        *,
+        settle_writes=True,
+        init_error=None,
+        cameras=(("FAKE-1", "usb:1"),),
+        raw_name="capt0001.ARW",
+        magnifier="sony",  # "sony" | "canon" | None
+        aperture_name="f-number",
+        capture_target="sdram",
+        driver_model="USB PTP Class Camera",
+        operations=25,  # CAPTURE_IMAGE | CAPTURE_PREVIEW | CONFIG, as the generic PTP entry reports
+    ):
+        self.driver_model = driver_model
+        self.operations = operations
+        self.abilities_error = False
+        self.preview_error = None  # set to a message so capture_preview fails but config reads do not
+        self.magnifier_stalls = False  # no frames while the magnifier is on
+        self.late_events = 0  # post-shot events the body only hands over after a pause (Fujifilm, #658)
+        self.event_gap = False
+        self.event_waits: list[int] = []  # the quiet-window ms passed to each wait_for_event
+        self.stored_objects = 0  # tethered shots the body still holds (deletes drain this)
+        self.object_capacity = None  # int → refuse captures when full, as the X-T5 does (#658)
+        self.deletes = 0
+        self.reject_deletes = False  # a body whose RAM target refuses the delete
+        self.opened = False
+        self.undrained = False
+        self.gone = False  # set by unplug(): the body stops answering, as on a pulled cable
+        self.reject_writes = False  # a value this body does not offer
+        self.readback_error = False
+        self.captures = self.previews = 0
+        self.writes: list[tuple[str, str]] = []
+        self.init_error = init_error
+        self.init_codes: list[int] = []  # codes init() raises before it succeeds
+        self.init_attempts = 0
+        self.raw_name = raw_name
+        self._cameras = list(cameras)
+        self._settle_writes = settle_writes
+        self.props = {
+            "iso": _Widget(self, "iso", "100", ["Auto", "100", "200"]),
+            "shutterspeed": _Widget(self, "shutterspeed", "1/5", ["1/2", "1/5", "1/10"]),
+            "capturetarget": _Widget(self, "capturetarget", capture_target, ["card", "sdram"]),
+        }
+        # Sony calls it f-number; Canon, Nikon, Fujifilm and Olympus call it aperture.
+        # Either way, a lens with no electronic diaphragm offers no choices, and reading
+        # its value in the real library is a SIGSEGV.
+        self.props[aperture_name] = _Widget(self, aperture_name, None, [], readonly=True)
+        if magnifier == "sony":  # ratio and position packed into one value
+            self.props["focusmagnifier"] = _Widget(self, "focusmagnifier", "Off,320,240", ["Off", "1", "6.9", "13.7"])
+        elif magnifier == "canon":  # ratio only; choices[0] == "1" *is* off
+            self.props["eoszoom"] = _Widget(self, "eoszoom", "1", ["1", "5", "10"])
+        self.Camera = lambda: _Camera(self)
+        self.Camera.autodetect = lambda: _CameraList(self._cameras)
+
+    def unplug(self):
+        self.gone = True
+        self._cameras = []
+
+    def settle(self, name, value):
+        if not self._settle_writes:
+            return
+        widget = self.props[name]
+        # The magnifier echoes the position back alongside the ratio, and clamps it.
+        widget.value = f"{value.split(',')[0]},589,438" if name == "focusmagnifier" else value
+
+
+@pytest.fixture
+def fake():
+    return FakeGP()
+
+
+@pytest.fixture
+def cam(fake):
+    camera = GphotoCamera(gp_module=fake, jpeg_path="/tmp/negpy_t.jpg", settings_path="/tmp/negpy_t.json")
+    camera.open()
+    yield camera
+    camera.close()
+
+
+# ---- the segfault guard -----------------------------------------------------
+
+
+def test_safe_value_refuses_to_read_a_choiceless_widget(fake):
+    # Reading it in the real library dereferences NULL and kills the process.
+    assert _safe_value(fake, fake.props["f-number"]) is None
+    assert _safe_value(fake, fake.props["iso"]) == "100"
+
+
+def test_a_setting_write_republishes_the_settings_file(fake, tmp_path):
+    settings = tmp_path / "lv.json"
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(settings))
+    camera.open()
+    camera.set_shutter(2)  # "1/10"
+    assert json.loads(settings.read_text())["shutter"]["cur"] == 2  # the UI reads the body's state from here
+    camera.close()
+
+
+def test_read_settings_omits_a_property_with_no_choices(cam):
+    settings = cam.read_settings()
+    assert "aperture" not in settings  # the UI greys the stepper out on a missing key
+    assert set(settings) == {"iso", "shutter", "magnifier"}
+
+
+def test_read_settings_reports_the_body_magnifier_state(cam):
+    assert cam.read_settings()["magnifier"] == {"on": False}
+    cam.set_focus_magnifier_at(320, 240)
+    assert cam.read_settings()["magnifier"] == {"on": True}  # read off the body's echo, "6.9,589,438"
+    cam.set_focus_magnifier(False)
+    assert cam.read_settings()["magnifier"] == {"on": False}
+
+
+def test_sonys_reposition_only_step_reads_as_off(fake, cam):
+    fake.props["focusmagnifier"].value = "1,320,240"  # the body's own button, first press
+    assert cam.read_settings()["magnifier"] == {"on": False}
+
+
+def test_an_unreadable_magnifier_omits_the_entry_and_keeps_the_rest(fake, cam):
+    fake.props["focusmagnifier"].value = None
+    settings = cam.read_settings()
+    assert "magnifier" not in settings
+    assert set(settings) == {"iso", "shutter"}
+
+
+def test_read_settings_has_no_magnifier_entry_for_a_body_without_one():
+    camera = GphotoCamera(gp_module=FakeGP(magnifier=None))
+    camera.open()
+    assert "magnifier" not in camera.read_settings()
+    camera.close()
+
+
+def test_read_settings_shape_matches_the_ui_contract(cam):
+    iso = cam.read_settings()["iso"]
+    assert iso["cur"] == 1  # index of "100" in the body's full choice list
+    assert iso["writable"] is True
+    # "Auto" is dropped (a scan wants a fixed ISO); survivors keep their original raw index.
+    assert iso["options"] == [{"label": "100", "raw": 1}, {"label": "200", "raw": 2}]
+
+
+def test_read_settings_drops_auto_and_mfnr_pseudo_isos(fake):
+    # Sony lists "Auto ISO" and low "Multi Frame Noise Reduction" pseudo-ISOs the scan can't use.
+    fake.props["iso"] = _Widget(fake, "iso", "100", ["Auto ISO", "80 Multi Frame Noise Reduction", "100", "125"])
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    options = camera.read_settings()["iso"]["options"]
+    assert [o["label"] for o in options] == ["100", "125"]  # only fixed numeric ISOs
+    assert [o["raw"] for o in options] == [2, 3]  # original positions in the full list
+    camera.close()
+
+
+def test_read_settings_switches_the_body_off_auto_iso(fake):
+    # On Auto/MFNR the stepper can't show the value (it was filtered), so instead of faking a fixed
+    # ISO the body is switched to its lowest real one, and that is reported — no discrepancy.
+    fake.props["iso"] = _Widget(fake, "iso", "Auto ISO", ["Auto ISO", "80 Multi Frame Noise Reduction", "100", "125"])
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    settings = camera.read_settings()["iso"]
+    assert ("iso", "100") in fake.writes  # switched off Auto to the lowest fixed ISO
+    assert settings["cur"] == 2  # 100's raw index in the full list → stepper and body agree
+    camera.close()
+
+
+# ---- capture ----------------------------------------------------------------
+
+
+def test_gphoto_camera_satisfies_the_camera_protocol(cam):
+    assert isinstance(cam, Camera)
+
+
+def test_capture_writes_the_raw_and_drains_events(cam, fake, tmp_path):
+    out = tmp_path / "Roll1_Frame001_R.ARW"
+    assert cam.capture(str(out)) == str(out)
+    assert out.read_bytes() == b"RAWDATA" * 3
+    cam._post_shot.join()  # a successful shot drains on a worker; wait before asserting
+    assert not fake.undrained  # a leftover event makes the *next* capture fail
+
+
+def test_three_captures_in_a_row_succeed(cam, tmp_path):
+    # Without the drain the second capture raises "[-1] unspecified error".
+    for channel in "RGB":
+        cam.capture(str(tmp_path / f"f_{channel}.ARW"))
+
+
+def test_capture_deletes_the_downloaded_shot_off_the_camera(cam, fake, tmp_path):
+    cam.capture(str(tmp_path / "f.ARW"))
+    assert fake.deletes == 1 and fake.stored_objects == 0
+
+
+def test_captures_outlast_a_fuji_style_tether_buffer(fake, tmp_path):
+    """Issue #658: the X-T5 keeps every un-deleted tethered shot and refuses the 13th capture
+    once ~1 GB is held (both reporter sessions died at exactly shot #13). With the delete
+    after every download the buffer never fills, so a roll scans through."""
+    fake.object_capacity = 2
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    for i in range(6):
+        camera.capture(str(tmp_path / f"f{i}.ARW"))
+    assert fake.captures == 6  # far past the capacity a delete-less client wedges at
+    camera.close()
+
+
+def test_a_refused_delete_does_not_fail_the_capture(cam, fake, tmp_path):
+    fake.reject_deletes = True  # e.g. a self-recycling RAM target that has nothing to delete
+    out = cam.capture(str(tmp_path / "f.ARW"))
+    assert out.endswith(".ARW")  # the image is already downloaded; the delete is best-effort
+
+
+def test_capture_sets_the_shutter_first(cam, fake, tmp_path):
+    cam.capture(str(tmp_path / "f.ARW"), shutter="1/10")
+    assert ("shutterspeed", "1/10") in fake.writes
+
+
+def test_capture_rejects_a_shutter_the_camera_will_not_accept(cam, fake, tmp_path):
+    fake.reject_writes = True
+
+    with pytest.raises(GphotoError, match="could not set shutter"):
+        cam.capture(str(tmp_path / "f.ARW"), shutter="1/10")
+
+    assert fake.captures == 0
+
+
+def test_capture_rejects_a_shutter_that_never_settles(cam, fake, tmp_path, monkeypatch):
+    fake._settle_writes = False
+    clock = iter((0.0, 4.0))
+    monkeypatch.setattr("negpy.infrastructure.capture.gphoto.time.monotonic", lambda: next(clock))
+
+    with pytest.raises(GphotoError, match="did not settle"):
+        cam.capture(str(tmp_path / "f.ARW"), shutter="1/10")
+
+    assert fake.captures == 0
+
+
+def test_capture_writes_the_shutter_even_when_the_body_reports_it(cam, fake, tmp_path):
+    cam.capture(str(tmp_path / "f.ARW"), shutter="1/5")  # the cache says 1/5; the dial may not
+    assert ("shutterspeed", "1/5") in fake.writes
+
+
+def test_capture_forces_the_preset_iso_and_aperture(cam, fake, tmp_path):
+    fake.props["f-number"] = _Widget(fake, "f-number", "8", ["5.6", "8", "11"])  # an electronic lens
+    cam.capture(str(tmp_path / "f.ARW"), iso="200", aperture="11")
+    assert ("iso", "200") in fake.writes  # a drifted body is pulled back to the preset's exposure
+    assert ("f-number", "11") in fake.writes
+
+
+def test_capture_writes_iso_that_reads_as_set(cam, fake, tmp_path):
+    cam.capture(str(tmp_path / "f.ARW"), iso="100")  # the cache says ISO 100; the dial may not
+    assert ("iso", "100") in fake.writes
+
+
+def test_capture_tolerates_an_iso_the_body_rejects(cam, fake, tmp_path):
+    fake.reject_writes = True  # unlike the shutter, a rejected ISO warns and the scan proceeds
+    out = cam.capture(str(tmp_path / "f.ARW"), iso="200")
+    assert out.endswith(".ARW")  # captured anyway, not raised
+
+
+def test_capture_failure_raises_gphoto_error(cam, fake, tmp_path):
+    fake.undrained = True  # simulate a queue the driver failed to drain
+    with pytest.raises(GphotoError):
+        cam.capture(str(tmp_path / "f.ARW"))
+
+
+def test_capture_rejects_processed_jpeg_instead_of_accepting_it_as_raw(tmp_path):
+    fake = FakeGP(raw_name="IMG_0001.JPG")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+
+    with pytest.raises(GphotoError, match="camera to RAW"):
+        camera.capture(str(tmp_path / "Roll1_Frame001_R.raw"))
+
+    assert not (tmp_path / "Roll1_Frame001_R.JPG").exists()
+    assert not fake.undrained
+    camera.close()
+
+
+# ---- properties -------------------------------------------------------------
+
+
+def test_set_iso_writes_the_chosen_label(cam, fake):
+    cam.set_iso(2)
+    assert _settings_writes(fake) == [("iso", "200")]
+
+
+def test_set_choice_refuses_an_index_whose_label_moved(cam, fake):
+    cam.set_iso(1, "200")  # the body lists "100" at index 1: the panel's list is from another body
+    assert ("iso", "200") not in _settings_writes(fake) and _settings_writes(fake) == []
+
+
+def test_set_choice_ignores_an_out_of_range_index(cam, fake):
+    cam.set_iso(99)
+    assert _settings_writes(fake) == []
+
+
+def test_a_write_that_never_settles_is_reported_not_raised(fake, caplog):
+    fake._settle_writes = False
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    camera._set_verified("iso", "200", settle_s=0.05)
+    assert "did not settle" in caplog.text
+
+
+def test_a_readback_error_is_reported_not_raised(cam, fake, caplog):
+    fake.readback_error = True
+
+    assert cam._set_verified("iso", "200", settle_s=0.05) is False
+    assert "could not verify iso" in caplog.text
+
+
+# ---- focus magnifier --------------------------------------------------------
+
+
+def test_magnifier_ratios_are_read_from_the_body(cam):
+    # ['Off', '1', '6.9', '13.7'] -> the first step only repositions, so 'on' is 6.9.
+    assert cam._probe_magnifier() is not None
+    assert cam._magnifier_ratios == ("6.9", "13.7")
+    assert cam._magnifier_off == "Off"
+
+
+# ---- other vendors ----------------------------------------------------------
+
+
+def test_a_body_without_a_magnifier_disables_it_instead_of_raising():
+    """Most bodies expose no magnifier at all, and an exception here would cross a Qt slot
+    and abort the process."""
+    fake = FakeGP(magnifier=None)
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    assert camera._probe_magnifier() is None
+    camera.set_focus_magnifier_at(100, 100)  # must not raise
+    camera.set_focus_magnifier(True)
+    camera.set_focus_magnifier(False)
+    assert _settings_writes(fake) == []  # nothing was sent to the body
+    camera.close()
+
+
+def test_aperture_is_found_under_the_vendor_s_own_name():
+    # Canon, Nikon, Fujifilm and Olympus expose "aperture" rather than "f-number".
+    fake = FakeGP(aperture_name="aperture")
+    fake.props["aperture"] = _Widget(fake, "aperture", "5.6", ["2.8", "5.6", "8"])
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    assert camera._property("aperture") == "aperture"
+    assert camera.read_settings()["aperture"]["cur"] == 1
+    camera.set_aperture(2)
+    assert ("aperture", "8") in fake.writes
+    camera.close()
+
+
+def test_reopening_for_another_body_reprobes_property_names():
+    fake = FakeGP(aperture_name="f-number")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    assert "aperture" not in camera.read_settings()
+    camera.close()
+
+    del fake.props["f-number"]
+    fake.props["aperture"] = _Widget(fake, "aperture", "5.6", ["2.8", "5.6", "8"])
+    camera.open()
+    camera.set_aperture(2)
+
+    assert ("aperture", "8") in fake.writes
+    camera.close()
+
+
+def test_the_raw_suffix_comes_from_the_camera(tmp_path):
+    # A Canon writes .CR3, a Nikon .NEF. Inventing ".ARW" would mislabel both.
+    fake = FakeGP(raw_name="IMG_0001.CR3")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    written = camera.capture(str(tmp_path / "Roll1_Frame001_R.raw"))
+    assert written == str(tmp_path / "Roll1_Frame001_R.CR3")
+    assert (tmp_path / "Roll1_Frame001_R.CR3").exists()
+    camera.close()
+
+
+def test_magnifier_position_is_kept_off_the_edges(cam, fake):
+    # The body reads (0, 0) as "switch off", so the origin must never be sent.
+    cam.set_focus_magnifier_at(0, 0)
+    name, value = fake.writes[-1]
+    assert name == "focusmagnifier"
+    ratio, x, y = value.split(",")
+    assert ratio == "6.9" and int(x) > 0 and int(y) > 0
+
+
+def test_magnifier_position_is_clamped_into_the_grid(cam, fake):
+    cam.set_focus_magnifier_at(9999, 9999)
+    _name, value = fake.writes[-1]
+    _ratio, x, y = value.split(",")
+    assert int(x) <= 640 and int(y) <= 480
+
+
+def test_magnifier_write_is_fire_and_forget(cam, fake, caplog):
+    # The body takes ~1-2 s to engage the magnifier, and polling the read-back for that whole time
+    # holds the single PTP claim and freezes the live preview (that freeze is the click-to-zoom
+    # lag). So the write is fire-and-forget: sent, then return without a read-back poll — even on a
+    # body that never echoes the value back, there is no settle timeout and no freeze.
+    fake._settle_writes = False  # the body would never confirm the write
+    cam.set_focus_magnifier_at(100, 100)
+    assert fake.writes[-1][0] == "focusmagnifier"  # the aim/zoom write was still sent
+    assert "did not settle" not in caplog.text  # but nothing waited on the read-back
+
+
+def test_magnifier_off_writes_the_packed_off_value(cam, fake):
+    cam.set_focus_magnifier(False)  # fresh session → default aim point (320, 240)
+    assert ("focusmagnifier", "Off,320,240") in fake.writes
+
+
+def test_a_canon_style_magnifier_zooms_without_aiming(caplog):
+    caplog.set_level(logging.INFO)
+    """Canon splits ratio and position, and only the packed Sony form carries a coordinate
+    space we know — so the click zooms, it just cannot aim."""
+    fake = FakeGP(magnifier="canon")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    assert camera._probe_magnifier() is not None
+    assert camera._magnifier_ratios == ("5", "10")  # choices[0] == "1" is off, not a step
+
+    camera.set_focus_magnifier_at(200, 150)
+    assert fake.writes[-1] == ("eoszoom", "5")  # zoomed, no position sent
+    assert "cannot be aimed" in caplog.text
+
+    camera.set_focus_magnifier(False)
+    assert fake.writes[-1] == ("eoszoom", "1")
+    camera.close()
+
+
+def test_reopening_for_another_body_reprobes_the_magnifier():
+    fake = FakeGP(magnifier="sony")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    camera.set_focus_magnifier(True)
+    assert fake.writes[-1][0] == "focusmagnifier"
+    camera.close()
+
+    del fake.props["focusmagnifier"]
+    fake.props["eoszoom"] = _Widget(fake, "eoszoom", "1", ["1", "5", "10"])
+    fake.writes.clear()
+    camera.open()
+    camera.set_focus_magnifier(True)
+
+    assert fake.writes[-1] == ("eoszoom", "5")
+    camera.close()
+
+
+def test_reopening_resets_the_magnifier_aim_to_centre():
+    fake = FakeGP(magnifier="sony")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    camera.set_focus_magnifier_at(100, 100)
+    camera.close()
+
+    fake.writes.clear()
+    camera.open()
+    camera.set_focus_magnifier(True)
+
+    assert fake.writes[-1] == ("focusmagnifier", "6.9,320,240")
+    camera.close()
+
+
+def test_reopening_resets_the_unavailable_aim_warning(caplog):
+    caplog.set_level(logging.INFO)
+    fake = FakeGP(magnifier="canon")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    camera.set_focus_magnifier_at(100, 100)
+    assert "cannot be aimed" in caplog.text
+    camera.close()
+
+    caplog.clear()
+    camera.open()
+    camera.set_focus_magnifier_at(100, 100)
+
+    assert "cannot be aimed" in caplog.text
+    camera.close()
+
+
+# ---- live view --------------------------------------------------------------
+
+
+def test_a_fresh_camera_is_not_open(fake):
+    assert not GphotoCamera(gp_module=fake).is_open()
+
+
+def test_unplugged_camera_stops_reporting_itself_open(fake, tmp_path):
+    """A handle left behind by a vanished body must not keep claiming to be open."""
+    import time
+
+    deaths: list[str] = []
+    camera = GphotoCamera(
+        gp_module=fake,
+        jpeg_path=str(tmp_path / "lv.jpg"),
+        settings_path=str(tmp_path / "lv.json"),
+        on_preview_died=deaths.append,
+    )
+    camera.start()
+    assert camera.is_open()
+
+    fake.unplug()  # every camera call now raises, as it does when the cable is pulled
+    for _ in range(300):
+        if not camera.is_open():
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("the session still reports itself open")
+    assert not camera.is_running()  # the preview thread gave up rather than spinning forever
+    assert len(deaths) == 1  # the death was reported, not swallowed (issue #617's silent hang)
+    camera.close()
+
+
+def test_reopening_replaces_a_dead_handle(fake):
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    camera._alive = False  # as the preview thread marks it when the body stops answering
+    camera.open()  # must tear the corpse down and init a fresh session, not return early
+    assert camera.is_open()
+    camera.close()
+
+
+def test_live_view_publishes_frames_and_settings(fake, tmp_path):
+    jpeg, settings = tmp_path / "lv.jpg", tmp_path / "lv.json"
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(jpeg), settings_path=str(settings))
+    camera.start()
+    try:
+        for _ in range(200):
+            if jpeg.exists() and settings.exists():
+                break
+            import time
+
+            time.sleep(0.01)
+    finally:
+        camera.close()
+    assert jpeg.read_bytes().startswith(b"\xff\xd8")
+    assert set(json.loads(settings.read_text())) == {"iso", "shutter", "magnifier", "pid"}
+    assert not camera.is_running()
+
+
+def test_live_view_is_refused_on_a_body_without_the_preview_ability(tmp_path):
+    """Issue #621: calling capture_preview on an a6000 wedges its PTP session until the body is
+    power-cycled, so the refusal has to come before the first call, not after three failures."""
+    fake = FakeGP(driver_model="Sony Alpha-A6000 (Control)", operations=49)  # IMAGE|CONFIG|TRIGGER
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"))
+
+    with pytest.raises(LiveViewUnsupported, match="does not support live view"):
+        camera.start()
+
+    assert fake.previews == 0  # the wedge is avoided, not merely reported
+    assert not camera.is_running()
+    assert camera.is_open()  # the session itself stays usable — this body still scans
+    camera.close()
+
+
+def test_a_broken_preview_keeps_the_session_alive_when_the_camera_still_answers(fake, tmp_path):
+    """Issue #658: a Fujifilm returns [-1] from capture_preview forever while it keeps shooting.
+    Dropping the session there kills a working scan, and the reopen loop that follows walks the
+    body off the USB bus."""
+    import time
+
+    unusable: list[str] = []
+    died: list[str] = []
+    camera = GphotoCamera(
+        gp_module=fake,
+        jpeg_path=str(tmp_path / "lv.jpg"),
+        settings_path=str(tmp_path / "lv.json"),
+        on_preview_died=died.append,
+        on_preview_unusable=unusable.append,
+    )
+    camera.start()
+    fake.preview_error = "[-1] Unspecified error"  # only the preview breaks; config reads still work
+
+    for _ in range(300):
+        if not camera.is_running():
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("the preview thread never gave up")
+
+    assert unusable and not died  # reported as "no preview", not as a dead camera
+    assert camera.is_open()  # the session a scan needs is untouched
+    camera.close()
+
+
+def test_a_body_with_a_broken_preview_is_not_restarted(fake, tmp_path):
+    """Restarting is what turns one failed preview into a reconnect loop."""
+    import time
+
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(tmp_path / "lv.json"))
+    camera.start()
+    fake.preview_error = "[-1] Unspecified error"
+    for _ in range(300):
+        if not camera.is_running():
+            break
+        time.sleep(0.01)
+
+    previews = fake.previews
+    with pytest.raises(LiveViewUnsupported, match="live view does not work"):
+        camera.start()
+    assert fake.previews == previews  # refused without touching the body again
+    camera.close()
+
+
+def test_fuji_gets_a_patient_event_drain(tmp_path):
+    """The X-T5 delivers post-shot events with pauses past 50 ms; a drain that stops at the
+    first quiet 50 ms leaves them unread, which blocks the next preview (issue #658)."""
+    fuji = FakeGP(driver_model="Fuji Fujifilm X-T5", operations=25)
+    camera = GphotoCamera(gp_module=fuji, jpeg_path=str(tmp_path / "a.jpg"))
+    camera.open()
+    camera._drain_events()
+    assert fuji.event_waits[-1] == 300  # waits out Fujifilm's inter-event pauses
+    camera.close()
+
+    other = FakeGP()
+    camera = GphotoCamera(gp_module=other, jpeg_path=str(tmp_path / "b.jpg"))
+    camera.open()
+    camera._drain_events()
+    assert other.event_waits[-1] == 50  # everyone else keeps the snappy window
+    camera.close()
+
+
+def test_the_preview_never_drains_before_a_capture_has_happened(fake, tmp_path):
+    """Issue #745: on a freshly opened Canon EOS, wait_for_event with nothing pending
+    segfaults the process, and no `except` can catch that. Nothing but an actual still may
+    arm the preview loop's drain."""
+    import time
+
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(tmp_path / "lv.json"))
+    camera.start()
+    for _ in range(300):
+        if fake.previews >= 3:
+            break
+        time.sleep(0.01)
+
+    assert fake.previews >= 3  # the stream is genuinely running
+    assert fake.event_waits == []  # ...and never touched the event queue
+    camera.close()
+
+
+def test_preview_survives_a_still_that_leaves_late_events(fake, tmp_path):
+    """Issue #658's core failure: events the body hands over only after a pause killed every
+    capture_preview after the first still. The preview thread now drains before its first
+    frame after a capture (and before any retry), so the stream survives."""
+    import time
+
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(tmp_path / "lv.json"))
+    camera.start()
+    for _ in range(300):
+        if fake.previews:
+            break
+        time.sleep(0.01)
+
+    fake.late_events = 2  # this still's events arrive with a pause the overlapped drain trips over
+    camera.capture(str(tmp_path / "f.ARW"))
+    before = fake.previews
+    for _ in range(300):
+        if fake.previews > before:
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("the preview never came back after the still")
+
+    assert camera.is_running()  # not degraded, not dropped — the stream simply continued
+    assert fake.late_events == 0 and not fake.event_gap  # the queue was actually cleared
+    camera.close()
+
+
+def test_an_idle_session_publishes_on_request_and_a_streaming_one_leaves_it_to_the_preview(fake, tmp_path):
+    settings = tmp_path / "lv.json"
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(settings))
+    camera.publish_settings()
+    assert not settings.exists()  # closed: nothing to read
+    camera.open()
+    camera.publish_settings()
+    assert set(json.loads(settings.read_text())) == {"iso", "shutter", "magnifier", "pid"}
+    settings.unlink()
+    camera.is_running = lambda: True  # the preview thread owns the publish while it streams
+    camera.publish_settings()
+    assert not settings.exists()
+    camera.close()
+
+
+def test_refusing_live_view_still_publishes_the_camera_settings(tmp_path):
+    """The preview loop is what normally writes them, so a body that never streams would leave
+    the scan window's ISO/shutter steppers empty and its preset exposure unresolvable."""
+    settings = tmp_path / "lv.json"
+    fake = FakeGP(driver_model="Sony Alpha-A6000 (Control)", operations=49)
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(settings))
+
+    with pytest.raises(LiveViewUnsupported):
+        camera.start()
+
+    assert set(json.loads(settings.read_text())) == {"iso", "shutter", "magnifier", "pid"}
+    camera.close()
+
+
+def test_mtp_mode_is_reported_as_a_wrong_usb_mode_not_a_missing_feature(tmp_path):
+    """The same body usually lists a Control entry *with* preview, so blaming the camera would
+    send the user chasing a limit that does not exist."""
+    fake = FakeGP(driver_model="Sony Alpha-A7 IV (MTP mode)", operations=1)
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"))
+
+    with pytest.raises(LiveViewUnsupported, match="PC Remote"):
+        camera.start()
+    camera.close()
+
+
+def test_an_unlisted_body_is_trusted_rather_than_blocked(fake, tmp_path):
+    """The generic PTP entry advertises everything, and bodies that match it (the a7C II) work
+    fine — so a missing entry must never gate live view off."""
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(tmp_path / "lv.json"))
+    assert camera.capabilities.preview and camera.capabilities.config  # optimistic while closed
+    camera.start()
+    assert camera.is_running()
+    assert camera.capabilities.generic  # matched the catch-all entry, and streams regardless
+    camera.close()
+
+
+def test_unreadable_abilities_do_not_block_a_working_camera(fake, tmp_path):
+    """Introspection is advisory: a body whose abilities cannot be read must still stream."""
+    fake.abilities_error = True
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(tmp_path / "lv.json"))
+    camera.start()
+    assert camera.is_running()
+    camera.close()
+
+
+def test_capture_target_is_moved_into_memory():
+    """Canon and Nikon default to the card and refuse to shoot without one; the option is
+    named differently everywhere, so match the word rather than a label."""
+    fake = FakeGP(capture_target="card")
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    assert ("capturetarget", "sdram") in fake.writes
+    camera.close()
+
+
+def test_capture_target_left_alone_when_the_body_offers_no_memory_option(caplog):
+    caplog.set_level(logging.INFO)
+    fake = FakeGP(capture_target="card")
+    fake.props["capturetarget"] = _Widget(fake, "capturetarget", "card", ["card"])
+    camera = GphotoCamera(gp_module=fake)
+    camera.open()
+    assert _settings_writes(fake) == []
+    assert "no in-memory capture target" in caplog.text
+    camera.close()
+
+
+def test_setting_a_value_the_body_rejects_warns_instead_of_raising(cam, fake, caplog):
+    """A value the body offers but refuses at write time (mode-locked dial, busy body). The
+    scan should degrade to the current exposure, not die."""
+    fake.reject_writes = True
+    assert cam._set_verified("iso", "200") is False  # "200" IS on this body's list
+    assert "could not set iso" in caplog.text
+
+
+def test_pin_locale_overrides_a_preset_language(monkeypatch):
+    """Linux desktops ship LANGUAGE preset (e.g. 'de_DE:de'); it must be overridden, not
+    left in place, or gphoto's choice strings stay translated and the word-matched lookups
+    miss."""
+    monkeypatch.setenv("LANGUAGE", "de_DE:de")
+    _pin_locale()
+    assert os.environ["LANGUAGE"] == "C"
+
+
+def test_a_value_the_body_never_published_is_refused_not_written(cam, fake, caplog):
+    """Issue #768: a Nikon D600 was handed '0.4' from the built-in (Sony-spelled) ladder.
+    libgphoto2 takes the string, the camera ignores it, and the only symptom is a read-back that
+    never settles. Refuse up front and name what the body does offer."""
+    with caplog.at_level(logging.WARNING):
+        assert cam._set_verified("shutterspeed", "0.4") is False
+
+    assert _settings_writes(fake) == []  # nothing was sent to the body
+    message = caplog.text
+    assert "does not offer" in message and "1/5" in message  # the body's real choices are named
+
+
+def test_open_retries_a_transport_error_that_clears_itself(fake, monkeypatch):
+    # A body that is enumerated but momentarily busy refuses the open and accepts it moments
+    # later. Surfacing that first refusal sent users hunting for a cause that had already gone,
+    # and on macOS it named apps that were not even running.
+    monkeypatch.setattr("negpy.infrastructure.capture.gphoto.time.sleep", lambda _s: None)
+    # -10 is a timeout the reporter's log shows clearing in a second; -99 is a code no body has
+    # ever handed us, and it must be retried just the same, or the next camera's hiccup gets no
+    # retry only because nobody has met it yet.
+    fake.init_codes = [-10, -99]
+    camera = GphotoCamera(gp_module=fake, jpeg_path="/tmp/negpy_t.jpg", settings_path="/tmp/negpy_t.json")
+
+    camera.open()
+
+    assert camera.is_open()
+    assert fake.init_attempts == 3  # two refusals absorbed, third opened
+    camera.close()
+
+
+def test_open_gives_up_on_a_transport_error_that_does_not_clear(fake, monkeypatch):
+    # The retries are bounded, and what reaches the user names the transport, never a list of
+    # applications that have nothing to do with the failure.
+    monkeypatch.setattr("negpy.infrastructure.capture.gphoto.time.sleep", lambda _s: None)
+    fake.init_codes = [-10, -10, -10, -10]
+    camera = GphotoCamera(gp_module=fake, jpeg_path="/tmp/negpy_t.jpg", settings_path="/tmp/negpy_t.json")
+
+    with pytest.raises(GphotoError, match="could not open the camera") as e:
+        camera.open()
+    assert "Preview" not in str(e.value) and "Image Capture" not in str(e.value)
+
+
+def test_open_never_retries_a_claim_conflict(fake, monkeypatch):
+    # Whoever holds a PTP body keeps it for minutes, so retrying only delays the one message
+    # that explains what happened. It must be typed, too: the camera dot reads that type.
+    monkeypatch.setattr("negpy.infrastructure.capture.gphoto.time.sleep", lambda _s: None)
+    fake.init_codes = [-53, -53, -53, -53]
+    camera = GphotoCamera(gp_module=fake, jpeg_path="/tmp/negpy_t.jpg", settings_path="/tmp/negpy_t.json")
+
+    with pytest.raises(CameraClaimedError):
+        camera.open()
+    assert fake.init_attempts == 1  # refused once, reported at once
+
+
+# ---- a magnifier that stops the stream ---------------------------------------
+
+
+def _settings_writes(fake):
+    """The writes after open's own capturetarget write."""
+    return [w for w in fake.writes if w[0] != "capturetarget"]
+
+
+def _wait_for(condition, what):
+    import time
+
+    for _ in range(300):
+        if condition():
+            return
+        time.sleep(0.01)
+    raise AssertionError(what)
+
+
+def test_a_magnifier_that_stops_the_stream_is_switched_off_and_retired(tmp_path):
+    fake = FakeGP(magnifier="canon")
+    fake.magnifier_stalls = True
+    reasons: list[str] = []
+    camera = GphotoCamera(
+        gp_module=fake,
+        jpeg_path=str(tmp_path / "lv.jpg"),
+        settings_path=str(tmp_path / "lv.json"),
+        on_magnifier_unusable=reasons.append,
+    )
+    camera.start()
+    _wait_for(lambda: fake.previews > 0, "the preview never started")
+    camera.set_focus_magnifier_at(320, 240)
+    _wait_for(lambda: reasons, "the stalled magnifier was never reported")
+
+    assert fake.props["eoszoom"].value == "1"  # back at full frame
+    before = fake.previews
+    _wait_for(lambda: fake.previews > before, "the preview did not resume")
+    assert camera.is_running()
+
+    writes = len(fake.writes)
+    camera.set_focus_magnifier_at(320, 240)
+    assert len(fake.writes) == writes
+    assert len(reasons) == 2
+    camera.close()
+
+
+def test_a_body_known_to_stall_never_engages_its_magnifier():
+    fake = FakeGP(magnifier="canon", driver_model="Nikon DSC D3300")
+    reasons: list[str] = []
+    camera = GphotoCamera(gp_module=fake, on_magnifier_unusable=reasons.append)
+    camera.open()
+    writes = len(fake.writes)
+    camera.set_focus_magnifier_at(320, 240)
+    assert len(fake.writes) == writes
+    assert len(reasons) == 1
+    camera.close()
+
+
+# ---- frames for computer-vision alignment ------------------------------------
+
+
+class _AlivePreview:
+    def is_alive(self):
+        return True
+
+
+def _preview_camera(tmp_path):
+    """A camera with only the preview-publication state; no libgphoto2 involved."""
+    camera = object.__new__(GphotoCamera)
+    camera._preview_lock = threading.Lock()
+    camera._last_preview_jpeg = None
+    camera._preview_seq = 0
+    camera._stop = threading.Event()
+    camera._preview = _AlivePreview()
+    camera._jpeg_path = str(tmp_path / "frame.jpg")
+    return camera
+
+
+def _jpeg_bytes() -> bytes:
+    ok, buf = cv2.imencode(".jpg", np.zeros((4, 6, 3), dtype=np.uint8))
+    assert ok
+    return buf.tobytes()
+
+
+def test_publish_frame_advances_sequence_and_wait_returns_bgr(tmp_path):
+    camera = _preview_camera(tmp_path)
+    data = _jpeg_bytes()
+    before = camera.preview_sequence()
+
+    camera._publish_frame(data)
+
+    assert camera.preview_sequence() == before + 1
+    frame, seq = camera.wait_preview_frame(after_seq=before, timeout=0.5)
+    assert seq == before + 1
+    assert frame is not None
+    assert frame.dtype == np.uint8
+    assert frame.shape == (4, 6, 3)
+    assert (tmp_path / "frame.jpg").read_bytes() == data
+
+
+def test_wait_preview_frame_times_out_with_the_current_sequence(tmp_path):
+    camera = _preview_camera(tmp_path)
+    started = time.monotonic()
+
+    frame, seq = camera.wait_preview_frame(after_seq=0, timeout=0.12)
+
+    assert frame is None
+    assert seq == 0
+    assert time.monotonic() - started >= 0.1
+
+
+def test_wait_preview_frame_waits_for_a_frame_newer_than_the_caller_has(tmp_path):
+    camera = _preview_camera(tmp_path)
+    camera._publish_frame(_jpeg_bytes())
+
+    # Already seen this frame: an equal sequence must not be handed out again.
+    frame, seq = camera.wait_preview_frame(after_seq=1, timeout=0.12)
+    assert frame is None
+    assert seq == 1
+
+
+def test_wait_preview_frame_returns_none_for_a_broken_jpeg(tmp_path):
+    camera = _preview_camera(tmp_path)
+    camera._publish_frame(b"not a jpeg")
+
+    frame, seq = camera.wait_preview_frame(after_seq=-1, timeout=0.3)
+
+    assert frame is None
+    assert seq == 1
+
+
+def test_wait_preview_frame_returns_immediately_when_preview_is_stopped(tmp_path):
+    camera = _preview_camera(tmp_path)
+    camera._preview = None
+    started = time.monotonic()
+
+    frame, seq = camera.wait_preview_frame(after_seq=7, timeout=5.0)
+
+    assert (frame, seq) == (None, 0)
+    assert time.monotonic() - started < 0.5

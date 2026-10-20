@@ -1,0 +1,336 @@
+"""Signal wiring of the right panel's analysis refresh, and the outer Roll / Frame /
+Metadata / Export / Scan tab switch.
+
+_paint_negative_peek emits image_updated only, never metrics_available, so the
+image_updated path must refresh the histograms itself or entering Peek Negative
+leaves the chart in print mode.
+
+Stubs on the unbound methods throughout: no test in this repo constructs a real
+RightPanel, since it pulls in a full chain of sidebars that need a real controller.
+"""
+
+from typing import Optional
+from unittest.mock import MagicMock
+
+import pytest
+
+from negpy.desktop.session import AppState
+from negpy.desktop.view.sidebar.right_panel import RightPanel, saved_group_key
+
+
+def _panel_stub(last_metrics: dict, peek_frame: Optional[dict] = None) -> MagicMock:
+    panel = MagicMock()
+    state = AppState(last_metrics=last_metrics, negative_peek=peek_frame is not None, peek_frame=peek_frame)
+    panel.controller.state = panel.controller.session.state = state
+    panel._clip_fracs = (None, None)
+    # Nothing is being soft-proofed in these stubs, so the printability row is absent.
+    panel._gamut_fraction.return_value = None
+    return panel
+
+
+def test_update_analysis_refreshes_histograms() -> None:
+    metrics = {"interactive": False, "histogram_density": [1.0]}
+    panel = _panel_stub(metrics, peek_frame={"interactive": False})
+
+    RightPanel._update_analysis(panel)
+
+    panel._update_histograms.assert_called_once_with(metrics)
+
+
+def test_update_analysis_tracks_mid_gesture_frames() -> None:
+    metrics = {"interactive": True, "histogram_density": [1.0]}
+    panel = _panel_stub(metrics)
+
+    RightPanel._update_analysis(panel)
+
+    panel._update_histograms.assert_called_once_with(metrics)
+
+
+def test_a_peek_refreshes_over_a_stale_interactive_print() -> None:
+    """Flat Peek renders with readback_metrics=False, so the print can still say interactive."""
+    metrics = {"interactive": True, "histogram_density": [1.0]}
+    panel = _panel_stub(metrics, peek_frame={"interactive": False})
+
+    RightPanel._update_analysis(panel)
+
+    panel._update_histograms.assert_called_once_with(metrics)
+
+
+GROUP_KEYS = ["roll", "frame", "metadata", "export", "scan"]
+
+
+def _group_panel_stub(*, active_group: int = 0) -> MagicMock:
+    panel = MagicMock()
+    panel._group_buttons = [MagicMock() for _ in GROUP_KEYS]
+    panel._group_keys = list(GROUP_KEYS)
+    panel._scan_group_index = GROUP_KEYS.index("scan")
+    panel._active_group = active_group
+    return panel
+
+
+def test_switch_group_persists_the_key_and_updates_the_stack():
+    panel = _group_panel_stub()
+
+    RightPanel._switch_group(panel, 1)
+
+    panel.controller.session.repo.save_global_setting.assert_called_once_with("right_panel_group", "frame")
+    panel.group_stack.setCurrentIndex.assert_called_once_with(1)
+    panel.group_switcher.set_pinned.assert_called_once_with(1)
+    assert panel._active_group == 1
+    panel._group_buttons[1].setChecked.assert_called_once_with(True)
+    panel._group_buttons[0].setChecked.assert_called_once_with(False)
+
+
+def test_analysis_shows_on_the_roll_and_frame_tabs_only():
+    panel = _group_panel_stub()
+
+    for index, key in enumerate(panel._group_keys):
+        panel.analysis_section.reset_mock()
+        RightPanel._switch_group(panel, index)
+        panel.analysis_section.setVisible.assert_called_once_with(key in ("roll", "frame"))
+
+
+def test_roll_and_frame_each_restore_their_own_analysis_expanded_state():
+    panel = _group_panel_stub()
+    panel._analysis_expanded_setting = lambda: RightPanel._analysis_expanded_setting(panel)
+    saved = {"section_expanded_analysis_roll": False, "section_expanded_analysis": True}
+    panel.controller.session.repo.get_global_setting.side_effect = saved.get
+
+    RightPanel._switch_group(panel, 0)
+    panel.analysis_section.set_expanded.assert_called_with(False)
+    RightPanel._switch_group(panel, 1)
+    panel.analysis_section.set_expanded.assert_called_with(True)
+
+    panel.analysis_section.reset_mock()
+    RightPanel._switch_group(panel, 2)
+    panel.analysis_section.set_expanded.assert_not_called()
+
+
+def test_only_an_expanded_analysis_drag_sets_the_saved_height():
+    panel = MagicMock()
+    panel._analysis_expanded_size = 300
+    panel.splitter.sizes.return_value = [40, 860]
+    panel.analysis_section.toggle_button.isChecked.return_value = False
+
+    RightPanel._on_analysis_splitter_moved(panel)
+    assert panel._analysis_expanded_size == 300
+    panel.controller.session.repo.save_global_setting.assert_not_called()
+
+    panel.splitter.sizes.return_value = [500, 400]
+    panel.analysis_section.toggle_button.isChecked.return_value = True
+    RightPanel._on_analysis_splitter_moved(panel)
+    assert panel._analysis_expanded_size == 500
+    panel.controller.session.repo.save_global_setting.assert_called_once_with("analysis_splitter_sizes", [500, 400])
+
+
+def test_analysis_split_waits_for_the_first_show():
+    panel = MagicMock()
+    panel.splitter.sizes.return_value = [189, 287]
+    panel.analysis_section.sizeHint.return_value.height.return_value = 30
+    panel._analysis_split_shown = False
+
+    RightPanel._resize_splitter_for_analysis(panel, True)
+
+    panel.splitter.setSizes.assert_not_called()
+
+
+def test_switch_group_activates_the_chosen_scanner_only_on_the_scan_tab():
+    panel = _group_panel_stub()
+
+    RightPanel._switch_group(panel, 0)
+    panel.scan_sidebar.on_activated.assert_not_called()
+    panel.scanlight_sidebar.on_activated.assert_not_called()
+
+    panel._active_scan_sidebar.return_value = panel.scan_sidebar
+    RightPanel._switch_group(panel, GROUP_KEYS.index("scan"))
+    panel.scan_sidebar.on_activated.assert_called_once_with()
+    panel.scanlight_sidebar.on_activated.assert_not_called()
+
+
+def test_show_tab_by_key_dispatches_to_a_group_tab():
+    panel = _group_panel_stub()
+    panel._tab_keys = ["favourites", "geometry"]
+
+    RightPanel.show_tab_by_key(panel, "metadata")
+
+    panel._switch_group.assert_called_once_with(2)
+    panel._switch_tab.assert_not_called()
+
+
+def test_show_tab_by_key_dispatches_to_a_frame_tab():
+    panel = _group_panel_stub()
+    panel._tab_keys = ["favourites", "geometry"]
+
+    RightPanel.show_tab_by_key(panel, "geometry")
+
+    panel._switch_group.assert_called_once_with(1)
+    panel._switch_tab.assert_called_once_with(1)
+
+
+def test_show_tab_by_key_ignores_an_unknown_key():
+    panel = _group_panel_stub()
+    panel._tab_keys = ["favourites", "geometry"]
+
+    RightPanel.show_tab_by_key(panel, "not-a-real-tab")
+
+    panel._switch_group.assert_not_called()
+    panel._switch_tab.assert_not_called()
+
+
+def test_reveal_section_switches_to_frame_then_the_section_tab():
+    panel = _group_panel_stub()
+    panel._section_tab_index = {"retouch_section": 3}
+
+    RightPanel.reveal_section(panel, "retouch_section")
+
+    panel._switch_group.assert_called_once_with(1)
+    panel._switch_tab.assert_called_once_with(3)
+
+
+def test_reveal_section_switches_to_roll_for_a_roll_section():
+    """sensor_section (Calibration) lives on the Roll tab, not as a Frame sub-tab --
+    switching group is the whole job, since Roll has no inner switcher to land on."""
+    panel = _group_panel_stub()
+    panel._section_tab_index = {}
+
+    RightPanel.reveal_section(panel, "sensor_section")
+
+    panel._switch_group.assert_called_once_with(0)
+    panel._switch_tab.assert_not_called()
+
+
+def test_reveal_section_switches_to_roll_for_the_optics_and_assembly_cards():
+    """Optics and Frame Assembly are Roll-tab cards, so the ⓘ and the search must not
+    look for them among Frame's sub-tabs."""
+    for attr in ("optics_section", "assembly_section"):
+        panel = _group_panel_stub()
+        panel._section_tab_index = {}
+
+        RightPanel.reveal_section(panel, attr)
+
+        panel._switch_group.assert_called_once_with(0)
+        panel._switch_tab.assert_not_called()
+
+
+def test_reveal_section_ignores_an_unknown_section():
+    panel = _group_panel_stub()
+    panel._section_tab_index = {}
+
+    RightPanel.reveal_section(panel, "nope")
+
+    panel._switch_group.assert_not_called()
+    panel._switch_tab.assert_not_called()
+
+
+def test_scroll_to_centered_moves_a_row_already_in_view(qapp):
+    from PyQt6.QtWidgets import QApplication, QLabel, QScrollArea, QVBoxLayout, QWidget
+
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    body = QWidget()
+    layout = QVBoxLayout(body)
+    rows = [QLabel(f"row {i}") for i in range(60)]
+    for row in rows:
+        row.setFixedHeight(20)
+        layout.addWidget(row)
+    area.setWidget(body)
+    area.resize(200, 300)
+    area.show()
+    QApplication.processEvents()
+    target = rows[12]
+
+    RightPanel.scroll_to(MagicMock(), target, centered=True)
+
+    y = target.mapTo(area.viewport(), target.rect().topLeft()).y()
+    assert abs(y - area.viewport().height() // 3) <= 1
+
+
+def test_first_run_analysis_height_shrinks_on_a_short_screen():
+    from negpy.desktop.view.sidebar.right_panel import default_analysis_split
+
+    def screen(height):
+        return MagicMock(availableGeometry=lambda: MagicMock(height=lambda: height))
+
+    assert default_analysis_split(screen(1440))[0] == 320
+    assert default_analysis_split(screen(900))[0] == 270
+    assert default_analysis_split(None)[0] == 320
+
+
+def test_update_analysis_tells_the_strip_whether_placement_is_available() -> None:
+    panel = _panel_stub({"interactive": False, "histogram_density": [1.0]})
+    panel.controller.zone_placement_available.return_value = False
+
+    RightPanel._update_analysis(panel)
+
+    panel.zone_strip.set_placement_enabled.assert_called_once_with(False)
+
+
+def test_histogram_scale_choice_sets_the_chart_and_persists() -> None:
+    panel = MagicMock()
+
+    RightPanel._on_histogram_scale(panel, True)
+
+    panel.curve_widget.set_log_scale.assert_called_once_with(True)
+    panel.controller.session.repo.save_global_setting.assert_called_once_with("histogram_log_scale", True)
+
+
+def test_chart_colors_follow_color_vision() -> None:
+    from negpy.desktop.view.styles.color_vision import palette_for
+
+    panel = MagicMock()
+    panel.controller.state = AppState(color_vision="tritan")
+
+    RightPanel._sync_chart_colors(panel)
+
+    panel.curve_widget.set_zone_colors.assert_called_once_with(*palette_for("tritan").dodge_burn)
+    panel.waveform_widget.set_clip_colors.assert_called_once_with(*palette_for("tritan").pair)
+    panel.parade_widget.set_clip_colors.assert_called_once_with(*palette_for("tritan").pair)
+    panel.zone_strip.set_clip_colors.assert_called_once_with(*palette_for("tritan").pair)
+    panel.clipping_btn.setIcon.assert_called_once()
+
+
+def test_the_tone_card_histogram_follows_color_vision() -> None:
+    from negpy.desktop.view.sidebar.controls_panel import ControlsPanel
+    from negpy.desktop.view.styles.color_vision import palette_for
+
+    panel = MagicMock()
+    panel.controller.state = AppState(color_vision="tritan")
+
+    ControlsPanel._sync_clip_colors(panel)
+
+    panel.tone_histogram.set_clip_colors.assert_called_once_with(*palette_for("tritan").pair)
+
+
+def test_roll_tab_apply_offers_every_card_of_its_sections():
+    from negpy.desktop.view.sidebar.controls_panel import _SECTION_CARDS
+    from negpy.desktop.view.sidebar.right_panel import _ROLL_SECTION_ATTRS, _ROLL_TAB_CARDS
+
+    for section, cards in _SECTION_CARDS.items():
+        if f"{section}_section" in _ROLL_SECTION_ATTRS:
+            assert set(cards) <= set(_ROLL_TAB_CARDS), section
+
+
+def test_roll_tab_apply_leaves_the_crop_to_the_frame():
+    from negpy.desktop.settings_catalog import rows_for_fields
+    from negpy.desktop.view.sidebar.right_panel import _ROLL_TAB_CARDS
+    from negpy.services.assets.rolls import card_fields
+
+    rows = rows_for_fields(f for card in _ROLL_TAB_CARDS for f in card_fields(card))
+    assert not {"Auto Crop", "Crop Ratio", "Crop"} & {r.label for r in rows}
+
+
+@pytest.mark.parametrize(
+    ("saved", "opens"),
+    [
+        ("export", "export"),
+        (1, "frame"),
+        (3, "metadata"),
+        (4, "export"),
+        ("gear", "metadata"),
+        (99, "roll"),
+        ("bogus", "roll"),
+        (True, "roll"),
+    ],
+)
+def test_a_saved_tab_opens_by_key_or_by_its_index_in_the_tab_order(saved, opens):
+    assert saved_group_key(saved, GROUP_KEYS) == opens

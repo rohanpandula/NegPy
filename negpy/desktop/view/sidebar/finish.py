@@ -1,0 +1,202 @@
+from negpy.kernel.system.i18n import tr
+import qtawesome as qta
+from PyQt6.QtGui import QColor
+from PyQt6.QtWidgets import QColorDialog, QComboBox
+
+from negpy.desktop.view.sidebar.base import BaseSidebar
+from negpy.desktop.view.styles.templates import field_row, section_subheader, wrap_tooltip
+from negpy.desktop.view.styles.theme import THEME
+from negpy.desktop.view.widgets.fold import show_while
+from negpy.desktop.view.widgets.sliders import CompactSlider, SliderGroup
+from negpy.desktop.view.widgets.step_combo import StepCombo
+
+
+class FinishSidebar(BaseSidebar):
+    """
+    Panel for post-crop finishing effects: vignette, border.
+    """
+
+    def _init_ui(self) -> None:
+        conf = self.state.config.finish
+
+        self.layout.addWidget(section_subheader(tr("COLOR SCIENCE")))
+        self.look_combo = QComboBox()
+        self.look_combo.addItem(tr("Trichroma (recovered)"), "trichroma")
+        self.look_combo.addItem(tr("Noritsu (recovered)"), "noritsu")
+        self.look_combo.addItem(tr("Neutral"), "neutral")
+        self.look_combo.setToolTip(
+            tr("Color science after the scan. Neutral is the default; Trichroma and Noritsu are recovered SP-500 and LS-600 looks.")
+        )
+        self.layout.addWidget(self.look_combo)
+
+        self.layout.addWidget(section_subheader(tr("VIGNETTE")))
+
+        self.vignette_burn_slider = CompactSlider(tr("Burn"), -2.0, 2.0, conf.vignette_stops, unit=" st")
+        self.layout.addWidget(self.vignette_burn_slider)
+
+        self.vignette_size_slider = CompactSlider(tr("Size"), 0.0, 1.0, conf.vignette_size)
+        self.vignette_roundness_slider = CompactSlider(tr("Roundness"), 0.0, 1.0, conf.vignette_roundness)
+        vignette_rail = SliderGroup(self.vignette_size_slider, self.vignette_roundness_slider)
+        self.layout.addWidget(vignette_rail)
+
+        self.layout.addWidget(section_subheader(tr("FILED CARRIER")))
+        self.carrier_width_slider = CompactSlider(tr("Width"), 0.0, 5.0, conf.carrier_width)
+        self.carrier_width_slider.setToolTip(
+            tr("Filed Carrier: a rough black frame around the picture, as from a filed negative carrier. 0 is off.")
+        )
+        self.carrier_rough_slider = CompactSlider(tr("Roughness"), 0.0, 1.0, conf.carrier_rough)
+        self.carrier_rough_slider.setToolTip(tr("How rough the outer edge of the black frame is."))
+        self.layout.addWidget(self.carrier_width_slider)
+
+        self.carrier_flare_slider = CompactSlider(tr("Flare"), 0.0, 1.0, conf.carrier_flare)
+        self.carrier_flare_slider.setToolTip(tr("A soft gray glow just outside the black frame. 0 is off."))
+        self.carrier_corner_slider = CompactSlider(tr("Corners"), 0.0, 1.0, conf.carrier_corner)
+        self.carrier_corner_slider.setToolTip(tr("How round the corners of the black frame are."))
+        carrier_rail = SliderGroup(self.carrier_rough_slider, self.carrier_flare_slider, self.carrier_corner_slider)
+        self.layout.addWidget(carrier_rail)
+
+        self.layout.addWidget(section_subheader(tr("BORDER")))
+
+        self.border_slider = CompactSlider(tr("Width"), 0.0, 2.5, conf.border_size)
+        self.bottom_weight_slider = CompactSlider(tr("Bottom Weight"), 1.0, 2.0, conf.border_bottom_weight)
+        self.bottom_weight_slider.setToolTip(wrap_tooltip(tr("Makes the bottom border wider than the others, as in a picture mat.")))
+        self.layout.addWidget(self.border_slider)
+
+        self.border_color_btn = StepCombo.of(
+            [tr("Paper White"), tr("Custom")],
+            tr("Paper White matches the border to the paper color; Custom uses the color you pick."),
+        )
+        for i, icon in enumerate(("fa5s.file", "fa5s.palette")):
+            self.border_color_btn.setItemIcon(i, qta.icon(icon, color=THEME.text_primary, color_disabled=THEME.text_muted))
+        self.border_color_btn.setCurrentIndex(0 if conf.border_match_paper else 1)
+        self.color_btn = self._icon_action("fa5s.square", tr("Pick the custom border color…"))
+        self._update_color_btn(conf.border_color)
+        border_rail = SliderGroup(self.bottom_weight_slider, field_row(tr("Color"), self.border_color_btn, self.color_btn))
+        self.layout.addWidget(border_rail)
+        # Each effect is off at 0, and its shape controls with it.
+        self._sync_rails = (
+            show_while(self.vignette_burn_slider, vignette_rail),
+            show_while(self.carrier_width_slider, carrier_rail),
+            show_while(self.border_slider, border_rail),
+        )
+
+        self.layout.addStretch()
+
+    def _update_color_btn(self, hex_color: str) -> None:
+        self.color_btn.setIcon(qta.icon("fa5s.square", color=hex_color))
+
+    def _connect_signals(self) -> None:
+        self.look_combo.currentIndexChanged.connect(
+            lambda _i: self.update_config_section("finish", persist=True, render=True, look=str(self.look_combo.currentData()))
+        )
+        self.vignette_burn_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, vignette_stops=v)
+        )
+        self.vignette_burn_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, vignette_stops=v)
+        )
+
+        self.vignette_roundness_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, vignette_roundness=v)
+        )
+        self.vignette_roundness_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, vignette_roundness=v)
+        )
+
+        self.vignette_size_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, vignette_size=v)
+        )
+        self.vignette_size_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, vignette_size=v)
+        )
+
+        self.border_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, border_size=v)
+        )
+        self.border_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, border_size=v)
+        )
+
+        self.carrier_width_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, carrier_width=v)
+        )
+        self.carrier_width_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, carrier_width=v)
+        )
+        self.carrier_rough_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, carrier_rough=v)
+        )
+        self.carrier_rough_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, carrier_rough=v)
+        )
+        self.carrier_flare_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, carrier_flare=v)
+        )
+        self.carrier_flare_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, carrier_flare=v)
+        )
+        self.carrier_corner_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, carrier_corner=v)
+        )
+        self.carrier_corner_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, carrier_corner=v)
+        )
+
+        self.bottom_weight_slider.valueChanged.connect(
+            lambda v: self.update_config_section("finish", persist=False, readback_metrics=False, border_bottom_weight=v)
+        )
+        self.bottom_weight_slider.valueCommitted.connect(
+            lambda v: self.update_config_section("finish", persist=True, readback_metrics=True, border_bottom_weight=v)
+        )
+
+        self.border_color_btn.currentIndexChanged.connect(
+            lambda i: self.update_config_section("finish", persist=True, border_match_paper=i == 0)
+        )
+
+        self.color_btn.clicked.connect(self._on_color_clicked)
+
+    def _on_color_clicked(self) -> None:
+        color = QColorDialog.getColor(QColor(self.state.config.finish.border_color))
+        if color.isValid():
+            hex_color = color.name()
+            self._update_color_btn(hex_color)
+            self.update_config_section("finish", persist=True, render=True, border_color=hex_color)
+
+    def sync_ui(self) -> None:
+        conf = self.state.config.finish
+        self.block_signals(True)
+        try:
+            self.look_combo.setCurrentIndex(max(0, self.look_combo.findData(conf.look)))
+            self.vignette_burn_slider.setValue(conf.vignette_stops)
+            self.vignette_size_slider.setValue(conf.vignette_size)
+            self.vignette_roundness_slider.setValue(conf.vignette_roundness)
+            self.carrier_width_slider.setValue(conf.carrier_width)
+            self.carrier_rough_slider.setValue(conf.carrier_rough)
+            self.carrier_flare_slider.setValue(conf.carrier_flare)
+            self.carrier_corner_slider.setValue(conf.carrier_corner)
+            self.border_slider.setValue(conf.border_size)
+            self.bottom_weight_slider.setValue(conf.border_bottom_weight)
+            self.border_color_btn.setCurrentIndex(0 if conf.border_match_paper else 1)
+            self._update_color_btn(conf.border_color)
+            self.color_btn.setEnabled(not conf.border_match_paper)
+            for refresh in self._sync_rails:
+                refresh()
+        finally:
+            self.block_signals(False)
+
+    def block_signals(self, blocked: bool) -> None:
+        widgets = [
+            self.look_combo,
+            self.vignette_burn_slider,
+            self.vignette_size_slider,
+            self.vignette_roundness_slider,
+            self.carrier_width_slider,
+            self.carrier_rough_slider,
+            self.carrier_flare_slider,
+            self.carrier_corner_slider,
+            self.border_slider,
+            self.bottom_weight_slider,
+            self.border_color_btn,
+        ]
+        for w in widgets:
+            w.blockSignals(blocked)

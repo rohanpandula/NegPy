@@ -1,0 +1,84 @@
+struct NormUniforms {
+    floors: vec4<f32>,
+    ceils: vec4<f32>,
+    mode: u32,
+    // is_transfer_path() decided CPU-side: the shader must not re-derive it, or the two
+    // engines drift the moment that rule grows a term (Positive already added one).
+    transfer_flag: u32,
+    wp_offset: f32,
+    bp_offset: f32,
+    // Capture-side dye-unmix rows (effective blended+row-normalized matrix,
+    // computed CPU-side); identity rows when the unmix is off. Applied to the
+    // raw negative log densities before the stretch — mirrors the CPU path.
+    unmix0: vec4<f32>,
+    unmix1: vec4<f32>,
+    unmix2: vec4<f32>,
+    // Working-space-from-camera rows for the transparency transfer (identity when the
+    // source carries no camera matrix). Applied in LINEAR, before the log — the print
+    // path never uses them.
+    cam0: vec4<f32>,
+    cam1: vec4<f32>,
+    cam2: vec4<f32>,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var output_tex: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(2) var<uniform> params: NormUniforms;
+
+fn log10_vec(v: vec3<f32>) -> vec3<f32> {
+    return log(v) * 0.43429448190325182765;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(input_tex);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+
+    let coords = vec2<i32>(i32(gid.x), i32(gid.y));
+    var color = textureLoad(input_tex, coords, 0).rgb;
+    
+    // The transparency transfer: camera primaries -> working space before the log.
+    // Only that conversion is branch-specific.
+    let is_transfer = params.transfer_flag == 1u;
+
+    let epsilon = 1e-6;
+    var lin = color;
+    if (is_transfer) {
+        lin = vec3<f32>(
+            dot(params.cam0.xyz, color),
+            dot(params.cam1.xyz, color),
+            dot(params.cam2.xyz, color),
+        );
+    }
+    var log_color = log10_vec(max(lin, vec3<f32>(epsilon)));
+    // Unmix rides BOTH paths — the transfer honours a rig-calibrated matrix like it
+    // honours Hue Trim. The CPU gates it by film process and packs identity rows when it
+    // does not apply, so there is nothing to branch on here (and branching here is
+    // exactly how this silently stopped working on the GPU once before).
+    log_color = vec3<f32>(
+        dot(params.unmix0.xyz, log_color),
+        dot(params.unmix1.xyz, log_color),
+        dot(params.unmix2.xyz, log_color),
+    );
+
+    var res: vec3<f32>;
+
+    for (var ch = 0; ch < 3; ch++) {
+        let f = params.floors[ch] + params.wp_offset;
+        let c = params.ceils[ch] + params.bp_offset;
+        
+        let delta = c - f;
+        var denom = delta;
+        if (abs(delta) < epsilon) {
+            if (delta >= 0.0) { denom = epsilon; }
+            else { denom = -epsilon; }
+        }
+
+        let norm = (log_color[ch] - f) / denom;
+        res[ch] = norm;
+    }
+
+    textureStore(output_tex, coords, vec4<f32>(res, 1.0));
+}
