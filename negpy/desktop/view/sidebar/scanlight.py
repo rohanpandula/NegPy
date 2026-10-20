@@ -692,6 +692,9 @@ class ScanlightSidebar(QWidget):
         self._update_settings_from_ui()
 
     def _on_frame_status(self, text: str) -> None:
+        if text.startswith("0 /"):
+            self.frame_label.setText(tr("No film — press Insert"))
+            return
         self.frame_label.setText(tr("Frame {position}", position=text))
 
     def _on_transport(self, action: str) -> None:

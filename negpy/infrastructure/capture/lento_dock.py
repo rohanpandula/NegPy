@@ -210,6 +210,8 @@ class LentoDock:
             reply = self._wait_for(("OK", "ERR", "BUSY", command), 30.0)
         if reply not in ("OK", command):
             raise RuntimeError(f"Lento Dock rejected {command}")
+        # The ack precedes the motor start; give the Dock time to raise busy before polling.
+        time.sleep(0.2)
         self._wait_ready()
 
     def insert(self) -> None:
@@ -261,6 +263,7 @@ class LentoDock:
             reply = self._wait_for(("OK", "ERR"), 90.0)
         if reply != "OK":
             raise RuntimeError(f"Lento Dock rejected a {delta:.2f} mm move")
+        time.sleep(0.2)
         self._wait_ready()
 
     def nudge_mm(self, delta: float) -> None:
