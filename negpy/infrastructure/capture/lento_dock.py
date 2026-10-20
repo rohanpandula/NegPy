@@ -79,6 +79,9 @@ class LentoDock:
         self._level = max(1, min(100, level))
         self.fw = ""
         self.model = ""
+        self._format = "FULL"
+        self._pitch = 38.0
+        self._frame_index = 0
         self._readline(3.0)  # boot banner
         try:
             self._serial.reset_input_buffer()
@@ -216,24 +219,38 @@ class LentoDock:
 
     def insert(self) -> None:
         self._motion("INSERT")
+        self._frame_index = 1
+        self._pitch = 45.5 if self.model == "120" else 38.0
 
     def eject(self) -> None:
         self._motion("EJECT")
+        self._frame_index = 0
 
     def stop(self) -> None:
         self._motion("STOP")
 
+    PITCH_MM = {"FULL": 38.0, "HALF": 19.0, "645": 45.5, "6X6": 60.0, "6X7": 70.0, "6X9": 84.0}
+
     def format(self, value: str) -> None:
         self._request(f"FORMAT {value}")
+        if value in self.PITCH_MM:
+            self._format = value
+            self._pitch = self.PITCH_MM[value]
+
+    def _move_frames(self, frames: int) -> None:
+        if not frames:
+            return
+        self.move_mm(frames * self._pitch)
+        self._frame_index = max(0, self._frame_index + frames)
 
     def advance(self) -> None:
-        self._motion("FRAME NEXT")
+        self._move_frames(1)
 
     def prev(self) -> None:
-        self._motion("FRAME PREV")
+        self._move_frames(-1)
 
     def goto_frame(self, index: int) -> None:
-        self._motion(f"FRAME GOTO {int(index)}")
+        self._move_frames(int(index) - self._frame_index)
 
     def position_mm(self) -> float:
         """Carriage offset from the current frame baseline, in millimetres."""
@@ -270,19 +287,11 @@ class LentoDock:
         self.move_mm(delta)
 
     def frame_position(self) -> tuple[int, int]:
-        """Current frame index / total, as the Dock reports it (-1 = before first)."""
+        """Our frame index / total. The Dock resets its counter on every stop."""
         with self._lock:
-            if self._closed:
+            if self._closed or not self._frame_index:
                 return -1, 0
-            try:
-                self._serial.reset_input_buffer()
-            except Exception:
-                pass
-            self._serial.write(b"FRAME ?\r\n")
-            line = self._wait_for(("FRAME ",), 2.0)
-        idx = re.search(r"idx=(-?\d+)", line)
-        count = re.search(r"count=(\d+)", line)
-        return (int(idx.group(1)) if idx else -1, int(count.group(1)) if count else 0)
+        return self._frame_index - 1, self._frame_index
 
     def get_fw_version(self, timeout: float = 2.0) -> tuple[int, int]:
         """NegPy expects (firmware, hardware). Dock models are millimetres."""

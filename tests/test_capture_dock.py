@@ -69,7 +69,7 @@ def test_off_is_idempotent_and_advance_waits_for_settle():
     dock, serial = make_dock()
     dock.set_color(0, 0, 255)
     dock.advance()
-    assert "FRAME NEXT" in serial.commands
+    assert "MOVEBL 38.00 2000" in serial.commands
     # advance polls until busy clears
     assert any(c == "PING" for c in serial.commands)
     dock.off()
@@ -83,21 +83,12 @@ def test_white_overrides_channels():
     assert "CONTRGB 1000 1000 1000" in serial.commands
 
 
-def test_frame_position_parses_and_goto():
+def test_frame_position_tracks_goto():
     dock, serial = make_dock()
-    serial.lines = []
+    dock.insert()
     dock.goto_frame(3)
-    assert "FRAME GOTO 3" in serial.commands
-
-    original = serial.write
-
-    def with_frames(raw):
-        original(raw)
-        if b"FRAME ?" in raw:
-            serial.lines = ["FRAME idx=3 count=36", "OK"]
-
-    serial.write = with_frames
-    assert dock.frame_position() == (3, 36)
+    assert "MOVEBL 76.00 2000" in serial.commands
+    assert dock.frame_position() == (2, 3)
 
 
 def test_format_and_stop_commands():
