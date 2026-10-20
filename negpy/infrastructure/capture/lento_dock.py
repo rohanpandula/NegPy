@@ -289,7 +289,6 @@ class LentoDock:
 
     def move_mm(self, delta: float) -> None:
         """Relative carriage move. ``MOVEBL`` takes a distance, not a position."""
-        self.off()
         with self._lock:
             if self._closed:
                 raise RuntimeError("Lento Dock disconnected")
