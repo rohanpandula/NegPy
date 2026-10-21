@@ -775,6 +775,7 @@ class GphotoCamera:
             # mode and refuses stills. A fresh PTP session takes it out.
             self.close()
             self.open()
+            self._preview_broken = False
         self._busy.set()
         drained_async = False
         try:
@@ -820,16 +821,13 @@ class GphotoCamera:
             raise GphotoError(f"capture failed: {exc}") from exc
         else:
             self._drain_owed.set()  # the preview must clear this shot's stragglers before resuming
-            self._finish_shot_async()
+            self._finish_shot_async(resume_preview=was_previewing)
             drained_async = True
         finally:
             if not drained_async:
                 self._busy.clear()
-            if was_previewing and self._alive:
-                try:
-                    self.start()
-                except LiveViewUnsupported:
-                    pass
+                if was_previewing and self._alive:
+                    self._resume_preview()
 
         suffix = os.path.splitext(path.name)[1]
         if suffix:
@@ -850,7 +848,7 @@ class GphotoCamera:
         )
         return out_path
 
-    def _finish_shot_async(self) -> None:
+    def _finish_shot_async(self, resume_preview: bool = False) -> None:
         """Drain the shot's leftover events off the caller's thread.
 
         The ~150 ms of wait_for_event after every still would otherwise sit between two
@@ -872,12 +870,27 @@ class GphotoCamera:
                 logger.warning("gphoto2 post-shot drain: %s", exc)
             finally:
                 self._busy.clear()
+                if resume_preview:
+                    self._resume_preview()
 
         thread = threading.Thread(target=_run, name="gphoto-drain", daemon=True)
         self._post_shot = thread
         thread.start()
 
     # ----- live view -------------------------------------------------------------
+
+    def _resume_preview(self) -> None:
+        """Bring the parked preview back once the body is out of the still."""
+        if not self._alive:
+            return
+        time.sleep(0.4)  # let the body leave live-view teardown before re-entering it
+        if self._busy.is_set():
+            return
+        self._preview_broken = False
+        try:
+            self.start()
+        except LiveViewUnsupported:
+            pass
 
     def start(self) -> None:
         if self.is_running():
