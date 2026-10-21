@@ -136,7 +136,7 @@ def _builtin_tip(b: _Builtin) -> str:
 # LED settle before each exposure. Narrowband PWM LEDs reach full brightness in under
 # 10 ms and set_color is a fire-and-forget serial write, so 50 ms keeps an
 # order-of-magnitude margin. A fixed tuning constant, not a persisted setting.
-_LED_SETTLE_S = 0.05
+_LED_SETTLE_S = 0.3
 #: Time a body takes to switch between its full and magnified view.
 _MAGNIFIER_SETTLE_MS = 2500
 #: A probe this far under the ceiling in its brightest channel is black-level noise, not a level to expose for.

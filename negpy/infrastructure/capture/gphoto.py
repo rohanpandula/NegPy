@@ -337,6 +337,7 @@ class GphotoCamera:
         # Set once a stream has failed on a body that is otherwise fine, so nothing restarts it.
         # Retrying walks a Fujifilm off the USB bus entirely (issue #658).
         self._preview_broken = False
+        self._preview_failure_budget = _MAX_PREVIEW_FAILURES
         self._drain_silence_ms = _DRAIN_SILENCE_MS
         self._drain_budget_s = _EVENT_DRAIN_S
         self._drain_owed.clear()  # a fresh body owes nothing until it has taken a shot
@@ -883,10 +884,11 @@ class GphotoCamera:
         """Bring the parked preview back once the body is out of the still."""
         if not self._alive:
             return
-        time.sleep(0.4)  # let the body leave live-view teardown before re-entering it
+        time.sleep(1.2)  # let the body finish the scan's teardown before re-entering live view
         if self._busy.is_set():
             return
         self._preview_broken = False
+        self._preview_failure_budget = max(_MAX_PREVIEW_FAILURES, 8)
         try:
             self.start()
         except LiveViewUnsupported:
@@ -914,6 +916,35 @@ class GphotoCamera:
         self._stop.clear()
         self._preview = threading.Thread(target=self._preview_loop, name="gphoto-liveview", daemon=True)
         self._preview.start()
+
+    def _spawn_preview_recovery(self) -> None:
+        """Keep trying to bring live view back after a failed resume, without a reconnect."""
+        if getattr(self, "_preview_recovery", None) is not None and self._preview_recovery.is_alive():
+            return
+
+        def _run() -> None:
+            for _ in range(20):
+                if not self._alive or self.is_running():
+                    return
+                time.sleep(1.5)
+                if self._busy.is_set():
+                    continue
+                try:
+                    self.stop()
+                    self.close()
+                    self.open()
+                    self._preview_broken = False
+                    self._preview_failure_budget = max(_MAX_PREVIEW_FAILURES, 6)
+                    self.start()
+                except Exception as exc:  # noqa: BLE001 — keep trying
+                    logger.warning("gphoto2: live view recovery attempt failed: %s", exc)
+                    continue
+                time.sleep(3)
+                if self.is_running() and not self._preview_broken:
+                    return
+
+        self._preview_recovery = threading.Thread(target=_run, name="gphoto-preview-recovery", daemon=True)
+        self._preview_recovery.start()
 
     def _live_view_refusal(self) -> str:
         """Why live view is off, phrased for the operator.
@@ -973,6 +1004,7 @@ class GphotoCamera:
                     continue
                 self._publish_frame(data)
                 failures = 0
+                self._preview_failure_budget = _MAX_PREVIEW_FAILURES
                 if time.monotonic() >= next_settings:
                     self._publish_settings()
                     next_settings = time.monotonic() + _SETTINGS_INTERVAL_S
@@ -981,7 +1013,7 @@ class GphotoCamera:
                 if saw_capture:
                     self._drain_owed.set()  # unread events can block a retry, but only a capture leaves any
                 logger.warning("gphoto2 live view (%d/%d): %s", failures, _MAX_PREVIEW_FAILURES, exc)
-                if failures >= _MAX_PREVIEW_FAILURES:
+                if failures >= self._preview_failure_budget:
                     # Repeated failures used to mean the body was gone, and the whole session was
                     # dropped. On Fujifilm bodies that verdict is wrong: capture_preview returns
                     # [-1] forever while the camera keeps shooting fine (issue #658). Tearing the
@@ -990,6 +1022,7 @@ class GphotoCamera:
                     if self._camera_answers():
                         logger.warning("gphoto2: live view failed but the camera still answers — continuing without a preview")
                         self._preview_broken = True
+                        self._spawn_preview_recovery()
                         self._report_preview_stopped(self._on_preview_unusable, self._live_view_refusal())
                         return
                     logger.warning("gphoto2: camera stopped answering, dropping the session")
