@@ -468,14 +468,10 @@ class LentoDock:
         reply = self._request("FILMIN", 1.5)
         return "film=YES" in reply
 
-    def stats(self) -> dict[str, str]:
-        reply = self._request("STATS", 2.0)
-        fields: dict[str, str] = {}
-        for item in reply.split()[1:]:
-            key, sep, value = item.partition("=")
-            if sep:
-                fields[key] = value
-        return fields
+    def stats(self) -> dict[str, str | int | float]:
+        from negpy.services.capture.dock_admin import parse_stats
+
+        return parse_stats(self._request("STATS", 2.0))
 
     def stop_motion(self) -> None:
         """Write-only emergency stop; no reply is guaranteed."""

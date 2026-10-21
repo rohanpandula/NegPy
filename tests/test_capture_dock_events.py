@@ -203,7 +203,7 @@ def test_admin_reads_and_settings(dock) -> None:
 
     driver._request = request  # type: ignore[method-assign]
     assert driver.window_fill_mm() == 76
-    assert driver.stats()["drops"] == "0"
+    assert driver.stats()["drops"] == 0
     driver.set_speeds(120, 600, 900)
     driver.set_sleep(300)
     driver.set_idle_light((5, 6, 7))
