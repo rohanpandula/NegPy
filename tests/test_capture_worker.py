@@ -1037,3 +1037,64 @@ def test_autoroll_stops_after_roll_end(qapp):
     worker.scan_requested.connect(lambda: scans.append(True))
     worker._find_next_border(worker._light)
     assert scans == []
+
+
+def test_cancel_stops_the_dock_carriage(qapp):
+    worker = CaptureWorker()
+    calls: list[str] = []
+    worker._light = SimpleNamespace(stop_motion=lambda: calls.append("stop"))
+    worker.cancel()
+    assert calls == ["stop"]
+
+
+def test_autoroll_ends_when_less_than_one_pitch_remains(qapp):
+    worker = CaptureWorker()
+    worker._light = SimpleNamespace(window_fill_mm=lambda: 12, pitch_mm=38.0, next_dock_event=lambda k, t: None)
+    events: list[str] = []
+    worker.dock_event.connect(lambda kind, fields: events.append(kind))
+    worker._find_next_border(worker._light)
+    assert worker._roll_ended.is_set()
+    assert events == ["roll_end"]
+
+
+def test_dock_admin_applies_speeds_and_plans(qapp):
+    worker = CaptureWorker()
+    worker._light_port = "/dev/fake"
+    calls: list[tuple] = []
+    fake = SimpleNamespace(
+        state={},
+        set_speeds=lambda *a: calls.append(("speeds", a)),
+        set_sleep=lambda v: calls.append(("sleep", v)),
+        set_idle_light=lambda v: calls.append(("idle", v)),
+        set_fixed_feed=lambda *a: calls.append(("pitch", a)),
+        window_fill_reply=lambda: "WIN FILL need=76",
+    )
+    worker._ensure_light = lambda port: fake
+    results: list[tuple] = []
+    worker.dock_admin_result.connect(lambda action, data: results.append((action, data)))
+    worker.dock_admin("speeds", {"jog": 120, "move": 600})
+    worker.dock_admin("plan", {"pitch_mm": 38, "frames": 3})
+    assert calls == [("speeds", (120, 600, None))]
+    assert results[0][0] == "speeds"
+    assert results[1][1]["frames"] == 2
+    assert results[1][1]["short_by"] == 1
+
+
+def test_meter_base_returns_levels(qapp, monkeypatch):
+    import negpy.services.capture.dock_meter as meter_mod
+
+    class FakeMeter:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def meter(self, cancel=None, progress=None):
+            return SimpleNamespace(levels=(120, 130, 140), shutter="1/125")
+
+    monkeypatch.setattr(meter_mod, "DockBaseMeter", FakeMeter)
+    worker = CaptureWorker()
+    worker._ensure_light = lambda port: SimpleNamespace()
+    worker._acquire_camera = lambda: SimpleNamespace()
+    out: list[tuple] = []
+    worker.base_metered.connect(lambda *a: out.append(a))
+    worker.meter_base("/dev/fake", {"levels": (100, 100, 100), "shutter": "1/60"})
+    assert out == [(120, 130, 140, "1/125")]

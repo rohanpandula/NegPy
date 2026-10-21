@@ -132,6 +132,8 @@ class LentoDock:
         self._event_cb: Optional[Callable[[DockEvent], None]] = None
         self._events: deque[DockEvent] = deque(maxlen=64)
         self._events_lock = threading.Lock()
+        self._replies: list[str] = []
+        self._replies_lock = threading.Lock()
         self._event_thread: Optional[threading.Thread] = None
         self._format = "FULL"
         self._pitch = 38.0
@@ -190,6 +192,8 @@ class LentoDock:
             self._serial.reset_input_buffer()
         except Exception:
             pass
+        with self._replies_lock:
+            self._replies.clear()
 
     def _readline(self, timeout: float) -> str:
         deadline = time.monotonic() + timeout
@@ -212,13 +216,18 @@ class LentoDock:
                 key, sep, value = item.partition("=")
                 if sep:
                     self.state[key.lower()] = value
+            with self._replies_lock:
+                self._replies.append(line)
             return
         event = parse_event(line)
+        if event is None:
+            with self._replies_lock:
+                self._replies.append(line)
+            return
+        with self._events_lock:
+            self._events.append(event)
         callback = self._event_cb
-        if event is not None:
-            with self._events_lock:
-                self._events.append(event)
-        if event is None or callback is None:
+        if callback is None:
             return
         try:
             callback(event)
@@ -255,14 +264,22 @@ class LentoDock:
                 else:
                     misses = 0
 
+    def _take_reply(self, prefixes: tuple[str, ...]) -> str:
+        with self._replies_lock:
+            for index, line in enumerate(self._replies):
+                if line.startswith(prefixes):
+                    return self._replies.pop(index)
+        return ""
+
     def _wait_for(self, prefixes: tuple[str, ...], timeout: float) -> str:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            line = self._readline(max(0.01, deadline - time.monotonic()))
-            if line.startswith(prefixes):
+            line = self._take_reply(prefixes)
+            if line:
                 return line
-            # STATE/SEQSHOT telemetry is asynchronous; ignore it here.
-        return ""
+            # The event thread may read the reply before us and queue it above.
+            self._readline(max(0.01, deadline - time.monotonic()))
+        return self._take_reply(prefixes)
 
     def _request(self, command: str, timeout: float = 3.0, retries: int = 0) -> str:
         for attempt in range(retries + 1):
@@ -271,8 +288,8 @@ class LentoDock:
                     raise RuntimeError("Lento Dock disconnected")
                 self._drain_input()
                 self._serial.write((command + "\r\n").encode("ascii"))
-                token = command.split()[0]
-                reply = self._wait_for(("OK", "ERR", "BUSY", command, token + "="), timeout)
+                token = command.split()[0].rstrip("?")
+                reply = self._wait_for(("OK", "ERR", "BUSY", command, token + "=", token + " ", token), timeout)
             if reply.startswith("BUSY") and attempt < retries:
                 time.sleep(2.0)
                 continue
@@ -394,6 +411,10 @@ class LentoDock:
     def goto_frame(self, index: int) -> None:
         self._move_frames(int(index) - self._frame_index)
 
+    @property
+    def pitch_mm(self) -> float:
+        return self._pitch
+
     def position_mm(self) -> float:
         """Carriage offset from the current frame baseline, in millimetres."""
         with self._lock:
@@ -433,6 +454,59 @@ class LentoDock:
     def find_next_border(self) -> None:
         """Search to the next frame border; firmware emits BORDER when found."""
         self._request("SCAN", 4.0, retries=8)
+
+    def window_fill_reply(self) -> str:
+        return self._request("WINFILL", 2.0)
+
+    def window_fill_mm(self) -> Optional[int]:
+        """Film length the firmware says is still needed to fill the window."""
+        from negpy.services.capture.dock_admin import parse_winfill
+
+        return parse_winfill(self.window_fill_reply())
+
+    def film_present(self) -> bool:
+        reply = self._request("FILMIN", 1.5)
+        return "film=YES" in reply
+
+    def stats(self) -> dict[str, str]:
+        reply = self._request("STATS", 2.0)
+        fields: dict[str, str] = {}
+        for item in reply.split()[1:]:
+            key, sep, value = item.partition("=")
+            if sep:
+                fields[key] = value
+        return fields
+
+    def stop_motion(self) -> None:
+        """Write-only emergency stop; no reply is guaranteed."""
+        with self._lock:
+            self._serial.write(b"MOTORSTOP\r\n")
+
+    def set_speeds(self, jog: int, move: int, eject: Optional[int] = None) -> None:
+        if not 60 <= jog <= 250 or not 300 <= move <= 2000:
+            raise ValueError("Dock jog speed is 60-250, move speed 300-2000")
+        if eject is not None and not 300 <= eject <= 2000:
+            raise ValueError("Dock eject speed is 300-2000")
+        self._request(f"JOGSPD {jog}", 2.0)
+        command = f"MOVESPD {move}" + (f" {eject}" if eject is not None else "")
+        self._request(command, 2.0)
+
+    def set_sleep(self, seconds: int) -> None:
+        self._request(f"SLEEP {max(0, min(3600, int(seconds)))}", 2.0)
+
+    def set_idle_light(self, rgb: Optional[tuple[int, int, int]]) -> None:
+        if rgb is None:
+            self._request("IDLE OFF", 2.0)
+            return
+        r, g, b = (max(0, min(100, int(v))) for v in rgb)
+        self._request(f"IDLERGB {r} {g} {b}", 2.0)
+
+    def set_fixed_feed(self, on: bool, pitch_mm: Optional[float] = None) -> None:
+        if pitch_mm is not None and not 4 <= pitch_mm <= 120:
+            raise ValueError("Fixed pitch is 4-120 mm")
+        self._request(f"FIXFEED {'ON' if on else 'OFF'}", 2.0)
+        if on and pitch_mm is not None:
+            self._request(f"FIXFEED PITCH {pitch_mm:g}", 2.0)
 
     def clear_window(self) -> None:
         """Run the film tail out of the gate; leaves the roll on the Dock."""

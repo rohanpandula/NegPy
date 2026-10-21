@@ -184,6 +184,8 @@ class CaptureWorker(QObject):
     scan_requested = pyqtSignal()  # physical Scan button on the Dock
     paused = pyqtSignal(bool)  # physical pause control
     reference_light_ready = pyqtSignal(int, int, int)  # levels restored from Dock flash
+    dock_admin_result = pyqtSignal(str, object)
+    base_metered = pyqtSignal(int, int, int, str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -278,6 +280,8 @@ class CaptureWorker(QObject):
             return self._light
         if self._light is not None:
             try:
+                if hasattr(self._light, "stop_motion"):
+                    self._light.stop_motion()
                 if hasattr(self._light, "update_filmcfg"):
                     self._light.update_filmcfg(endroll=0, followborders=0)
                 self._light.close()
@@ -304,13 +308,17 @@ class CaptureWorker(QObject):
             self.scan_requested.emit()
         elif event.kind == "roll_end":
             try:
-                self._roll_frames = int(event.fields.get("frames", "0"))
+                frames = int(event.fields.get("frames", "0"))
             except ValueError:
-                self._roll_frames = 0
-            self._roll_ended.set()
-            if self._clear_on_roll_end and self._light is not None:
-                threading.Thread(target=self._clear_tail, name="dock-clear", daemon=True).start()
+                frames = 0
+            self._end_roll(frames)
         self.dock_event.emit(event.kind, event.fields)
+
+    def _end_roll(self, frames: int = 0) -> None:
+        self._roll_frames = frames
+        self._roll_ended.set()
+        if self._clear_on_roll_end and self._light is not None:
+            threading.Thread(target=self._clear_tail, name="dock-clear", daemon=True).start()
 
     def _find_next_border(self, light) -> None:
         """After an advance, start the next frame on its border or after a short fallback."""
@@ -318,6 +326,13 @@ class CaptureWorker(QObject):
             while self._busy.is_set() and not self._cancel.is_set():
                 time.sleep(0.1)
             if self._roll_ended.is_set():
+                return
+            need = light.window_fill_mm() if hasattr(light, "window_fill_mm") else None
+            pitch = float(getattr(light, "pitch_mm", 0) or 0)
+            if need is not None and pitch and need < pitch:
+                self.status.emit(tr("Only {mm} mm of film remains; ending the roll.", mm=need))
+                self._end_roll()
+                self.dock_event.emit("roll_end", {"frames": "0"})
                 return
             self.status.emit(tr("Auto Roll: waiting for the next border."))
             light.next_dock_event("border", 2.5)
@@ -349,6 +364,155 @@ class CaptureWorker(QObject):
             time.sleep(0.1)
 
     @pyqtSlot(str, str)
+    @pyqtSlot(str, object)
+    def dock_admin(self, action: str, payload: object) -> None:
+        """Non-blocking Dock diagnostics and setup, marshalled onto the worker thread."""
+        try:
+            light = self._ensure_light(self._light_port)
+        except Exception as e:
+            self.dock_admin_result.emit("error", {"action": action, "error": str(e)})
+            return
+        try:
+            if action == "stats":
+                state = getattr(light, "state", {})
+                data = light.stats()
+                data.update(
+                    {
+                        "link": state.get("link", "?"),
+                        "fw": getattr(light, "fw", "?"),
+                        "model": getattr(light, "model", "?"),
+                        "winfill": light.window_fill_mm(),
+                    }
+                )
+                self.dock_admin_result.emit(action, data)
+            elif action == "speeds":
+                light.set_speeds(int(payload["jog"]), int(payload["move"]), payload.get("eject"))  # type: ignore[index]
+                self.dock_admin_result.emit(action, dict(payload))  # type: ignore[arg-type]
+            elif action == "sleep":
+                light.set_sleep(int(payload["seconds"]))  # type: ignore[index]
+                self.dock_admin_result.emit(action, dict(payload))  # type: ignore[arg-type]
+            elif action == "idle":
+                data = payload if isinstance(payload, dict) else {}
+                if "seconds" in data:
+                    light.set_sleep(int(data["seconds"]))
+                rgb = data.get("rgb")
+                light.set_idle_light(tuple(rgb) if rgb else None)
+                self.dock_admin_result.emit(action, data)
+            elif action == "pitch":
+                data = payload if isinstance(payload, dict) else {}
+                light.set_fixed_feed(bool(data["on"]), data.get("pitch_mm"))
+                self.dock_admin_result.emit(action, data)
+            elif action == "plan":
+                from negpy.services.capture.dock_admin import parse_winfill, planned_frames
+
+                data = payload if isinstance(payload, dict) else {}
+                need = parse_winfill(light.window_fill_reply())
+                plan = planned_frames(data.get("pitch_mm"), data.get("frames"), need)
+                self.dock_admin_result.emit(
+                    action,
+                    {
+                        "need_mm": need,
+                        "capacity_mm": need,
+                        "frames": plan.capacity,
+                        "requested": plan.requested,
+                        "will_scan": plan.will_scan,
+                        "short_by": plan.short_by,
+                        "warning": f"Short by {plan.short_by} frames" if plan.short_by else "",
+                    },
+                )
+            elif action == "fw_check":
+                self._fw_progress("check")
+                self.dock_admin_result.emit(action, self._fw_check(light))
+            elif action == "fw_start":
+                self.dock_admin_result.emit(action, self._fw_start(light))
+            else:
+                self.dock_admin_result.emit("error", {"action": action, "error": "Unknown action"})
+        except Exception as e:
+            logger.warning("dock admin %s failed: %s", action, e)
+            self.dock_admin_result.emit("error", {"action": action, "error": str(e)})
+
+    @pyqtSlot(str, object)
+    def meter_base(self, port: str, payload: object) -> None:
+        """Meter the clear base and return a corrected exposure for the panel."""
+        import tempfile
+
+        from negpy.infrastructure.capture.raw_demosaic import linear_demosaic
+        from negpy.services.capture.dock_meter import DockBaseMeter
+
+        try:
+            light = self._ensure_light(port)
+            self.status.emit(tr("Connecting to camera…"))
+            camera = self._acquire_camera()
+            data = payload if isinstance(payload, dict) else {}
+            with tempfile.TemporaryDirectory(prefix="negpy-meter-") as scratch_dir:
+                meter = DockBaseMeter(
+                    light,
+                    camera,
+                    lambda path: linear_demosaic(path, half_size=True),
+                    os.path.join(scratch_dir, "capture.raw"),
+                    current_levels=tuple(data.get("levels", (100, 100, 100))),
+                    current_shutter=str(data.get("shutter", "1/60")),
+                    target_fraction=float(data.get("target", 0.9)),
+                )
+                result = meter.meter(cancel=self._cancel, progress=self.calibration_progress.emit)
+            self.status.emit(tr("Base metered at {shutter}.", shutter=result.shutter))
+            self.base_metered.emit(*result.levels, result.shutter)
+        except Exception as e:
+            if self._cancel.is_set():
+                self.cancelled.emit()
+                return
+            logger.exception("base meter failed")
+            self.error.emit(tr("Base meter: {e}", e=e))
+
+    def _fw_progress(self, stage: str, done: int = 0, total: int = 0) -> None:
+        payload = {"stage": stage, "done": done, "total": total, "state": "updating"}
+        if total:
+            payload["progress"] = done / total
+        self.dock_admin_result.emit("fw_status", payload)
+
+    def _fw_updater(self, light, factory=None):
+        from negpy.infrastructure.capture.dock_update import LENTO_UPDATE_PUBLIC_KEY, DockUpdater
+
+        return DockUpdater(
+            factory or (lambda: None),
+            model=light.model,
+            current_version=getattr(light, "fw", "0.0.0"),
+            public_key=LENTO_UPDATE_PUBLIC_KEY,
+            require_signature=False,
+            progress=self._fw_progress,
+        )
+
+    def _fw_check(self, light) -> dict:
+        plan = self._fw_updater(light).check()
+        return {
+            "current": plan.current_version,
+            "latest": plan.image.version,
+            "notes": plan.image.notes,
+            "available": plan.update_available,
+            "url": plan.image.url,
+            "version": plan.image.version,
+            "state": "idle",
+        }
+
+    def _fw_start(self, light) -> dict:
+        import serial
+
+        self._fw_progress("prepare")
+        model, port = light.model, self._light_port
+        self._close_light()
+        time.sleep(0.5)
+        updater = self._fw_updater(light, lambda: serial.Serial(port, 115200, timeout=1.0, parity=serial.PARITY_EVEN))
+        try:
+            result = updater.update()
+        finally:
+            time.sleep(0.5)
+            try:
+                self._light = None
+                self._ensure_light(port)
+            except Exception:
+                logger.warning("Dock did not reconnect after firmware update", exc_info=True)
+        return {"state": "done", "status": result.status, "version": result.plan.image.version, "model": model}
+
     def transport(self, action: str, port: str) -> None:
         """Film transport for a Dock: insert, eject, stop, advance."""
         try:
@@ -704,6 +868,11 @@ class CaptureWorker(QObject):
 
     def cancel(self) -> None:
         self._cancel.set()
+        if self._light is not None and hasattr(self._light, "stop_motion"):
+            try:
+                self._light.stop_motion()  # type: ignore[union-attr]
+            except Exception:
+                logger.debug("Dock motor stop failed", exc_info=True)
 
     def arm(self) -> None:
         """Clears a Stop left from an earlier run. Called on the GUI thread before dispatch,

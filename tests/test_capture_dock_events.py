@@ -7,6 +7,8 @@ transport synchronously: no sleeps, no races on the fake serial.
 from collections import deque
 from typing import Optional
 
+import threading
+
 import pytest
 
 from negpy.infrastructure.capture import lento_dock
@@ -20,6 +22,7 @@ class FakeSerial:
         self.writes: list[str] = []
         self.pending: deque[str] = deque(["BOOT LentoDock"])
         self.reference_reply = "REFLIGHT valid=1 cont=210,95,80"
+        self.direct = False
 
     def push(self, *lines: str) -> None:
         self.pending.extend(lines)
@@ -33,6 +36,10 @@ class FakeSerial:
             self.pending.append("REFLIGHT ok")
         elif command == "REFLIGHT":
             self.pending.append(self.reference_reply)
+        elif command.startswith("WINFILL"):
+            self.pending.append("WINFILL need=76")
+        elif command.startswith("STATS"):
+            self.pending.append("STAT length=2 drops=0 busy=0")
         elif command.startswith("FILMCFG"):
             self.pending.append("FILMCFG ok")
         elif command.startswith("PING"):
@@ -42,6 +49,9 @@ class FakeSerial:
         return len(data)
 
     def readline(self) -> bytes:
+        if self.direct and threading.current_thread().name.startswith("dock"):
+            threading.Event().wait(0.02)
+            return b""
         if not self.pending:
             return b""
         return (self.pending.popleft() + "\r\n").encode("ascii")
@@ -181,3 +191,21 @@ def test_store_reference_light_raises_on_err(dock) -> None:
 def test_equals_forms_of_pause_and_seqshot() -> None:
     assert parse_event("PAUSE value=1").fields["value"] == "1"
     assert parse_event("SEQSHOT=G").fields["channel"] == "G"
+
+
+def test_admin_reads_and_settings(dock) -> None:
+    driver, _serial = dock
+    calls: list[str] = []
+
+    def request(command: str, *args, **kwargs):
+        calls.append(command)
+        return {"WINFILL": "WINFILL need=76", "STATS": "STATS drops=0"}.get(command, "OK")
+
+    driver._request = request  # type: ignore[method-assign]
+    assert driver.window_fill_mm() == 76
+    assert driver.stats()["drops"] == "0"
+    driver.set_speeds(120, 600, 900)
+    driver.set_sleep(300)
+    driver.set_idle_light((5, 6, 7))
+    driver.set_fixed_feed(True, 38)
+    assert calls[-6:] == ["JOGSPD 120", "MOVESPD 600 900", "SLEEP 300", "IDLERGB 5 6 7", "FIXFEED ON", "FIXFEED PITCH 38"]

@@ -573,12 +573,18 @@ class ScanlightSidebar(QWidget):
         self.firmware_sync_btn.setChecked(self._settings.firmware_sync)
         self.firmware_sync_btn.toggled.connect(self._on_firmware_sync_toggled)
         workflow.addWidget(self.firmware_sync_btn)
+        self.meter_base_btn = icon_button("fa5s.bullseye", tr("Meter the clear film base and set the exposure"))
+        self.meter_base_btn.clicked.connect(self._meter_base)
+        workflow.addWidget(self.meter_base_btn)
         self.store_ref_btn = icon_button("fa5s.save", tr("Store this light as the Dock reference exposure"))
         self.store_ref_btn.clicked.connect(partial(self._on_transport, "refl save"))
         workflow.addWidget(self.store_ref_btn)
         self.restore_ref_btn = icon_button("fa5s.undo", tr("Restore the light stored on the Dock"))
         self.restore_ref_btn.clicked.connect(partial(self._on_transport, "refl restore"))
         workflow.addWidget(self.restore_ref_btn)
+        self.dock_admin_btn = icon_button("fa5s.sliders-h", tr("Dock diagnostics and setup"))
+        self.dock_admin_btn.clicked.connect(self._open_dock_admin)
+        workflow.addWidget(self.dock_admin_btn)
         workflow.addWidget(hint_label(tr("Dock workflow"), ""), 1)
         foot.addLayout(workflow)
 
@@ -651,6 +657,7 @@ class ScanlightSidebar(QWidget):
         self.controller.capture_scan_requested.connect(self._on_dock_scan)
         self.controller.capture_paused.connect(self._on_dock_paused)
         self.controller.reference_light_ready.connect(self._on_reference_light)
+        self.controller.base_metered.connect(self._on_base_metered)
         self.controller.capture_error.connect(self._on_error)
         self.controller.capture_status.connect(self._on_status)
         self.controller.capture_live_view_started.connect(self._on_live_view_started)
@@ -1597,6 +1604,44 @@ class ScanlightSidebar(QWidget):
         else:
             self._set_status(tr("Auto Roll armed: advance to the next border.") if on else tr("Auto Roll off."))
 
+    def _meter_base(self) -> None:
+        if self._scanning or not self._light_verified:
+            return
+        from negpy.services.capture.calibration import normalize_start_point
+
+        levels, shutter = normalize_start_point(
+            self._current_setting_label("iso"), self._current_setting_label("aperture", require_writable=True)
+        )
+        self._meter_shutter = shutter
+        self.controller.capture_calibration_progress.emit(0.0, tr("Metering the film base…"))
+        self.controller.base_meter_requested.emit(
+            self._settings.port,
+            {"levels": levels, "shutter": shutter, "target": 0.9},
+        )
+        self._set_status(tr("Metering the film base…"))
+
+    @pyqtSlot(int, int, int, str)
+    def _on_base_metered(self, r: int, g: int, b: int, shutter: str) -> None:
+        self._settings = replace(self._settings, r_level=r, g_level=g, b_level=b)
+        if self._settings.single_capture or self._settings.white_mode:
+            self._settings = replace(self._settings, shutter_w=shutter)
+        else:
+            self._settings = replace(self._settings, shutter_r=shutter, shutter_g=shutter, shutter_b=shutter)
+        self.r_slider.setValue(r)
+        self.g_slider.setValue(g)
+        self.b_slider.setValue(b)
+        self._set_slider(self.w_slider, 0)
+        self._light_debounce.start()
+        self._show_lone(self.shutter_stepper, shutter)
+        self._save_settings()
+        self._set_status(tr("Base metered. Review the preview before scanning."))
+
+    def _open_dock_admin(self) -> None:
+        from negpy.desktop.view.dock_diagnostics import DockDiagnosticsDialog
+
+        dialog = DockDiagnosticsDialog(self.controller, self)
+        dialog.exec()
+
     @pyqtSlot(bool)
     def _on_clear_tail_toggled(self, on: bool) -> None:
         self._settings = replace(self._settings, clear_on_roll_end=on)
@@ -2417,6 +2462,8 @@ class ScanlightSidebar(QWidget):
         self.firmware_sync_btn.setEnabled(workflow_ok)
         self.store_ref_btn.setEnabled(workflow_ok)
         self.restore_ref_btn.setEnabled(workflow_ok)
+        self.dock_admin_btn.setEnabled(self._light_verified)
+        self.meter_base_btn.setEnabled(self._light_verified and not self._scanning)
         self.preset_calibrate_action.setEnabled(can_calibrate)
         self.preset_manual_action.setEnabled(can_manual)
         self.calib_window.calibrate_btn.setEnabled(can_calibrate)  # the pop-up may already be open

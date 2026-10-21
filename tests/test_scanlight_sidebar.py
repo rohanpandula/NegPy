@@ -155,6 +155,14 @@ def test_builtin_white_preset_sets_white_mode():
     assert w._settings.white_process_mode is WhiteCaptureMode.AUTO  # B&W/slide merged → NegPy autodetects
 
 
+def test_meter_base_emits_capture_calibration_progress():
+    w = _sidebar()
+    w._light_verified = True
+    w._meter_base()
+    w.controller.capture_calibration_progress.emit.assert_called_once()
+    w.controller.base_meter_requested.emit.assert_called_once()
+
+
 def test_white_light_color_negative_imports_as_c41_with_live_steppers_and_the_meter(tmp_path, monkeypatch):
     import negpy.desktop.view.sidebar.scanlight as sl
 
