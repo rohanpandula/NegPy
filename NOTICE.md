@@ -65,3 +65,16 @@ trademark of Noritsu Koki Co., Ltd.; NegPy is not affiliated with or endorsed by
 it. The reconstruction tooling is MIT licensed and carries the same
 "derived by reverse engineering, not official" caveat.
 
+The DX numbers, the Kodak Ultra Max edge code and two respool sources in the
+`edge` entries of gear/film_stocks.json come from The Big Film Database
+(dxdatabase) © 2018 by Dxdatabase, licensed CC BY-SA 4.0 and provided as is,
+without warranties:
+
+  http://industrieplus.alwaysdata.net/dxdatabase/
+  https://github.com/dxdatabase/Open-source-film-database
+  https://thebigfilmdatabase.merinorus.com/
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+Modified by NegPy: each four-digit DX number is split into the part 1 and part 2
+of the film edge barcode. NegPy distributes them under the GPL v3, which
+Creative Commons lists as a BY-SA compatible license.
