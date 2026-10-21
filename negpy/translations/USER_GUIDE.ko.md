@@ -577,7 +577,7 @@ NegPy는 필름 스캔을 포지티브 이미지로 만드는 가상 암실입�
 - **프레임 측광…**(Coolscan): 한 프레임에서 노출을 재고 이후 모든 스캔에 써서 롤의 프레임을 고르게 합니다. **잠금 해제**로 끝냅니다. 롤마다 다시 측광하세요.
 - **미리 스캔…**(Plustek): 전체를 빠르게 미리 봅니다. 자르기를 드래그하면 다음 스캔은 그 영역만 읽습니다.
 
-<!-- panel:scan_camera src:1ada21a3 -->
+<!-- panel:scan_camera src:d3491326 -->
 ## 카메라
 
 복사대의 카메라를 USB의 **PC 리모트** 모드로 연결해 스캔합니다(macOS와 Linux, `python-gphoto2` 필요). NegPy **Scanlight**가 있으면 광원도 제어합니다. 설정 방법은 CAMERA_SCANNING.md에 있습니다.

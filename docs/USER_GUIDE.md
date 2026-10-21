@@ -782,6 +782,7 @@ Scans with a camera on a copy stand, connected over USB in **PC Remote** mode (m
 *   **Meter**: sets the shutter so the brightest part that must not clip (a negative's clear film, a slide's highlights) lands just under clipping.
 *   **Scan** shoots the next frame and imports it; **Retake** (the redo arrow) shoots the last frame again. In the Live View window, `Space` or `S` scans and `R` retakes. With a Scanlight, **R**, **G**, **B** and **IR** pick which exposures Retake repeats.
 *   **Capture Delay**: waits before the first exposure, so a shaky table can settle.
+*   **Auto-align** (the crosshair toggle): finds the frame edge in Live View and centres it horizontally before every scan. The crosshair button beside it measures and corrects the current frame once.
 *   **Keep Light On** (the bulb): keeps the Scanlight lit after each scan, so you can frame the next shot.
 
 With a **Lento Dock**, NegPy drives the film carriage too. Load the strip emulsion-side as the dock's diagram shows, press **Insert**, and use the frame controls rather than moving the strip by hand. Disable autoalign in the Dock firmware (NegPy does this on connect), otherwise every exposure shifts the triplet.

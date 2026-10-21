@@ -577,7 +577,7 @@ NegPy 通过虚拟暗房将胶片扫描制作为正像。源图像保持原样�
 - **单帧测光…**（Coolscan）：在一帧上测量曝光，并用于之后的每次扫描，让整卷一致。**解锁**结束。每卷请重新测光。
 - **预扫描…**（Plustek）：快速的整体预览。拖出裁切后，下次扫描只读取该区域。
 
-<!-- panel:scan_camera src:1ada21a3 -->
+<!-- panel:scan_camera src:d3491326 -->
 ## 相机
 
 用翻拍架上的相机扫描，通过 USB 以 **PC 遥控**模式连接（macOS 和 Linux，需要 `python-gphoto2`）。有 NegPy **Scanlight** 时还会控制光源。设置方法见 CAMERA_SCANNING.md。

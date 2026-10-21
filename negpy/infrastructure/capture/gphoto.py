@@ -34,7 +34,10 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from negpy.infrastructure import simulated
 from negpy.infrastructure.loaders.constants import (
@@ -320,6 +323,12 @@ class GphotoCamera:
         self._lock = threading.RLock()
         self._preview: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        # The newest decoded-able JPEG, exposed to computer-vision consumers without touching
+        # the filesystem. The sequence guards against handing out the same frame twice; the
+        # lock is separate from `_lock` so a waiting reader never blocks the camera session.
+        self._preview_lock = threading.Lock()
+        self._last_preview_jpeg: bytes | None = None
+        self._preview_seq = 0
         # Raised while a still is in flight, so the preview thread does not queue another frame
         # grab ahead of the next channel of a triplet.
         self._busy = threading.Event()
@@ -979,6 +988,38 @@ class GphotoCamera:
     def is_running(self) -> bool:
         return self._preview is not None and self._preview.is_alive()
 
+    def preview_sequence(self) -> int:
+        """The number of frames published so far, safe to call from another thread."""
+        with self._preview_lock:
+            return self._preview_seq
+
+    def wait_preview_frame(self, after_seq: int = -1, timeout: float = 1.5) -> tuple["np.ndarray | None", int]:
+        """Block until a frame newer than `after_seq` arrives, or return `(None, seq)`.
+
+        Decodes the newest JPEG to BGR for computer-vision alignment while live view streams.
+        Never raises: a timeout, stopping preview, no running preview or a broken JPEG all
+        yield `None`. The current sequence is always returned so the caller can resume.
+        """
+        import cv2
+        import numpy as np
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            if not self.is_running():
+                return None, self.preview_sequence()
+            with self._preview_lock:
+                seq = self._preview_seq
+                data = self._last_preview_jpeg if seq > after_seq else None
+            if data is not None:
+                try:
+                    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                except Exception:  # noqa: BLE001 — a corrupt frame must not break the wait
+                    frame = None
+                return frame, seq
+            if self._stop.is_set() or time.monotonic() >= deadline:
+                return None, seq
+            time.sleep(0.05)
+
     def stop(self) -> None:
         self._preview_wanted = False
         self._stop.set()
@@ -1074,6 +1115,11 @@ class GphotoCamera:
             logger.exception("preview-stopped callback failed")
 
     def _publish_frame(self, data: bytes) -> None:
+        # Publish to memory before the file: readers waiting on the sequence must find the
+        # matching bytes already there. The file write stays outside the lock.
+        with self._preview_lock:
+            self._last_preview_jpeg = data
+            self._preview_seq += 1
         tmp = f"{self._jpeg_path}.part"
         with open(tmp, "wb") as handle:
             handle.write(data)

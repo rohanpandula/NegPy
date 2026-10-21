@@ -172,7 +172,13 @@ def test_retake_does_not_advance_the_dock(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "_ensure_light", lambda _port: light)
     worker.run_capture(
         CaptureRequest(
-            roll_name="Roll01", frame_number=2, output_folder=str(tmp_path), levels=(200, 180, 255), settle_s=0, single_capture=True, is_retake=True
+            roll_name="Roll01",
+            frame_number=2,
+            output_folder=str(tmp_path),
+            levels=(200, 180, 255),
+            settle_s=0,
+            single_capture=True,
+            is_retake=True,
         )
     )
     assert light.advance_calls == 0
@@ -907,3 +913,59 @@ def test_an_infrared_preset_ends_the_frame_with_an_ir_exposure(tmp_path, monkeyp
 
     assert [os.path.basename(p) for p in finished[0]] == ["Slide01_Frame003.ARW", "Slide01_Frame003_IR.ARW"]
     assert camera.shutters == [None, "4"] and camera.restored == [7]  # the body is back on its own shutter
+
+
+class _AlignLight(FakeLight):
+    def __init__(self) -> None:
+        super().__init__()
+        self.position_mm = -2.0
+        self.moves: list[float] = []
+
+    def set_color(self, r=0, g=0, b=0, w=0) -> None:
+        pass
+
+    def nudge_mm(self, delta: float) -> None:
+        self.moves.append(delta)
+        self.position_mm += delta
+
+
+class _AlignCamera:
+    def __init__(self) -> None:
+        import numpy as np
+
+        self._np = np
+        self.seq = 0
+        self.running = True
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def start(self) -> None:
+        self.running = True
+
+    def preview_sequence(self) -> int:
+        return self.seq
+
+    def wait_preview_frame(self, after_seq=-1, timeout=1.5):
+        np = self._np
+        height, width = 480, 640
+        frame = np.full((height, width, 3), 25, np.uint8)
+        left = int(35 - self.light.position_mm * 13)
+        frame[60:420, left : left + 570] = 210
+        self.seq += 1
+        return frame, self.seq
+
+
+def test_auto_align_moves_a_low_frame_up(qapp):
+    worker = CaptureWorker()
+    light = _AlignLight()
+    camera = _AlignCamera()
+    camera.light = light
+    worker._acquire_camera = lambda: camera  # type: ignore[method-assign]
+    messages: list[str] = []
+    worker.status.connect(messages.append)
+
+    assert worker._align_frame(light, (255, 255, 255)) is True
+    assert abs(light.position_mm) < 0.35
+    assert len(light.moves) >= 2
+    assert any("Aligned frame" in message for message in messages)

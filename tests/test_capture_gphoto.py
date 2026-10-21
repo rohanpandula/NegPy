@@ -8,7 +8,11 @@ fails unless the event queue was drained.
 import json
 import logging
 import os
+import threading
+import time
 
+import cv2
+import numpy as np
 import pytest
 
 from negpy.infrastructure.capture.base import Camera
@@ -1062,3 +1066,87 @@ def test_a_body_known_to_stall_never_engages_its_magnifier():
     assert len(fake.writes) == writes
     assert len(reasons) == 1
     camera.close()
+
+
+# ---- frames for computer-vision alignment ------------------------------------
+
+
+class _AlivePreview:
+    def is_alive(self):
+        return True
+
+
+def _preview_camera(tmp_path):
+    """A camera with only the preview-publication state; no libgphoto2 involved."""
+    camera = object.__new__(GphotoCamera)
+    camera._preview_lock = threading.Lock()
+    camera._last_preview_jpeg = None
+    camera._preview_seq = 0
+    camera._stop = threading.Event()
+    camera._preview = _AlivePreview()
+    camera._jpeg_path = str(tmp_path / "frame.jpg")
+    return camera
+
+
+def _jpeg_bytes() -> bytes:
+    ok, buf = cv2.imencode(".jpg", np.zeros((4, 6, 3), dtype=np.uint8))
+    assert ok
+    return buf.tobytes()
+
+
+def test_publish_frame_advances_sequence_and_wait_returns_bgr(tmp_path):
+    camera = _preview_camera(tmp_path)
+    data = _jpeg_bytes()
+    before = camera.preview_sequence()
+
+    camera._publish_frame(data)
+
+    assert camera.preview_sequence() == before + 1
+    frame, seq = camera.wait_preview_frame(after_seq=before, timeout=0.5)
+    assert seq == before + 1
+    assert frame is not None
+    assert frame.dtype == np.uint8
+    assert frame.shape == (4, 6, 3)
+    assert (tmp_path / "frame.jpg").read_bytes() == data
+
+
+def test_wait_preview_frame_times_out_with_the_current_sequence(tmp_path):
+    camera = _preview_camera(tmp_path)
+    started = time.monotonic()
+
+    frame, seq = camera.wait_preview_frame(after_seq=0, timeout=0.12)
+
+    assert frame is None
+    assert seq == 0
+    assert time.monotonic() - started >= 0.1
+
+
+def test_wait_preview_frame_waits_for_a_frame_newer_than_the_caller_has(tmp_path):
+    camera = _preview_camera(tmp_path)
+    camera._publish_frame(_jpeg_bytes())
+
+    # Already seen this frame: an equal sequence must not be handed out again.
+    frame, seq = camera.wait_preview_frame(after_seq=1, timeout=0.12)
+    assert frame is None
+    assert seq == 1
+
+
+def test_wait_preview_frame_returns_none_for_a_broken_jpeg(tmp_path):
+    camera = _preview_camera(tmp_path)
+    camera._publish_frame(b"not a jpeg")
+
+    frame, seq = camera.wait_preview_frame(after_seq=-1, timeout=0.3)
+
+    assert frame is None
+    assert seq == 1
+
+
+def test_wait_preview_frame_returns_immediately_when_preview_is_stopped(tmp_path):
+    camera = _preview_camera(tmp_path)
+    camera._preview = None
+    started = time.monotonic()
+
+    frame, seq = camera.wait_preview_frame(after_seq=7, timeout=5.0)
+
+    assert (frame, seq) == (None, 0)
+    assert time.monotonic() - started < 0.5

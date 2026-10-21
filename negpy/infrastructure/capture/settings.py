@@ -50,6 +50,7 @@ class ScanlightSettings:
     white_process_mode: WhiteCaptureMode = WhiteCaptureMode.AUTO
     port: str = ""  # Scanlight serial port ("" = autodetect); the camera needs no address
     keep_light_on: bool = False  # re-light the framing light after each scan without Live View
+    autoalign: bool = True  # CV-centre the frame vertically before each scan
     capture_delay_s: float = 0.0  # seconds Scan and Retake hold the first exposure
     adopted_presets: tuple[str, ...] = ()  # built-in presets added to the dropdown; the rest stay under +
 

@@ -29,6 +29,7 @@ from negpy.infrastructure.capture.protocol import describe_hardware, has_ir_chan
 from negpy.infrastructure.capture.factory import open_light
 from negpy.infrastructure.capture.settings import WhiteCaptureMode
 from negpy.kernel.system.logging import get_logger
+from negpy.services.capture.align import measure_frame_shift
 from negpy.services.capture.calibration import (
     REFERENCE_LEVELS,
     REFERENCE_SHUTTER,
@@ -68,6 +69,7 @@ class CaptureRequest:
     shutter_ir: str = ""  # the infrared exposure's own shutter; "" = the body's current
     infrared: bool = False  # end the frame with an infrared exposure at shutter_ir
     capture_delay_s: float = 0.0  # seconds to hold the first exposure; Stop ends the wait
+    autoalign: bool = True  # CV-centre the frame before the first exposure
 
 
 @dataclass(frozen=True)
@@ -278,6 +280,11 @@ class CaptureWorker(QObject):
         try:
             light = self._ensure_light(port)
             verb, _, argument = action.partition(" ")
+            if verb == "align":
+                levels = self._idle_light[:3] if any(self._idle_light) else (255, 255, 255)
+                self._align_frame(light, levels)
+                self.transport_done.emit(action)
+                return
             if verb == "goto":
                 move = partial(light.goto_frame, int(argument))
             elif verb == "next":
@@ -301,6 +308,66 @@ class CaptureWorker(QObject):
         except Exception as e:
             logger.warning("transport %s failed: %s", action, e)
             self.error.emit(tr("Film transport: {e}", e=e))
+
+    def _align_frame(self, light, levels: tuple[int, int, int]) -> bool:
+        """Centre the frame horizontally from live-view edges, self-calibrating the nudge sign."""
+        camera = self._acquire_camera()
+        if not camera.is_running():
+            camera.start()
+            deadline = time.monotonic() + 1.5
+            while not camera.is_running() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        if not camera.is_running():
+            self.status.emit(tr("Align: live view is not available."))
+            return False
+        light.set_color(r=levels[0], g=levels[1], b=levels[2])
+        time.sleep(0.35)
+        seq = camera.preview_sequence()
+
+        def _measure():
+            nonlocal seq
+            frame, seq = camera.wait_preview_frame(seq, timeout=1.5)
+            if frame is None:
+                return None
+            return measure_frame_shift(frame)
+
+        first = _measure()
+        if first is None or first.confidence < 0.35:
+            self.status.emit(tr("Align: could not find the frame edge."))
+            return False
+        if abs(first.error_mm) < 0.12:
+            self.status.emit(tr("Align: frame is already centered."))
+            return True
+
+        # A short known move reveals both the direction and the preview's mm-per-mm response.
+        self.status.emit(tr("Align: measuring…"))
+        light.nudge_mm(0.8)
+        time.sleep(0.4)
+        second = _measure()
+        if second is None or second.confidence < 0.25:
+            light.nudge_mm(-0.8)
+            self.status.emit(tr("Align: frame edge lost while measuring."))
+            return False
+        slope = (second.error_mm - first.error_mm) / 0.8
+        if abs(slope) < 0.2:
+            self.status.emit(tr("Align: edge did not respond to the transport."))
+            return False
+
+        delta = max(-5.0, min(5.0, -second.error_mm / slope))
+        if abs(delta) >= 0.08:
+            light.nudge_mm(delta)
+            time.sleep(0.4)
+            final = _measure()
+            if final is not None and abs(final.error_mm) > 0.18:
+                trim = max(-0.8, min(0.8, -final.error_mm / slope))
+                light.nudge_mm(trim)
+                time.sleep(0.35)
+                final = _measure()
+            remaining = abs(final.error_mm) if final is not None else abs(second.error_mm + slope * delta)
+        else:
+            remaining = abs(second.error_mm)
+        self.status.emit(tr("Aligned frame ({error:.2f} mm out).", error=remaining))
+        return remaining < 0.3
 
     @pyqtSlot(int, int, int, int, str)
     def set_light(self, r: int, g: int, b: int, w: int, port: str) -> None:
@@ -407,6 +474,11 @@ class CaptureWorker(QObject):
                 return paths
 
             self._wait_before_capture(req.capture_delay_s)  # after the light check, so a dead light fails at once
+            if req.autoalign and hasattr(light, "nudge_mm"):
+                try:
+                    self._align_frame(light, req.levels)
+                except Exception as exc:  # noqa: BLE001 — alignment must not lose the scan
+                    logger.warning("frame auto-align failed: %s", exc)
             if req.white_mode:  # one broadband white exposure (slide / B&W), no RGB triplet
                 self.status.emit(tr("Capturing white frame…"))
                 path = service.capture_white(

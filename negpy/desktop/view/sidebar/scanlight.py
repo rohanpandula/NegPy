@@ -524,6 +524,17 @@ class ScanlightSidebar(QWidget):
         foot.addLayout(frames)
 
         fine = QHBoxLayout()
+        self.autoalign_btn = tool_toggle(
+            "fa5s.align-center",
+            tr("Auto-align"),
+            tr("Find the frame edge and center it before every scan"),
+        )
+        self.autoalign_btn.setChecked(self._settings.autoalign)
+        self.autoalign_btn.toggled.connect(self._on_autoalign_toggled)
+        fine.addWidget(self.autoalign_btn)
+        self.align_btn = icon_button("fa5s.crosshairs", tr("Measure and center this frame now"))
+        self.align_btn.clicked.connect(partial(self._on_transport, "align"))
+        fine.addWidget(self.align_btn)
         fine.addWidget(hint_label(tr("Fine position"), tr("Nudge the carriage without changing the frame")), 1)
         for delta in (-1.0, -0.1, 0.1, 1.0):
             button = QPushButton(tr("{delta} mm", delta=f"{delta:+g}"))
@@ -1528,6 +1539,10 @@ class ScanlightSidebar(QWidget):
         self._settings = replace(self._settings, keep_light_on=on)
         self._save_settings()
 
+    def _on_autoalign_toggled(self, on: bool) -> None:
+        self._settings = replace(self._settings, autoalign=on)
+        self._save_settings()
+
     @pyqtSlot(str)
     def _on_live_view_unsupported(self, reason: str) -> None:
         """No stream was started because the body advertises none (issue #621). Not an error:
@@ -2262,6 +2277,15 @@ class ScanlightSidebar(QWidget):
         # A hand-set recipe steps through the *camera's* own ISO/shutter/aperture choices, so it
         # waits for a camera: the values differ per model.
         can_manual = self._camera_verified and not self._scanning and not self._calibrating_preset
+        can_align = (
+            self._camera_verified
+            and self._light_verified
+            and self._camera_has_preview
+            and not self._scanning
+            and not self._calibrating_preset
+        )
+        self.align_btn.setEnabled(can_align)
+        self.autoalign_btn.setEnabled(self._light_verified and not self._calibrating_preset)
         self.preset_calibrate_action.setEnabled(can_calibrate)
         self.preset_manual_action.setEnabled(can_manual)
         self.calib_window.calibrate_btn.setEnabled(can_calibrate)  # the pop-up may already be open
