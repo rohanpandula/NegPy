@@ -5,8 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import time
 
 from negpy.desktop.workers.capture_worker import CalibrationRequest, CaptureRequest, CaptureWorker, SensorResponseRequest
+from negpy.infrastructure.capture.lento_dock import DockEvent
 from negpy.services.capture.calibration import Roi
 
 
@@ -969,3 +971,69 @@ def test_auto_align_moves_a_low_frame_up(qapp):
     assert abs(light.position_mm) < 0.35
     assert len(light.moves) >= 2
     assert any("Aligned frame" in message for message in messages)
+
+
+def test_dock_buttons_drive_pause_and_scan(qapp):
+    worker = CaptureWorker()
+    pauses: list[bool] = []
+    scans: list[bool] = []
+    worker.paused.connect(pauses.append)
+    worker.scan_requested.connect(lambda: scans.append(True))
+
+    worker._on_dock_event(DockEvent("pause", "PAUSE 1", {"value": "1"}))
+    assert worker._paused.is_set()
+    worker._on_dock_event(DockEvent("pause", "PAUSE 0", {"value": "0"}))
+    assert not worker._paused.is_set()
+    worker._paused.set()
+    worker._on_dock_event(DockEvent("scan", "SCANACK", {}))
+    assert not worker._paused.is_set()
+    assert pauses == [True, False]
+    assert scans == [True]
+
+
+def test_roll_end_clears_the_tail_once_not_busy(qapp):
+    worker = CaptureWorker()
+    light = SimpleNamespace(clears=0)
+    light.clear_window = lambda: setattr(light, "clears", light.clears + 1)
+    worker._light = light
+    worker._clear_on_roll_end = True
+    worker._busy.set()
+    worker._on_dock_event(DockEvent("roll_end", "ROLLEND frames=36", {"frames": "36"}))
+    assert light.clears == 0
+    worker._busy.clear()
+    for _ in range(50):
+        if light.clears:
+            break
+        time.sleep(0.02)
+    assert light.clears == 1
+    assert worker._roll_frames == 36
+
+
+def test_roll_end_does_not_clear_when_disabled(qapp):
+    worker = CaptureWorker()
+    light = SimpleNamespace(clears=0)
+    light.clear_window = lambda: setattr(light, "clears", light.clears + 1)
+    worker._light = light
+    worker._clear_on_roll_end = False
+    worker._on_dock_event(DockEvent("roll_end", "ROLLEND", {}))
+    time.sleep(0.15)
+    assert light.clears == 0
+
+
+def test_autoroll_signals_the_next_frame_after_a_border(qapp):
+    worker = CaptureWorker()
+    worker._light = SimpleNamespace(next_dock_event=lambda kind, timeout: SimpleNamespace(kind="border"))
+    scans: list[bool] = []
+    worker.scan_requested.connect(lambda: scans.append(True))
+    worker._find_next_border(worker._light)
+    assert scans == [True]
+
+
+def test_autoroll_stops_after_roll_end(qapp):
+    worker = CaptureWorker()
+    worker._light = SimpleNamespace(next_dock_event=lambda kind, timeout: None)
+    worker._roll_ended.set()
+    scans: list[bool] = []
+    worker.scan_requested.connect(lambda: scans.append(True))
+    worker._find_next_border(worker._light)
+    assert scans == []

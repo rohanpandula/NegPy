@@ -173,6 +173,7 @@ class CaptureService:
         progress: Optional[ProgressCb] = None,
         cancel: Optional[threading.Event] = None,
         on_channel: Optional[Callable[[str], None]] = None,
+        before_channel: Optional[Callable[[], None]] = None,
     ) -> CaptureResult:
         """Capture red, green, blue exposures of the current frame.
 
@@ -187,18 +188,37 @@ class CaptureService:
         staged_paths: dict[Channel, str] = {}
         paths: dict[Channel, str] = {}
 
+        # Firmware sequencing is opt-in and only for lights that can clock it. It trades the
+        # host's settle sleeps for SEQSHOT triggers, which keeps channel timing off the host.
+        sequenced = settings.firmware_sync and bool(getattr(self._light, "supports_sequence", False))
         try:
+            if sequenced:
+                hold = max(6.5, settings.settle_s + 5.0)
+                self._light.prepare_sequence(settings.levels, hold_s=hold)  # type: ignore[attr-defined]
             for i, ch in enumerate(CAPTURE_ORDER):
                 if cancel is not None and cancel.is_set():
                     raise CaptureError("capture cancelled")
+                # The Dock's timed windows keep running while paused, so only wait between frames.
+                if before_channel is not None and (not sequenced or i == 0):
+                    before_channel()
+                if cancel is not None and cancel.is_set():
+                    raise CaptureError("capture cancelled")
+                if sequenced:
+                    _t0 = time.perf_counter()
+                    if i == 0:
+                        self._light.fire_sequence()  # type: ignore[attr-defined]
+                    fired = self._light.next_shot(max(8.0, hold + 3.0))  # type: ignore[attr-defined]
+                    if fired != ch.letter:
+                        raise CaptureError(f"Dock sequenced {fired or 'no channel'} while waiting for {ch.letter}")
+                    _t1 = time.perf_counter()
+                else:
+                    r, g, b = ch.rgb(level[ch])
+                    _t0 = time.perf_counter()
+                    self._light.set_color(r=r, g=g, b=b)
+                    self._sleep(settings.settle_s)
+                    _t1 = time.perf_counter()
                 if on_channel is not None:
                     on_channel(ch.letter)
-
-                r, g, b = ch.rgb(level[ch])
-                _t0 = time.perf_counter()
-                self._light.set_color(r=r, g=g, b=b)
-                self._sleep(settings.settle_s)
-                _t1 = time.perf_counter()
 
                 stem = os.path.join(
                     staging_dir,
@@ -238,6 +258,11 @@ class CaptureService:
                 raise CaptureError("capture cancelled")
             paths = _promote_triplet(staged_paths, settings.output_folder)
         finally:
+            if sequenced:
+                try:
+                    self._light.end_sequence()  # type: ignore[attr-defined]
+                except Exception:
+                    logger.exception("failed to restore the Dock exposure mode")
             try:
                 self._light.off()
             except Exception:

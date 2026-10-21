@@ -774,23 +774,31 @@ NegPy keeps macOS and Windows awake while it scans. On Linux, turn off automatic
 <!-- panel:scan_camera -->
 ### Camera
 
-Scans with a camera on a copy stand, connected over USB in **PC Remote** mode (macOS and Linux; it needs `python-gphoto2`). With a NegPy **Scanlight**, NegPy also controls the light. CAMERA_SCANNING.md explains the setup.
+Scans with a USB camera in **PC Remote** mode. A NegPy Scanlight adds light control; CAMERA_SCANNING.md covers setup.
 
-*   **Camera** / **Light**: the connection status. The light turns amber when it runs warm. On Linux, the Scanlight needs your user in the `dialout` group.
-*   **Live View**: a live picture from the camera. Click to place the focus magnifier, and focus until the **Focus meter** reads **at peak**. Set ISO, shutter and aperture here or on the camera.
-*   **Histogram** and **Zebras**: the frame's histogram, and stripes on parts that are about to clip, in the clipping colors that Color vision sets.
-*   **Meter**: sets the shutter so the brightest part that must not clip (a negative's clear film, a slide's highlights) lands just under clipping.
-*   **Scan** shoots the next frame and imports it; **Retake** (the redo arrow) shoots the last frame again. In the Live View window, `Space` or `S` scans and `R` retakes. With a Scanlight, **R**, **G**, **B** and **IR** pick which exposures Retake repeats.
-*   **Capture Delay**: waits before the first exposure, so a shaky table can settle.
-*   **Auto-align** (the crosshair toggle): finds the frame edge in Live View and centres it horizontally before every scan. The crosshair button beside it measures and corrects the current frame once.
-*   **Keep Light On** (the bulb): keeps the Scanlight lit after each scan, so you can frame the next shot.
+*   **Camera** / **Light**: connection status. Amber means the light is warm; Linux needs `dialout`.
+*   **Live View**: click to focus with the **Focus meter** at peak. Set exposure here or on the camera.
+*   **Histogram**, **Zebras**: clipping view in the chosen colors.
+*   **Meter**: sets shutter below clipping.
+*   **Scan** shoots and imports; **Retake** repeats. In Live View, `Space`/`S` and `R` work.
+*   **Capture Delay** lets a shaky table settle.
+*   **Auto-align** centers each frame horizontally; the crosshair does it once.
+*   **Keep Light On** leaves the light lit for framing.
 
-With a **Lento Dock**, NegPy drives the film carriage too. Load the strip emulsion-side as the dock's diagram shows, press **Insert**, and use the frame controls rather than moving the strip by hand. Disable autoalign in the Dock firmware (NegPy does this on connect), otherwise every exposure shifts the triplet.
+With a **Lento Dock**, press **Insert** and use the frame controls. Keep firmware autoalign off.
 
-*   **Frame**: the current frame, with **Prev** and **Next**, or type a number and **Jump**.
-*   **Nudge**: moves the strip in 0.1 or 1 mm steps. The light stays on while you adjust.
-*   **Format**: the film gate; **Insert**, **Eject** and **Format** control the Dock.
-*   **Triplet** stays armed: each scan advances one measured pitch after the shutter closes.
+*   **Frame**, **Prev**, **Next**, **Jump** move the strip.
+*   **Nudge** moves 0.1 or 1 mm with the light on.
+*   **Format**, **Insert**, **Eject** control the gate.
+*   Each scan advances one pitch.
+
+#### Dock workflow
+
+*   **Auto Roll**: scan at each border and clear the tail at roll end.
+*   The Dock's physical button scans; during a scan it pauses and resumes.
+*   **Dock-timed RGB** (experimental): the Dock clocks exposures; slower.
+*   **Save**/**Undo** store or restore the reference light in the Dock.
+*   **Clear tail** runs the tail out; turn it off to leave it in the gate.
 
 <!-- panel:scan_light -->
 ### Preset

@@ -256,6 +256,11 @@ class ScanlightSidebar(QWidget):
         # Coalesce rapid ISO/shutter/aperture stepping into one verified camera write per
         # setting. Each write takes a second or two, so writing every intermediate step made
         # a few clicks take half a minute.
+        self._autoroll_pending = False
+        self._at_roll_end = False
+        self._autoroll_timer = QTimer()
+        self._autoroll_timer.setSingleShot(True)
+        self._autoroll_timer.timeout.connect(self._autoroll_next)
         self._cam_setting_debounce = QTimer()
         self._cam_setting_debounce.setSingleShot(True)
         self._cam_setting_debounce.setInterval(250)
@@ -543,6 +548,40 @@ class ScanlightSidebar(QWidget):
             fine.addWidget(button)
         foot.addLayout(fine)
 
+        workflow = QHBoxLayout()
+        self.autoroll_btn = tool_toggle(
+            "fa5s.fast-forward",
+            tr("Auto Roll"),
+            tr("Scan each frame when the Dock reaches its border, then clear the tail at the roll end"),
+        )
+        self.autoroll_btn.setChecked(self._settings.autoroll)
+        self.autoroll_btn.toggled.connect(self._on_autoroll_toggled)
+        workflow.addWidget(self.autoroll_btn)
+        self.clear_tail_btn = tool_toggle(
+            "fa5s.broom",
+            tr("Clear tail"),
+            tr("At the roll end, run the remaining film out of the gate"),
+        )
+        self.clear_tail_btn.setChecked(self._settings.clear_on_roll_end)
+        self.clear_tail_btn.toggled.connect(self._on_clear_tail_toggled)
+        workflow.addWidget(self.clear_tail_btn)
+        self.firmware_sync_btn = tool_toggle(
+            "fa5s.bolt",
+            tr("Dock-timed RGB"),
+            tr("Let the Dock clock the RGB exposures and trigger each frame"),
+        )
+        self.firmware_sync_btn.setChecked(self._settings.firmware_sync)
+        self.firmware_sync_btn.toggled.connect(self._on_firmware_sync_toggled)
+        workflow.addWidget(self.firmware_sync_btn)
+        self.store_ref_btn = icon_button("fa5s.save", tr("Store this light as the Dock reference exposure"))
+        self.store_ref_btn.clicked.connect(partial(self._on_transport, "refl save"))
+        workflow.addWidget(self.store_ref_btn)
+        self.restore_ref_btn = icon_button("fa5s.undo", tr("Restore the light stored on the Dock"))
+        self.restore_ref_btn.clicked.connect(partial(self._on_transport, "refl restore"))
+        workflow.addWidget(self.restore_ref_btn)
+        workflow.addWidget(hint_label(tr("Dock workflow"), ""), 1)
+        foot.addLayout(workflow)
+
         transport = QHBoxLayout()
         transport.addWidget(hint_label(tr("Lento Dock film"), ""), 1)
         self.format_combo = QComboBox()
@@ -608,6 +647,10 @@ class ScanlightSidebar(QWidget):
         self.controller.capture_finished.connect(self._on_finished)
         self.controller.capture_cancelled.connect(self._on_cancelled)
         self.controller.capture_frame_status.connect(self._on_frame_status)
+        self.controller.capture_dock_event.connect(self._on_dock_event)
+        self.controller.capture_scan_requested.connect(self._on_dock_scan)
+        self.controller.capture_paused.connect(self._on_dock_paused)
+        self.controller.reference_light_ready.connect(self._on_reference_light)
         self.controller.capture_error.connect(self._on_error)
         self.controller.capture_status.connect(self._on_status)
         self.controller.capture_live_view_started.connect(self._on_live_view_started)
@@ -1543,6 +1586,30 @@ class ScanlightSidebar(QWidget):
         self._settings = replace(self._settings, autoalign=on)
         self._save_settings()
 
+    @pyqtSlot(bool)
+    def _on_autoroll_toggled(self, on: bool) -> None:
+        self._settings = replace(self._settings, autoroll=on)
+        self._save_settings()
+        if on:
+            self._at_roll_end = False
+        if self._light_verified:
+            self._on_transport("rollarm on" if on else "rollarm off")
+        else:
+            self._set_status(tr("Auto Roll armed: advance to the next border.") if on else tr("Auto Roll off."))
+
+    @pyqtSlot(bool)
+    def _on_clear_tail_toggled(self, on: bool) -> None:
+        self._settings = replace(self._settings, clear_on_roll_end=on)
+        self._save_settings()
+
+    @pyqtSlot(bool)
+    def _on_firmware_sync_toggled(self, on: bool) -> None:
+        self._settings = replace(self._settings, firmware_sync=on)
+        self._save_settings()
+        self._set_status(
+            tr("Dock-timed RGB on: each channel is clocked by the Dock.") if on else tr("Dock-timed RGB off: the host spaces the channels.")
+        )
+
     @pyqtSlot(str)
     def _on_live_view_unsupported(self, reason: str) -> None:
         """No stream was started because the body advertises none (issue #621). Not an error:
@@ -2018,6 +2085,9 @@ class ScanlightSidebar(QWidget):
             shutter_ir=shutter_ir,
             infrared=s.infrared and rgb and self._light_has_ir,
             capture_delay_s=s.capture_delay_s,
+            autoroll=self.autoroll_btn.isChecked(),
+            firmware_sync=self.firmware_sync_btn.isChecked(),
+            clear_on_roll_end=s.clear_on_roll_end,
         )
         self._capturing = tuple(channels) + (("IR",) if req.infrared else ()) if triplet else ()
         self.set_scanning(True)
@@ -2026,6 +2096,55 @@ class ScanlightSidebar(QWidget):
             # A single-exposure capture emits no progress, so it gets no bar.
             self.lv_window.set_progress(0.0)
         self.controller.start_capture(req)
+
+    @pyqtSlot()
+    def _on_dock_scan(self) -> None:
+        if self._scanning or not self.isVisible():
+            return
+        self._at_roll_end = False
+        self._set_status(tr("Scan requested at the Dock."))
+        self._start_capture(retake=False)
+
+    @pyqtSlot(bool)
+    def _on_dock_paused(self, paused: bool) -> None:
+        if not self._scanning:
+            return
+        self._set_status(tr("Paused at the Dock. Press the button again to resume.") if paused else tr("Resumed from the Dock."))
+
+    @pyqtSlot(str, object)
+    def _on_dock_event(self, kind: str, fields: dict) -> None:
+        if kind == "border" and self.autoroll_btn.isChecked():
+            self._at_roll_end = False
+        elif kind == "reader_stalled":
+            self._set_status(tr("Dock event reader stalled; pause and border controls are offline."))
+        elif kind == "roll_end":
+            self._autoroll_pending = False
+            self._at_roll_end = True
+            self._autoroll_timer.stop()
+            frames = fields.get("frames", "")
+            self._set_status(
+                tr("End of roll after {frames} frames; clearing the tail.", frames=frames)
+                if frames
+                else tr("End of roll; clearing the tail.")
+            )
+
+    def _autoroll_next(self) -> None:
+        if self._scanning or not self.autoroll_btn.isChecked() or not self.isVisible():
+            return
+        if self._at_roll_end:
+            return
+        self._start_capture(retake=False)
+
+    @pyqtSlot(int, int, int)
+    def _on_reference_light(self, r: int, g: int, b: int) -> None:
+        self._settings = replace(self._settings, r_level=r, g_level=g, b_level=b)
+        self.r_slider.setValue(r)
+        self.g_slider.setValue(g)
+        self.b_slider.setValue(b)
+        self._set_slider(self.w_slider, 0)
+        self._light_debounce.start()
+        self._save_settings()
+        self._set_status(tr("Restored the light stored on the Dock."))
 
     @pyqtSlot(float)
     def _on_progress(self, progress: float) -> None:
@@ -2054,6 +2173,9 @@ class ScanlightSidebar(QWidget):
     def _on_finished(self, paths: list) -> None:
         shot = self._capturing
         self.set_scanning(False)
+        if self._autoroll_pending and self.autoroll_btn.isChecked():
+            self._autoroll_pending = False
+            self._autoroll_timer.start(450)
         frame = paths[0].split("_Frame")[-1][:3] if paths else ""
         self.lv_window.flash_captured(frame)
         whole = not shot or shot[:3] == ("R", "G", "B")
@@ -2142,8 +2264,11 @@ class ScanlightSidebar(QWidget):
     def _on_poll_status(self, status: dict) -> None:
         self._conn_poll_inflight = False
         was_verified = self._camera_verified
+        was_light = self._light_verified
         self._set_conn_status(self.light_status, status["light_ok"], tr("Light"), tr("Scanlight: {value}", value=status["light_detail"]))
         self._light_verified = status["light_ok"]
+        if self._light_verified and not was_light and self.autoroll_btn.isChecked():
+            self._on_transport("rollarm on")
         self._light_has_white = status.get("light_has_white", True)  # RGB-only Scanlights (v1-v3) have no white LED
         self._light_has_ir = bool(status.get("light_has_ir", False))
         self._camera_has_preview = bool(status.get("camera_preview", True))
@@ -2286,6 +2411,12 @@ class ScanlightSidebar(QWidget):
         )
         self.align_btn.setEnabled(can_align)
         self.autoalign_btn.setEnabled(self._light_verified and not self._calibrating_preset)
+        workflow_ok = self._light_verified and not self._scanning and not self._calibrating_preset
+        self.autoroll_btn.setEnabled(self._light_verified and not self._calibrating_preset)
+        self.clear_tail_btn.setEnabled(self.autoroll_btn.isEnabled())
+        self.firmware_sync_btn.setEnabled(workflow_ok)
+        self.store_ref_btn.setEnabled(workflow_ok)
+        self.restore_ref_btn.setEnabled(workflow_ok)
         self.preset_calibrate_action.setEnabled(can_calibrate)
         self.preset_manual_action.setEnabled(can_manual)
         self.calib_window.calibrate_btn.setEnabled(can_calibrate)  # the pop-up may already be open

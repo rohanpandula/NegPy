@@ -70,6 +70,9 @@ class CaptureRequest:
     infrared: bool = False  # end the frame with an infrared exposure at shutter_ir
     capture_delay_s: float = 0.0  # seconds to hold the first exposure; Stop ends the wait
     autoalign: bool = True  # CV-centre the frame before the first exposure
+    autoroll: bool = False  # scan each frame when the Dock reports its border
+    firmware_sync: bool = False  # let the Dock clock RGB exposures (experimental)
+    clear_on_roll_end: bool = True  # run the tail out when the Dock reports the roll end
 
 
 @dataclass(frozen=True)
@@ -177,11 +180,20 @@ class CaptureWorker(QObject):
     light_temp_polled = pyqtSignal(object)  # Scanlight LED temperature °C, or None (light-only, safe mid-scan)
     transport_done = pyqtSignal(str)
     frame_status = pyqtSignal(str)
+    dock_event = pyqtSignal(str, object)  # classified Dock event kind, fields
+    scan_requested = pyqtSignal()  # physical Scan button on the Dock
+    paused = pyqtSignal(bool)  # physical pause control
+    reference_light_ready = pyqtSignal(int, int, int)  # levels restored from Dock flash
 
     def __init__(self) -> None:
         super().__init__()
         self._light: Optional[object] = None
         self._light_port = ""
+        self._paused = threading.Event()
+        self._roll_frames = 0
+        self._clear_on_roll_end = True
+        self._busy = threading.Event()
+        self._roll_ended = threading.Event()
         self._idle_light = (0, 0, 0, 0)  # the last live-control color, put back after a sensor measurement
         self._cancel = threading.Event()
         # One libgphoto2 session serves live view, settings and stills: the body allows a
@@ -266,13 +278,75 @@ class CaptureWorker(QObject):
             return self._light
         if self._light is not None:
             try:
+                if hasattr(self._light, "update_filmcfg"):
+                    self._light.update_filmcfg(endroll=0, followborders=0)
                 self._light.close()
             except Exception:
                 logger.exception("error closing previous Scanlight connection")
             self._light = None
         self._light = open_light(port or None)
         self._light_port = port
+        if hasattr(self._light, "set_event_callback"):
+            self._light.set_event_callback(self._on_dock_event)
         return self._light
+
+    def _on_dock_event(self, event) -> None:
+        """Serial-thread callback: marshal buttons to Qt and keep auto-roll state."""
+        if event.kind == "pause":
+            paused = event.fields.get("value") == "1"
+            if paused:
+                self._paused.set()
+            else:
+                self._paused.clear()
+            self.paused.emit(paused)
+        elif event.kind == "scan":
+            self._paused.clear()
+            self.scan_requested.emit()
+        elif event.kind == "roll_end":
+            try:
+                self._roll_frames = int(event.fields.get("frames", "0"))
+            except ValueError:
+                self._roll_frames = 0
+            self._roll_ended.set()
+            if self._clear_on_roll_end and self._light is not None:
+                threading.Thread(target=self._clear_tail, name="dock-clear", daemon=True).start()
+        self.dock_event.emit(event.kind, event.fields)
+
+    def _find_next_border(self, light) -> None:
+        """After an advance, start the next frame on its border or after a short fallback."""
+        try:
+            while self._busy.is_set() and not self._cancel.is_set():
+                time.sleep(0.1)
+            if self._roll_ended.is_set():
+                return
+            self.status.emit(tr("Auto Roll: waiting for the next border."))
+            light.next_dock_event("border", 2.5)
+            if self._roll_ended.is_set() or self._cancel.is_set():
+                return
+            self.scan_requested.emit()
+        except Exception as e:
+            logger.warning("auto roll wait failed: %s", e)
+            self.status.emit(tr("Auto Roll could not reach the next border: {e}", e=e))
+
+    def _clear_tail(self) -> None:
+        try:
+            while self._busy.is_set() and not self._cancel.is_set():
+                time.sleep(0.1)
+            self.status.emit(tr("End of roll: clearing the tail."))
+            self._light.clear_window()  # type: ignore[union-attr]
+            self.status.emit(tr("Tail cleared. Insert the next strip."))
+        except Exception as e:
+            logger.warning("clear window failed: %s", e)
+            self.error.emit(tr("Could not clear the film tail: {e}", e=e))
+
+    def _wait_while_paused(self) -> None:
+        """Block between channels while the physical pause control is held."""
+        announced = False
+        while self._paused.is_set() and not self._cancel.is_set():
+            if not announced:
+                self.status.emit(tr("Paused at the Dock. Press the button again to resume."))
+                announced = True
+            time.sleep(0.1)
 
     @pyqtSlot(str, str)
     def transport(self, action: str, port: str) -> None:
@@ -283,6 +357,28 @@ class CaptureWorker(QObject):
             if verb == "align":
                 levels = self._idle_light[:3] if any(self._idle_light) else (255, 255, 255)
                 self._align_frame(light, levels)
+                self.transport_done.emit(action)
+                return
+            if verb == "rollarm":
+                if argument == "on":
+                    light.update_filmcfg(endroll=1, followborders=1)
+                    self.status.emit(tr("Auto Roll armed at the Dock."))
+                else:
+                    light.update_filmcfg(endroll=0, followborders=0)
+                    self.status.emit(tr("Auto Roll off."))
+                self.transport_done.emit(action)
+                return
+            if verb == "refl":
+                if argument == "restore":
+                    stored = light.reference_light()
+                    if stored is None:
+                        self.status.emit(tr("No reference light stored on the Dock."))
+                    else:
+                        self.reference_light_ready.emit(*stored)
+                else:
+                    levels = self._idle_light[:3] if any(self._idle_light) else (255, 255, 255)
+                    light.store_reference_light(*levels)
+                    self.status.emit(tr("Stored this light on the Dock."))
                 self.transport_done.emit(action)
                 return
             if verb == "goto":
@@ -404,6 +500,8 @@ class CaptureWorker(QObject):
     @pyqtSlot(CaptureRequest)
     def run_capture(self, req: CaptureRequest) -> None:
         _t0 = time.perf_counter()
+        self._busy.set()
+        self._roll_ended.clear()
         try:
             if not self._holds_camera():
                 self.status.emit(tr("Connecting to camera…"))
@@ -549,9 +647,12 @@ class CaptureWorker(QObject):
                 progress=lambda f: self.progress.emit(f * (0.75 if req.infrared else 1.0)),
                 cancel=self._cancel,
                 on_channel=_on_channel,
+                before_channel=self._wait_while_paused,
             )
 
             self._advance_transport(req, light)
+            if req.autoroll:
+                threading.Thread(target=self._find_next_border, args=(light,), daemon=True).start()
             self.finished.emit(_with_ir(result.paths))
         except Exception as e:
             self._cleanup_partial_frame(req)  # keep the folder a clean multiple of 3 for NegPy's grouper
@@ -563,6 +664,8 @@ class CaptureWorker(QObject):
             self._close_camera()  # discard a possibly-broken held session
             logger.exception("capture failed")
             self.error.emit(str(e))
+        finally:
+            self._busy.clear()
 
     def _wait_before_capture(self, delay_s: float) -> None:
         """Hold the first exposure for `delay_s`; Stop ends the wait as a cancellation."""
@@ -968,6 +1071,8 @@ class CaptureWorker(QObject):
         self._close_camera()  # release the held keep-alive session
         if self._light is not None:
             try:
+                if hasattr(self._light, "update_filmcfg"):
+                    self._light.update_filmcfg(endroll=0, followborders=0)
                 self._light.off()
             except Exception:
                 logger.exception("error turning Scanlight off on shutdown")

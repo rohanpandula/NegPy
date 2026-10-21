@@ -82,6 +82,8 @@ class CaptureSettings:
     # triplet passes the preset's values; white-light and normal scans leave them free.
     iso: Optional[str] = None
     aperture: Optional[str] = None
+    # Let a capable light (Lento Dock) clock the RGB sequence and trigger on SEQSHOT.
+    firmware_sync: bool = False
 
 
 @dataclass(frozen=True)

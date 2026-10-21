@@ -50,7 +50,10 @@ class ScanlightSettings:
     white_process_mode: WhiteCaptureMode = WhiteCaptureMode.AUTO
     port: str = ""  # Scanlight serial port ("" = autodetect); the camera needs no address
     keep_light_on: bool = False  # re-light the framing light after each scan without Live View
-    autoalign: bool = True  # CV-centre the frame vertically before each scan
+    autoalign: bool = True  # CV-centre the frame horizontally before each scan
+    autoroll: bool = False  # scan each frame as the Dock reports its border
+    firmware_sync: bool = False  # let the Dock clock the RGB sequence
+    clear_on_roll_end: bool = True  # run the tail out at the roll end
     capture_delay_s: float = 0.0  # seconds Scan and Retake hold the first exposure
     adopted_presets: tuple[str, ...] = ()  # built-in presets added to the dropdown; the rest stay under +
 
