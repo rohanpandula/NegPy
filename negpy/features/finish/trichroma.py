@@ -2,7 +2,8 @@
 
 The cube is a ridge-fit of the recovered SP-500 stage on the audit
 ``setup.tif`` → ``output.tif`` pair, normalised from the pair's black and
-white codes. It runs display-referred at the end of the render.
+white codes, then rebaked onto scene-linear input so it composes with the
+finish stage's working space.
 """
 
 from functools import lru_cache
@@ -20,7 +21,7 @@ def _cube() -> np.ndarray:
 
 
 def apply_trichroma(image: np.ndarray) -> np.ndarray:
-    """Map display-referred RGB through the recovered Trichroma tail (trilinear)."""
+    """Map scene-linear RGB through the recovered Trichroma print look (trilinear)."""
     cube = _cube()
     n = cube.shape[0] - 1
     rgb = np.clip(image[..., :3], 0.0, 1.0)
