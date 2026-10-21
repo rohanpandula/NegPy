@@ -3,7 +3,8 @@
 The cube is a ridge-fit of the recovered SP-500 stage on the audit
 ``setup.tif`` → ``output.tif`` pair, normalised from the pair's black and
 white codes, then rebaked onto scene-linear input so it composes with the
-finish stage's working space.
+finish stage's working space and converted from sRGB to the Adobe RGB
+working primaries.
 """
 
 from functools import lru_cache
