@@ -765,6 +765,16 @@ class GphotoCamera:
         prev = self._post_shot
         if prev is not None and prev.is_alive():
             prev.join()  # the previous shot's drain normally finished during the caller's LED settle
+        # Fujifilm refuses a still while the preview stream is pulling frames. Park the
+        # stream for the shot and put it back afterwards; the caller's preview timer would
+        # otherwise keep racing the PTP session.
+        was_previewing = self.is_running()
+        if was_previewing:
+            self.stop()
+            # Dropping the preview thread is not enough: the body stays in its live-view
+            # mode and refuses stills. A fresh PTP session takes it out.
+            self.close()
+            self.open()
         self._busy.set()
         drained_async = False
         try:
@@ -815,6 +825,11 @@ class GphotoCamera:
         finally:
             if not drained_async:
                 self._busy.clear()
+            if was_previewing and self._alive:
+                try:
+                    self.start()
+                except LiveViewUnsupported:
+                    pass
 
         suffix = os.path.splitext(path.name)[1]
         if suffix:
