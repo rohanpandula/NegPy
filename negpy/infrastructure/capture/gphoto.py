@@ -323,6 +323,7 @@ class GphotoCamera:
         # Raised while a still is in flight, so the preview thread does not queue another frame
         # grab ahead of the next channel of a triplet.
         self._busy = threading.Event()
+        self._preview_wanted = False
         # The post-shot event drain of the last successful still (see _finish_shot_async).
         self._post_shot: Optional[threading.Thread] = None
         # Raised by a completed still, consumed by the preview loop before its next frame. A
@@ -770,8 +771,13 @@ class GphotoCamera:
         # stream for the shot and put it back afterwards; the caller's preview timer would
         # otherwise keep racing the PTP session.
         was_previewing = self.is_running()
+        should_resume = was_previewing or self._preview_wanted or self._preview_broken
         if was_previewing:
             self.stop()
+            self._preview_wanted = True  # the capture parked it, not the user
+        if should_resume:
+            self.stop()
+            self._preview_wanted = True
             # Dropping the preview thread is not enough: the body stays in its live-view
             # mode and refuses stills. A fresh PTP session takes it out.
             self.close()
@@ -822,12 +828,12 @@ class GphotoCamera:
             raise GphotoError(f"capture failed: {exc}") from exc
         else:
             self._drain_owed.set()  # the preview must clear this shot's stragglers before resuming
-            self._finish_shot_async(resume_preview=was_previewing)
+            self._finish_shot_async(resume_preview=should_resume)
             drained_async = True
         finally:
             if not drained_async:
                 self._busy.clear()
-                if was_previewing and self._alive:
+                if should_resume and self._alive:
                     self._resume_preview()
 
         suffix = os.path.splitext(path.name)[1]
@@ -895,6 +901,7 @@ class GphotoCamera:
             pass
 
     def start(self) -> None:
+        self._preview_wanted = True
         if self.is_running():
             return
         self.open()
@@ -923,9 +930,10 @@ class GphotoCamera:
             return
 
         def _run() -> None:
-            for _ in range(20):
-                if not self._alive or self.is_running():
+            for _ in range(30):
+                if not self._alive or not self._preview_wanted or self.is_running():
                     return
+                logger.info("gphoto2: live view recovery attempt")
                 time.sleep(1.5)
                 if self._busy.is_set():
                     continue
@@ -972,6 +980,7 @@ class GphotoCamera:
         return self._preview is not None and self._preview.is_alive()
 
     def stop(self) -> None:
+        self._preview_wanted = False
         self._stop.set()
         thread, self._preview = self._preview, None
         if thread is not None and thread.is_alive():
