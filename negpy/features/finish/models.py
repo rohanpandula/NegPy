@@ -19,3 +19,8 @@ class FinishConfig:
     border_color: str = "#ffffff"  # hex color
     border_bottom_weight: float = 1.0  # [1.0, 2.0] bottom border × top (window-mat weighting)
     border_match_paper: bool = False  # derive mat color from toned paper white
+
+    def __post_init__(self) -> None:
+        # Sessions written before the look field load it as null.
+        if self.look is None:
+            object.__setattr__(self, "look", "trichroma")
