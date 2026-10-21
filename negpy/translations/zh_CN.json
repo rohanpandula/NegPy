@@ -1846,7 +1846,7 @@
   "Print Preset": "印相预设",
   "Print Size": "印相尺寸",
   "Print Stock": "印相材料",
-  "Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Noritsu is the recovered LS-600/RD5X tail": "扫描后应用的印片色彩科学。Trichroma 是恢复的 SP-500/HR-500 外观，Noritsu 是恢复的 LS-600/RD5X 后段",
+  "Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Neutral is the NegPy default; Noritsu is the recovered LS-600/RD5X tail": "扫描后应用的印片色彩科学。Trichroma 是恢复的 SP-500/HR-500 外观；中性是 NegPy 默认；Noritsu 是恢复的 LS-600/RD5X 尾段",
   "Print each frame with its own edit, or print the whole roll at one exposure and grade as a straight proof.": "按各帧自己的编辑印相，或以同一曝光和反差将整卷印成直接样片。",
   "Print film": "印片胶片",
   "Print normally, with no alternative process.": "按常规印相，不使用替代工艺。",

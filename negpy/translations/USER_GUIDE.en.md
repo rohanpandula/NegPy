@@ -413,9 +413,9 @@ How the print is presented. The other sliders of each effect show once its first
 
 **Color Science**: the print's colour response, applied last.
 
-*   **Trichroma (recovered)** (default): the recovered SP-500/HR-500 Frontier print look.
+*   **Trichroma (recovered)**: the recovered SP-500/HR-500 Frontier print look.
 *   **Noritsu (recovered)**: the recovered LS-600/RD5X tail, fitted on installer-boundary job pairs.
-*   **Neutral**: no print colour response. Use it for black and white, or when grading elsewhere.
+*   **Neutral** (default): no print colour response. Use it for black and white, or when grading elsewhere.
 
 *   **Vignette**: **Burn** darkens (positive) or lightens (negative) the edges. **Size** sets how far it reaches. **Roundness** goes from round (0) to the shape of the print (1).
 *   **Filed Carrier**: **Width** draws a rough black frame around the picture, as a darkroom negative carrier that was filed wider does. **Roughness**, **Flare** (a gray glow outside the frame) and **Corners** shape it.

@@ -30,5 +30,5 @@ def test_alpha_is_preserved():
     assert np.allclose(out[..., 3], 0.25)
 
 
-def test_a_pre_look_session_loads_as_trichroma():
-    assert FinishConfig(look=None).look == "trichroma"
+def test_a_pre_look_session_loads_as_neutral():
+    assert FinishConfig(look=None).look == "neutral"

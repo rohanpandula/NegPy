@@ -7,7 +7,7 @@ class FinishConfig:
     Post-crop finishing effects (vignette).
     """
 
-    look: str = "trichroma"
+    look: str = "neutral"
     vignette_stops: float = 0.0  # [-2.0, 2.0]  0 = off, pos = burn (darken), neg = dodge
     vignette_size: float = 0.5  # [0.0, 1.0]   midpoint of falloff gradient
     vignette_roundness: float = 0.0  # [0.0, 1.0]  0 = radial, 1 = rectangular (follows frame)
@@ -23,4 +23,4 @@ class FinishConfig:
     def __post_init__(self) -> None:
         # Sessions written before the look field load it as null.
         if self.look is None:
-            object.__setattr__(self, "look", "trichroma")
+            object.__setattr__(self, "look", "neutral")

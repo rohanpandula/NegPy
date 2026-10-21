@@ -1846,7 +1846,7 @@
   "Print Preset": "プリントプリセット",
   "Print Size": "プリントサイズ",
   "Print Stock": "プリント素材",
-  "Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Noritsu is the recovered LS-600/RD5X tail": "スキャン後に適用するプリント色。Trichroma は復元した SP-500/HR-500 ルック、Noritsu は復元した LS-600/RD5X の後段です",
+  "Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Neutral is the NegPy default; Noritsu is the recovered LS-600/RD5X tail": "スキャン後に適用するプリント色。Trichroma は復元した SP-500/HR-500 ルック、ニュートラルは NegPy のデフォルト、Noritsu は復元した LS-600/RD5X テールです",
   "Print each frame with its own edit, or print the whole roll at one exposure and grade as a straight proof.": "各フレームをそれぞれの編集でプリントするか、ロール全体を 1 つの露光とグレードでストレートプルーフとしてプリントします。",
   "Print film": "プリントフィルム",
   "Print normally, with no alternative process.": "代替プロセスなしで通常どおりプリントします。",

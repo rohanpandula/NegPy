@@ -1846,7 +1846,7 @@
   "Print Preset": "인화 사전 설정",
   "Print Size": "인화 크기",
   "Print Stock": "프린트 소재",
-  "Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Noritsu is the recovered LS-600/RD5X tail": "스캔 후 적용되는 인화 색상 과학. Trichroma는 복원된 SP-500/HR-500 룩, Noritsu는 복원된 LS-600/RD5X 후단입니다",
+  "Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Neutral is the NegPy default; Noritsu is the recovered LS-600/RD5X tail": "스캔 후 적용되는 인화 색상 과학. Trichroma는 복원된 SP-500/HR-500 룩, 중립은 NegPy 기본값, Noritsu는 복원된 LS-600/RD5X 테일입니다",
   "Print each frame with its own edit, or print the whole roll at one exposure and grade as a straight proof.": "각 프레임을 자체 편집으로 인화하거나, 롤 전체를 한 노출과 등급의 스트레이트 프루프로 인화합니다.",
   "Print film": "프린트 필름",
   "Print normally, with no alternative process.": "대체 프로세스 없이 보통 방식으로 인화합니다.",

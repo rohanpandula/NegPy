@@ -25,7 +25,7 @@ class FinishSidebar(BaseSidebar):
         self.look_combo.addItem(tr("Noritsu (recovered)"), "noritsu")
         self.look_combo.addItem(tr("Neutral"), "neutral")
         self.look_combo.setToolTip(
-            tr("Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Noritsu is the recovered LS-600/RD5X tail")
+            tr("Print color science applied after the scan. Trichroma is the recovered SP-500/HR-500 look; Neutral is the NegPy default; Noritsu is the recovered LS-600/RD5X tail")
         )
         self.layout.addWidget(self.look_combo)
 
