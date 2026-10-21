@@ -1,0 +1,143 @@
+# Lento Dock integration — 2026-10-21
+
+Status: integration branch `lento-dock`, through `9b0a6510` plus the change set
+released with this note. All entries below are implemented.
+
+## Added
+
+- **Serial transport** — jog, single-frame, multi-frame and eject controls for
+  the motorised carriage, with stop, and with the same actions available from
+  the Scan panel and keyboard.
+- **Dock calibration** — guided light calibration that walks the aperture/ISO
+  down until the LEDs can expose the film base without clipping, then stores
+  the result as the working exposure.
+- **Live-view recovery** — the preview is re-armed automatically after each
+  still and after a scan, including after a failed or cancelled capture.
+- **CV auto-align** — the frame is measured and centred before the first
+  exposure; a low-confidence measurement is reported rather than silently
+  accepted.
+- **Manual align** — a crosshair nudge control for frames the CV pass cannot
+  measure, using the same verification path as auto-align.
+- **Dock event reader** — a dedicated reader thread classifies firmware lines
+  (`BORDER`, `FILMBORDER`, `ROLLEND`, `PAUSED`, `RESUMED`, key presses) into
+  named events, so a new firmware line cannot break the transport parser.
+- **Physical Scan/Pause** — the Dock's Scan button starts a scan or resumes a
+  paused Auto Roll; its Pause button pauses Auto Roll without losing the roll
+  position.
+- **Auto Roll** — advances and scans frame after frame, honouring the physical
+  pause control and stopping at the end of the roll.
+- **Clear tail** — when the firmware reports the end of the roll, the
+  remaining tail is run out under the work light so the film can be removed.
+- **Reference light** — stores the current LED mix on the Dock and restores it
+  later, so a known-good framing light survives app restarts.
+- **Dock-timed RGB** — the Dock, rather than the host, times the R/G/B
+  exposures and holds the sequence together, removing host-side settle sleeps
+  between channels.
+- **Window planner** — reads the remaining window travel and computes how many
+  frames of a given pitch fit before the tail; also available from the
+  diagnostics panel.
+- **Motion safety** — moves are issued as relative distances and verified
+  against the reported carriage position; the driver waits for motor start and
+  stop, flags a missing film, and raises a stall instead of grinding.
+- **Diagnostics panel** — live stats, motion setup, firmware and window
+  planning in one service-desk dialog.
+- **Speeds, sleep and work light** — jog speed (60–250), move/eject speed
+  (300–2000), idle-to-sleep timing and an idle work light are configurable.
+- **Fixed pitch** — an exact 4–120 mm Dock feed for cut strips and mounted
+  slides, with a planner warning before it runs off the film.
+- **Base metering** — one-click film-base metering under all three LEDs, which
+  returns the exposure that placed the clear base at the target density.
+
+- **Firmware updater** — manifest-driven update path over the STM32 bootloader,
+  with SHA-256, optional Ed25519 manifest signatures, chip-ID validation,
+  image-size limits, optional per-chunk readback and automatic reconnect.
+
+## Fixed
+
+- **Live view did not resume** after a still, leaving a black preview until the
+  camera was reconnected. Live view is now restored after every still and
+  after a scan.
+- **Second-frame drift** — counting `FRAME` units accumulated error, so the
+  second and later frames crept out of registration. Moves now use the measured
+  pitch as a relative distance.
+- **Green cast and null look** — the 50 ms LED settle was too short after a
+  channel switch and contaminated the next exposure; it is now 300 ms. A
+  preset with no stored look also no longer aborts the capture.
+- **Stale paper profile** — a scan reused the profile from the previous frame
+  or roll; each frame now carries the preset's own sensor profile.
+- **Edge-confidence false negatives** — auto-align rejected usable frames when
+  one border was clipped. Confidence is now weighted across both edges and a
+  single clipped border is tolerated.
+- **Frozen settings restore** — after a cancelled or failed settings read the
+  Scan panel stayed disabled and kept edited values; the previous settings are
+  now restored and the controls re-enabled.
+- **Event loss on serial resets** — queued input is drained before each command
+  so a stale reply cannot be read as the current one, and events that arrive
+  while a command is in flight are dispatched instead of discarded.
+- **Reader death** — an exception in the reader thread used to kill it and
+  leave the Dock connected but mute. The reader now reports `reader_stalled`
+  and keeps polling instead of dying.
+- **Busy interlock** — transport commands and scans could collide and fail with
+  `BUSY`; retries back off, scans wait for the carriage to settle, and cancel
+  stops motion before returning.
+
+## Safety notes
+
+- Auto Roll keeps the operator in the loop: the physical Pause button is always
+  live, and Stop halts the carriage before the current frame is written.
+- Motion is relative and position-verified, so a lost step is detected rather
+  than compounded. A missing film and a stalled carriage both raise a visible
+  event instead of spinning the motor.
+- The reference light and work light are current-limited; the exposure is
+  calibrated against the film base, not against paper white.
+- Firmware updates run through the STM32 bootloader with a signed manifest and
+  chip-ID check. Keep the Dock on a powered hub and do not unplug it during a
+  flash; an interrupted flash leaves the Dock in the bootloader until the image
+  is re-sent.
+- Base metering and calibration both expect the film to be stationary and the
+  aperture closed down as directed.
+
+## Known caveats
+
+- **Dock-timed RGB is experimental.** It removes host jitter but is slower per
+  frame on current firmware, and a mid-sequence Dock reset loses the whole
+  triplet. Use host-timed RGB for production work until it has more mileage.
+- **`BORDER` fallback** — when the firmware cannot answer `WINFILL?`, the
+  planner yields zero frames and Auto Roll falls back to border events. The
+  fallback is less precise and can overshoot on short tails.
+- **Firmware flashing** — the updater validates the manifest SHA-256, image
+  size and chip ID, but the Dock ROM `READ_MEMORY` command returns no data, so
+  post-write readback is off by default. A wrong model in the manifest or a
+  power loss mid-flash still needs a manual bootloader recovery.
+- **Firmware autoalign must stay off** when using the Dock; the two alignment
+  paths otherwise fight over the carriage.
+- The diagnostics panel is imported lazily; an older checkout fails only when
+  the panel is opened.
+- Clearing the tail runs the film out under the work light; with the light
+  disabled in preferences the tail is advanced dark.
+
+## Verification
+
+- Full suite: **9697 passed, 51 skipped, 14 deselected, 99 subtests passed**
+  (`/tmp/negpy_suite2.log`). Two runs of the feature suite alone were green
+  before the final metadata fixes.
+- Capture-only suite: **563 passed**; Dock feature suite: **346 passed**.
+- Localization/copy suite: **45 passed**; translation validator reports no
+  errors.
+- Real hardware: alignment 5.87 mm -> 0.19 mm (UI 0.18 mm); reference light
+  saved/restored; Auto Roll, Clear tail and Dock-timed RGB exercised on the
+  Dock; jog 120, move 600, eject 900, sleep 600, idle off applied and read back.
+- Real firmware update: 1.0.223 -> 1.0.224 flashed twice over the ROM
+  bootloader after fixing frame pacing, with SHA, size and chip checks passing
+  and the Dock booting back to `IDLE` each time. Boot banner confirmed
+  `fw=1.0.224 model=35`; `STATS` and the diagnostics dialog were read live.
+- Diagnostics dialog opened against hardware: Stats, Controls, Firmware and
+  Window planner tabs render, the stats timer refreshes, and the update check
+  reports 1.0.224 as current without errors.
+- Base metering is unit-tested end to end (single capture, bracketing,
+  calibration fallback, dark frame in `finally`) and its controller signal was
+  fixed after a live smoke test. A full live meter run was blocked by macOS
+  `ptpcamerad` reclaiming the GFX; the same claim affected no other feature.
+- Not covered: a complete Auto Roll across a whole physical roll, a real
+  window-planner move beyond the tested single gap, and a power-loss mid-flash.
+

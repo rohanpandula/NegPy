@@ -799,6 +799,11 @@ With a **Lento Dock**, press **Insert** and use the frame controls. Keep firmwar
 *   **Dock-timed RGB** (experimental): the Dock clocks exposures; slower.
 *   **Save**/**Undo** store or restore the reference light in the Dock.
 *   **Clear tail** runs the tail out; turn it off to leave it in the gate.
+*   **Base meter** (target) sets a safe exposure from the clear film base.
+*   **Sliders** (diagnostics) covers speeds, sleep, work light, fixed pitch, frame capacity and firmware.
+*   **Fixed pitch** moves an exact spacing for cut strips or mounted slides; leave it off for a full roll.
+*   The **planner** shows how many frames remain and warns before a run asks for more.
+*   **Firmware update** warns before flashing and reconnects the Dock afterwards.
 
 <!-- panel:scan_light -->
 ### Preset
