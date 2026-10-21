@@ -6,7 +6,7 @@ import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QMessageBox, QWidget
 
-from negpy.desktop.view.dock_diagnostics import DockDiagnosticsDialog
+from negpy.desktop.view.dock_diagnostics import DockDiagnosticsDialog, _uptime
 
 
 class FakeController(QObject):
@@ -36,6 +36,11 @@ def dialog(qapp, controller):
     dlg.close()
     dlg.deleteLater()
     qapp.processEvents()
+
+
+def test_uptime_accepts_float_seconds():
+    assert _uptime(17.0) == "17 s"
+    assert _uptime("3600") == "1 h 0 min"
 
 
 def test_stats_result_updates_readout(dialog, controller):

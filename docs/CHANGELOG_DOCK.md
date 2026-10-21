@@ -118,7 +118,7 @@ released with this note. All entries below are implemented.
 
 ## Verification
 
-- Full suite: **9696 passed, 51 skipped, 14 deselected, 99 subtests passed**
+- Full suite: **9697 passed, 51 skipped, 14 deselected, 99 subtests passed**
   (`/tmp/negpy_suite2.log`). Two runs of the feature suite alone were green
   before the final metadata fixes.
 - Capture-only suite: **563 passed**; Dock feature suite: **346 passed**.

@@ -49,7 +49,7 @@ def _text(value: object) -> str:
 
 def _uptime(value: object) -> str:
     try:
-        seconds = int(str(value))
+        seconds = int(float(str(value)))
     except (TypeError, ValueError):
         return _text(value)
     hours, rest = divmod(max(seconds, 0), 3600)
