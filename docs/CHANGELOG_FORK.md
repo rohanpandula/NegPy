@@ -1,3 +1,8 @@
+# Fork changelog
+
+Changes added by this fork of [NegPy](https://github.com/marcinz606/NegPy).
+Upstream release history remains in [CHANGELOG.md](CHANGELOG.md).
+
 # Lento Dock integration — 2026-10-21
 
 Status: integration branch `lento-dock`. The latest worktree fixes cover alignment,
