@@ -3,6 +3,17 @@
 Changes added by this fork of [NegPy](https://github.com/marcinz606/NegPy).
 Upstream release history remains in [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased (ships with the NegPy Lab release)
+
+- Live view resumes on its own after every scan. The sidebar no longer stops the
+  preview before a capture; the camera parks the stream for each still and brings
+  it back, so the window does not need a reopen (issue #1).
+- Auto Roll respects an expected frame count. A new "Expected frames" field beside
+  Auto Roll (0 = unknown) stops the roll from ending before the last frame of a
+  short strip: a roll-end or no-film reading below the count is logged and the
+  next frame is attempted; a second no-film reading at the next capture ends the
+  roll; after the last expected frame the roll ends without a border search (issue #2).
+
 ## 0.65.0+dock.1 — 2026-10-22
 
 - First DMG release of the verified Dock/Lab Scan integration on the private
