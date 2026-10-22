@@ -64,9 +64,9 @@ class TestThumbnailFingerprint:
         assert _fp(frozen) == _fp(config)
 
     def test_a_crop_flag_leaves_it_current(self) -> None:
-        """The flag marks a crop for a check; it moves no pixel."""
+        """The flag marks a crop for a check, and the roll mark says who placed it; neither moves a pixel."""
         config = WorkspaceConfig()
-        flagged = replace(config, geometry=replace(config.geometry, crop_uncertain=True, crop_source_frame=3))
+        flagged = replace(config, geometry=replace(config.geometry, crop_uncertain=True, crop_source_frame=3, crop_from_roll=True))
         assert _fp(flagged) == _fp(config)
 
     def test_unhashed_fields_exist(self) -> None:

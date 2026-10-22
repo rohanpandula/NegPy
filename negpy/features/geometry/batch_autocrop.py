@@ -21,6 +21,7 @@ from negpy.features.geometry.logic import (
     _closest_standard_ratio,
     _detection_luma,
     _get_threshold_autocrop_coords,
+    _mad,
     _trim_opaque_border,
     apply_fine_rotation,
     get_autocrop_coords_with_verdict,
@@ -441,13 +442,6 @@ def _pixel_roi(rect: tuple[float, float, float, float], shape: tuple[int, int]) 
         max(0, min(w, int(round(x1 * w)))),
         max(0, min(w, int(round(x2 * w)))),
     )
-
-
-def _mad(values: np.ndarray, center: float | None = None) -> float:
-    if values.size == 0:
-        return 0.0
-    pivot = float(np.median(values)) if center is None else center
-    return float(np.median(np.abs(values - pivot)))
 
 
 def _roll_border(evidence: Sequence[CropEvidence]) -> tuple[tuple[float, ...], int]:

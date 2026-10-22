@@ -155,6 +155,9 @@ class GeometryConfig:
     # frame crop_source_frame. Any crop edit, a strong re-run or Looks Right clears both.
     crop_uncertain: bool = False
     crop_source_frame: Optional[int] = None
+    # The capture roll's crop placed this rect (logic.place_on_roll), so the roll does not learn from it.
+    # Looks Right keeps it; a crop edit or a new detection rewrites it.
+    crop_from_roll: bool = False
 
     def __post_init__(self) -> None:
         """Ensure a JSON-loaded list is converted back to a tuple, keeping the
@@ -174,6 +177,8 @@ class GeometryConfig:
 
 # Clears the weak-crop flag: replace() it onto a geometry, or merge it into a crop edit.
 CROP_UNFLAGGED = {"crop_uncertain": False, "crop_source_frame": None}
+# Clears that and the roll's placement too, for a rect Auto Crop no longer owns.
+CROP_UNPLACED = {**CROP_UNFLAGGED, "crop_from_roll": False}
 
 
 def crops_frame(geometry: GeometryConfig) -> bool:
@@ -197,7 +202,7 @@ def squares_on_arm(geometry: GeometryConfig) -> bool:
 def with_auto_crop(config: "WorkspaceConfig", on: bool) -> "WorkspaceConfig":
     """*config* with Auto Crop on (armed) or off (uncropped). Every path that turns it on or
     off goes through here: a rect kept across the switch would read as the other kind."""
-    geometry = replace(config.geometry, crop_rect=None, crop_from_auto=on, crop_detect_key="", autocrop_squared=False, **CROP_UNFLAGGED)
+    geometry = replace(config.geometry, crop_rect=None, crop_from_auto=on, crop_detect_key="", autocrop_squared=False, **CROP_UNPLACED)
     return replace(config, geometry=geometry, process=replace(config.process, **invalidate_local_bounds(config.process)))
 
 

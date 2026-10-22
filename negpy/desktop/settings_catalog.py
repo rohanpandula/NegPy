@@ -445,7 +445,7 @@ GEOMETRY_FIELDS = (
     "crop_to_valid",
 )
 
-# crop_uncertain and crop_source_frame are deliberately absent: they flag the one frame whose edges were unclear.
+# crop_uncertain, crop_source_frame and crop_from_roll are deliberately absent: they say how the one frame's crop was found.
 CROP_FIELDS = (
     "crop_rect",
     "crop_from_auto",

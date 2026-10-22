@@ -29,7 +29,7 @@ _UNHASHED_FIELDS: dict[str, frozenset[str]] = {
         {"demosaic_export", "roll_name", "baseline_source", "demosaic_preview", "crosstalk_profile", "meter_rect", "meter_key"}
     ),
     "lab": frozenset({"sharpen", "sharpen_method", "sharpen_radius", "sharpen_masking", "chroma_denoise"}),
-    "geometry": frozenset({"crop_uncertain", "crop_source_frame"}),
+    "geometry": frozenset({"crop_uncertain", "crop_source_frame", "crop_from_roll"}),
 }
 
 _BELOW_THUMBNAIL_SECTIONS = frozenset({"retouch"})

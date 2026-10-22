@@ -1,7 +1,7 @@
 import math
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -678,6 +678,13 @@ def _weighted_median(values: list[float], weights: list[float]) -> float:
     cutoff = 0.5 * float(np.sum(ordered_weights))
     index = int(np.searchsorted(np.cumsum(ordered_weights), cutoff, side="left"))
     return float(ordered_values[min(index, ordered_values.size - 1)])
+
+
+def _mad(values: np.ndarray, center: float | None = None) -> float:
+    if values.size == 0:
+        return 0.0
+    pivot = float(np.median(values)) if center is None else center
+    return float(np.median(np.abs(values - pivot)))
 
 
 def _dedupe_cluster(cluster: list[_FilmCandidate]) -> list[_FilmCandidate]:
@@ -2367,32 +2374,181 @@ def autocrop_detection_key(geometry: GeometryConfig) -> str:
     )
 
 
+def roll_setup(config: "WorkspaceConfig") -> tuple:
+    """What a frame's crop depends on besides its film: the capture roll, and the orientation, ratio, mode and
+    rebate trim it was cropped under. Frames share a crop only when these match."""
+    g = config.geometry
+    return (
+        config.metadata.capture_roll,
+        g.rotation,
+        g.flip_horizontal,
+        g.flip_vertical,
+        g.autocrop_ratio,
+        g.autocrop_mode,
+        g.autocrop_rebate_trim,
+    )
+
+
+def _measured_crop(config: "WorkspaceConfig") -> bool:
+    """The frame found its auto crop under its own settings, and carries no flag: what a capture roll may learn from."""
+    g = config.geometry
+    return (
+        config.metadata.capture_frame is not None
+        and g.crop_from_auto
+        and g.crop_rect is not None
+        and not g.crop_uncertain
+        and g.crop_detect_key == autocrop_detection_key(g)
+    )
+
+
 def crop_donor(config: "WorkspaceConfig", frames: Iterable["WorkspaceConfig"]) -> Optional["WorkspaceConfig"]:
     """The frame whose crop config may borrow. It is in the same capture roll, found its auto crop under its own
     settings, and carries no flag. Its orientation, ratio, mode and rebate trim match config's. The nearest
     earlier frame wins, else the nearest later one."""
-    roll, number = config.metadata.capture_roll, config.metadata.capture_frame
-    if not roll:
+    number = config.metadata.capture_frame
+    if not config.metadata.capture_roll:
         return None
-
-    def setup(g: GeometryConfig) -> tuple:
-        return (g.rotation, g.flip_horizontal, g.flip_vertical, g.autocrop_ratio, g.autocrop_mode, g.autocrop_rebate_trim)
-
-    donors = [
-        f
-        for f in frames
-        if f.metadata.capture_roll == roll
-        and f.metadata.capture_frame is not None
-        and f.geometry.crop_from_auto
-        and f.geometry.crop_rect is not None
-        and not f.geometry.crop_uncertain
-        and f.geometry.crop_detect_key == autocrop_detection_key(f.geometry)
-        and setup(f.geometry) == setup(config.geometry)
-    ]
+    setup = roll_setup(config)
+    donors = [f for f in frames if roll_setup(f) == setup and _measured_crop(f)]
     earlier = [f for f in donors if number is None or f.metadata.capture_frame < number]
     if earlier:
         return max(earlier, key=lambda f: f.metadata.capture_frame)
     return min(donors, key=lambda f: f.metadata.capture_frame, default=None)
+
+
+# --- The capture roll's crop -----------------------------------------------------------------------------
+# The Dock puts every frame in the same place, so the crops of one capture roll share a size and a position.
+# Once enough of them agree, their median places the frames that do not: a weak read, a rebate taken in.
+_ROLL_MIN_SAMPLES = 4
+# A roll whose crops spread wider than this (MAD, any dimension) is one the Dock did not hold, and places nothing.
+_ROLL_MAX_MAD = 0.01
+# A frame matches the roll in a dimension within the larger of this floor and this many MADs.
+_ROLL_TOL_FLOOR = 0.012
+_ROLL_TOL_MADS = 4.0
+# A hand-drawn crop teaches the roll only when shaped like its frames and near their size, so an artistic crop does not.
+_HAND_ASPECT_TOL = 0.02
+_HAND_SIZE_TOL = 0.10
+
+
+class RollCrop(NamedTuple):
+    """The crop a tight capture roll agrees on, normalized in transformed-image space."""
+
+    width: float
+    height: float
+    center_x: float
+    center_y: float
+    # How far a frame may sit from the roll's width, height, centre x and centre y and still match it.
+    tol: Tuple[float, float, float, float]
+
+
+class RollPlacement(NamedTuple):
+    """Where a tight roll puts a frame."""
+
+    rect: Tuple[float, float, float, float]
+    # The roll set the rect's size, or all of it. False: the frame's own rect stands.
+    from_roll: bool
+    # The roll also set the centre, so the crop is a prediction worth a look.
+    flagged: bool
+
+
+def _extent(rects: Sequence[Tuple[float, float, float, float]]) -> np.ndarray:
+    """Width, height, centre x and centre y of each (x1, y1, x2, y2), one row apiece."""
+    a = np.asarray(rects, dtype=np.float64).reshape(-1, 4)
+    return np.column_stack((a[:, 2] - a[:, 0], a[:, 3] - a[:, 1], (a[:, 0] + a[:, 2]) / 2, (a[:, 1] + a[:, 3]) / 2))
+
+
+def target_aspect(ratio: str, canvas: Tuple[int, int]) -> Optional[float]:
+    """The width over height, in normalized units, of a crop of *ratio* on a canvas of (width, height) pixels.
+    None for Free and Original, which name no shape."""
+    if ratio in (AspectRatio.FREE, AspectRatio.ORIGINAL):
+        return None
+    w, h = canvas
+    target_w, target_h = _resolve_ratio_dims(w, h, ratio)
+    return (target_w / target_h) * (h / w)
+
+
+def _teaching_crops(
+    autos: Sequence[Tuple[float, float, float, float]],
+    hand_drawn: Sequence[Tuple[float, float, float, float]],
+    aspect: Optional[float],
+) -> List[Tuple[float, float, float, float]]:
+    """The hand-drawn crops that count as samples: shaped like the auto samples (like *aspect*, with none), and near
+    their median size once there are two."""
+    if not hand_drawn:
+        return []
+    ref = _extent(autos)[:, :2] if len(autos) else None
+    if ref is not None:
+        aspect = float(np.median(ref[:, 0] / ref[:, 1]))
+    if aspect is None:
+        return []
+    median = np.median(ref, axis=0) if ref is not None and len(ref) >= 2 else None
+    kept = []
+    for rect in hand_drawn:
+        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        if w <= 0 or h <= 0 or abs(w / h - aspect) > _HAND_ASPECT_TOL * aspect:
+            continue
+        if median is not None and (abs(w - median[0]) > _HAND_SIZE_TOL * median[0] or abs(h - median[1]) > _HAND_SIZE_TOL * median[1]):
+            continue
+        kept.append(rect)
+    return kept
+
+
+def roll_crop(
+    autos: Sequence[Tuple[float, float, float, float]],
+    hand_drawn: Sequence[Tuple[float, float, float, float]] = (),
+    aspect: Optional[float] = None,
+) -> Optional[RollCrop]:
+    """The crop a capture roll agrees on, or None until it is tight: _ROLL_MIN_SAMPLES samples, and no dimension with a
+    MAD above _ROLL_MAX_MAD. *autos* are crops Auto Crop measured, never the roll's own placements. Hand-drawn crops that
+    count (_teaching_crops) join the samples and set the target size, since the owner's word outranks the detector."""
+    taught = _teaching_crops(autos, hand_drawn, aspect)
+    samples = [*autos, *taught]
+    if len(samples) < _ROLL_MIN_SAMPLES:
+        return None
+    dims = _extent(samples)
+    spread = [_mad(dims[:, i]) for i in range(4)]
+    if max(spread) > _ROLL_MAX_MAD:
+        return None
+    median = np.median(dims, axis=0)
+    width, height = np.median(_extent(taught)[:, :2], axis=0) if taught else median[:2]
+    tol = tuple(max(_ROLL_TOL_FLOOR, _ROLL_TOL_MADS * s) for s in spread)
+    return RollCrop(float(width), float(height), float(median[2]), float(median[3]), tol)
+
+
+def _rect_at(center_x: float, center_y: float, width: float, height: float) -> Tuple[float, float, float, float]:
+    """The rect of that size around a centre, shifted, never shrunk, to stay inside the frame."""
+    w, h = min(width, 1.0), min(height, 1.0)
+    x1 = min(max(center_x - w / 2, 0.0), 1.0 - w)
+    y1 = min(max(center_y - h / 2, 0.0), 1.0 - h)
+    return (x1, y1, min(x1 + w, 1.0), min(y1 + h, 1.0))
+
+
+def place_on_roll(rect: Optional[Tuple[float, float, float, float]], weak: bool, roll: RollCrop) -> RollPlacement:
+    """Where a tight *roll* puts a frame with crop *rect* (None: it has none), *weak* when its edges read only weakly.
+    A confident rect of the roll's size stands. Any other takes the roll's size and keeps its own centre where that is
+    within tolerance, else the roll's. Only a centre the roll supplied is flagged; a frame with no rect takes the roll's."""
+    if rect is None:
+        return RollPlacement(_rect_at(roll.center_x, roll.center_y, roll.width, roll.height), True, True)
+    tol_w, tol_h, tol_x, tol_y = roll.tol
+    w, h = rect[2] - rect[0], rect[3] - rect[1]
+    if not weak and abs(w - roll.width) <= tol_w and abs(h - roll.height) <= tol_h:
+        return RollPlacement(rect, False, False)
+    cx, cy = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
+    on_x, on_y = abs(cx - roll.center_x) <= tol_x, abs(cy - roll.center_y) <= tol_y
+    placed = _rect_at(cx if on_x else roll.center_x, cy if on_y else roll.center_y, roll.width, roll.height)
+    return RollPlacement(placed, True, not (on_x and on_y))
+
+
+def roll_crop_for(config: "WorkspaceConfig", frames: Iterable["WorkspaceConfig"], aspect: Optional[float] = None) -> Optional[RollCrop]:
+    """The tight crop config's capture roll agrees on, from the saved edits of *frames*. Its auto samples are the frames
+    crop_donor accepts, less the roll's own placements; its hand-drawn ones are the roll's drawn crops of the same setup."""
+    if not config.metadata.capture_roll:
+        return None
+    setup = roll_setup(config)
+    peers = [f for f in frames if roll_setup(f) == setup]
+    autos = [f.geometry.crop_rect for f in peers if _measured_crop(f) and not f.geometry.crop_from_roll]
+    drawn = [f.geometry.crop_rect for f in peers if has_manual_crop(f.geometry)]
+    return roll_crop(autos, drawn, aspect)
 
 
 def meter_detection_key(geometry: GeometryConfig, shape: Tuple[int, ...]) -> str:
