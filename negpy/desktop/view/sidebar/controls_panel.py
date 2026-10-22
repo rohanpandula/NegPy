@@ -571,6 +571,7 @@ class ControlsPanel(QWidget):
             (self.autocrop_sidebar.auto_frame_btn, "auto_crop"),
             (self.autocrop_sidebar.square_btn, "auto_crop_square"),
             (self.autocrop_sidebar.auto_crop_all_btn, "batch_autocrop"),
+            (self.autocrop_sidebar.looks_right_btn, "crop_looks_right"),
             (self.tone_sidebar.auto_density_action, "toggle_auto_density"),
             (self.tone_sidebar.auto_grade_action, "toggle_auto_grade"),
             (self.tone_sidebar.auto_both_action, "toggle_auto_both"),

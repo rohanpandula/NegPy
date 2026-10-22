@@ -1,7 +1,7 @@
 import math
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -17,7 +17,12 @@ from negpy.features.geometry.models import (
 from negpy.kernel.image.logic import get_luminance, percentiles
 from negpy.kernel.image.validation import ensure_image
 
+if TYPE_CHECKING:
+    from negpy.domain.models import WorkspaceConfig
+
 AUTOCROP_DETECT_RES = 1800
+# A film box scoring under this is weak: Crop All Frames leaves it out of the roll template and Auto Crop flags it.
+_TRUSTED_CONFIDENCE = 0.58
 _ADAPTIVE_THRESHOLD_COUNT = 7
 _SIDE_NAMES = ("top", "right", "bottom", "left")
 _CORNER_SIDES = {
@@ -2249,7 +2254,7 @@ def get_manual_crop_coords(
     return apply_margin_to_roi(roi, h, w, margin)
 
 
-def get_autocrop_coords(
+def get_autocrop_coords_with_verdict(
     img: ImageBuffer,
     offset_px: int = 0,
     scale_factor: float = 1.0,
@@ -2259,18 +2264,22 @@ def get_autocrop_coords(
     assist_luma: Optional[float] = None,
     mode: str = AutocropMode.IMAGE,
     rebate_trim: float = 1.0,
-) -> ROI:
+) -> Tuple[ROI, bool]:
     """
-    Detects film border via density thresholding.
+    Detects film border via density thresholding; returns (roi, weak).
 
     mode="film" crops to the film extent (rebate/sprockets kept);
     mode="image" refines inward to the exposed image area, by rebate_trim of the way
     (1.0 = the detected image edge).
+
+    weak: the film box came from the threshold fallback or scored under _TRUSTED_CONFIDENCE.
     """
     h, w = img.shape[:2]
     det, det_scale = _normalize_detection_input(img, detect_res)
-    film_roi = _detect_film_bounds(det)
+    detection = detect_film_bounds_with_confidence(det)
+    film_roi = detection.roi
     from_contours = film_roi is not None
+    weak = not from_contours or detection.confidence < _TRUSTED_CONFIDENCE
     if film_roi is None:
         film_roi = _get_threshold_autocrop_coords(det, assist_luma)
 
@@ -2300,14 +2309,31 @@ def get_autocrop_coords(
         # Detection is approximate: retain a little rebate rather than lose picture.
         margin = offset_px * scale_factor - 0.0075 * min(roi[1] - roi[0], roi[3] - roi[2])
         roi = apply_margin_to_roi(roi, h, w, margin)
-        return enforce_roi_aspect_ratio(roi, h, w, ratio_str, contain=True)
+        return enforce_roi_aspect_ratio(roi, h, w, ratio_str, contain=True), weak
 
     margin = (2 + offset_px) * scale_factor
     roi = apply_margin_to_roi(roi, h, w, margin)
 
     if row_occ is None or col_occ is None:
-        return enforce_roi_aspect_ratio(roi, h, w, ratio_str)
-    return _enforce_ratio_by_occupancy(roi, h, w, ratio_str, row_occ, col_occ, det_scale)
+        return enforce_roi_aspect_ratio(roi, h, w, ratio_str), weak
+    return _enforce_ratio_by_occupancy(roi, h, w, ratio_str, row_occ, col_occ, det_scale), weak
+
+
+def get_autocrop_coords(
+    img: ImageBuffer,
+    offset_px: int = 0,
+    scale_factor: float = 1.0,
+    target_ratio_str: str = "3:2",
+    detect_res: int = AUTOCROP_DETECT_RES,
+    assist_point: Optional[Tuple[float, float]] = None,
+    assist_luma: Optional[float] = None,
+    mode: str = AutocropMode.IMAGE,
+    rebate_trim: float = 1.0,
+) -> ROI:
+    """The crop ROI of get_autocrop_coords_with_verdict, without the verdict."""
+    return get_autocrop_coords_with_verdict(
+        img, offset_px, scale_factor, target_ratio_str, detect_res, assist_point, assist_luma, mode, rebate_trim
+    )[0]
 
 
 def has_manual_crop(geometry: GeometryConfig) -> bool:
@@ -2341,6 +2367,34 @@ def autocrop_detection_key(geometry: GeometryConfig) -> str:
     )
 
 
+def crop_donor(config: "WorkspaceConfig", frames: Iterable["WorkspaceConfig"]) -> Optional["WorkspaceConfig"]:
+    """The frame whose crop config may borrow. It is in the same capture roll, found its auto crop under its own
+    settings, and carries no flag. Its orientation, ratio, mode and rebate trim match config's. The nearest
+    earlier frame wins, else the nearest later one."""
+    roll, number = config.metadata.capture_roll, config.metadata.capture_frame
+    if not roll:
+        return None
+
+    def setup(g: GeometryConfig) -> tuple:
+        return (g.rotation, g.flip_horizontal, g.flip_vertical, g.autocrop_ratio, g.autocrop_mode, g.autocrop_rebate_trim)
+
+    donors = [
+        f
+        for f in frames
+        if f.metadata.capture_roll == roll
+        and f.metadata.capture_frame is not None
+        and f.geometry.crop_from_auto
+        and f.geometry.crop_rect is not None
+        and not f.geometry.crop_uncertain
+        and f.geometry.crop_detect_key == autocrop_detection_key(f.geometry)
+        and setup(f.geometry) == setup(config.geometry)
+    ]
+    earlier = [f for f in donors if number is None or f.metadata.capture_frame < number]
+    if earlier:
+        return max(earlier, key=lambda f: f.metadata.capture_frame)
+    return min(donors, key=lambda f: f.metadata.capture_frame, default=None)
+
+
 def meter_detection_key(geometry: GeometryConfig, shape: Tuple[int, ...]) -> str:
     """autocrop_detection_key plus the source's aspect, since a half-frame split or a stitch puts
     another picture under the same geometry."""
@@ -2351,7 +2405,15 @@ def meter_detection_key(geometry: GeometryConfig, shape: Tuple[int, ...]) -> str
 def resolve_meter_rect(img: ImageBuffer, geometry: GeometryConfig, preview_size: float) -> Optional[Tuple[float, float, float, float]]:
     """The picture box the meters read on a frame with no crop: the rect Auto Crop would keep, when the film
     sits in an opaque holder or on bare light. None when the film fills the frame, which is metered whole."""
-    return resolve_autocrop_rect(img, geometry, preview_size, require_film_box=True)
+    resolved = resolve_autocrop_rect(img, geometry, preview_size, require_film_box=True)
+    return resolved.rect if resolved else None
+
+
+class AutocropRect(NamedTuple):
+    """An auto crop rect (x1, y1, x2, y2), and whether its film edges were read only weakly."""
+
+    rect: Tuple[float, float, float, float]
+    weak: bool
 
 
 def resolve_autocrop_rect(
@@ -2359,7 +2421,7 @@ def resolve_autocrop_rect(
     geometry: GeometryConfig,
     preview_size: float,
     require_film_box: bool = False,
-) -> Optional[Tuple[float, float, float, float]]:
+) -> Optional[AutocropRect]:
     """The auto crop as a normalized rect in transformed-image space; the caller freezes it, so later renders crop
     the same at any resolution. Runs at AUTOCROP_DETECT_RES in GeometryProcessor order (rot90 -> flips -> fine
     rotation -> distortion -> keystone). Excludes Crop Offset, which get_manual_rect_coords adds per render; None when
@@ -2390,7 +2452,7 @@ def resolve_autocrop_rect(
         return None
     if require_film_box and _detect_film_bounds(_normalize_detection_input(tmp, AUTOCROP_DETECT_RES)[0]) is None:
         return None
-    y1, y2, x1, x2 = get_autocrop_coords(
+    (y1, y2, x1, x2), weak = get_autocrop_coords_with_verdict(
         tmp,
         offset_px=0,
         # The margin is in detection pixels, so it scales by the detection buffer's own
@@ -2402,7 +2464,7 @@ def resolve_autocrop_rect(
     )
     if y2 - y1 < 2 or x2 - x1 < 2:
         return None
-    return (x1 / rw, y1 / rh, x2 / rw, y2 / rh)
+    return AutocropRect((x1 / rw, y1 / rh, x2 / rw, y2 / rh), weak)
 
 
 def _pre_keystone_point(

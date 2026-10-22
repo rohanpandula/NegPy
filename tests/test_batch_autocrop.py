@@ -358,7 +358,7 @@ def test_a_portrait_frame_resolves_even_without_a_roll(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # An all-portrait selection builds no template at all, and the frame still has its own crop.
-    monkeypatch.setattr(batch_autocrop, "get_autocrop_coords", lambda *_a, **_k: (10, 110, 5, 75))
+    monkeypatch.setattr(batch_autocrop, "get_autocrop_coords_with_verdict", lambda *_a, **_k: ((10, 110, 5, 75), False))
     portrait = detect_crop_candidate("only", np.zeros((120, 80, 3), dtype=np.float32))
 
     resolved = resolve_roll_crops([portrait])
@@ -370,7 +370,7 @@ def test_a_portrait_frame_resolves_even_without_a_roll(
 def test_a_portrait_frame_the_detector_cannot_read_still_abstains(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(batch_autocrop, "get_autocrop_coords", lambda *_a, **_k: (0, 0, 0, 0))
+    monkeypatch.setattr(batch_autocrop, "get_autocrop_coords_with_verdict", lambda *_a, **_k: ((0, 0, 0, 0), True))
     portrait = detect_crop_candidate("blank", np.zeros((120, 80, 3), dtype=np.float32))
 
     assert resolve_roll_crops([*_trusted_roll(), portrait]) != []
@@ -727,7 +727,7 @@ def test_an_agreeing_top_edge_fit_skips_the_four_edge_fit(monkeypatch: pytest.Mo
 
 def test_a_portrait_frame_takes_the_four_edge_fit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(batch_autocrop, "_edge_fit", lambda _image: -0.8)
-    monkeypatch.setattr(batch_autocrop, "get_autocrop_coords", lambda *_a, **_k: (10, 110, 5, 75))
+    monkeypatch.setattr(batch_autocrop, "get_autocrop_coords_with_verdict", lambda *_a, **_k: ((10, 110, 5, 75), False))
 
     portrait = detect_crop_candidate("portrait", np.zeros((120, 80, 3), dtype=np.float32))
     resolved = resolve_roll_crops([portrait])
@@ -880,3 +880,40 @@ def test_portrait_evidence_does_not_shape_the_roll_template() -> None:
         assert resolved[key].crop_rect == pytest.approx(crop.crop_rect)
     for index in range(3):
         assert resolved[f"portrait-{index}"].correction_angle == pytest.approx(5.0)
+
+
+def test_a_crop_is_uncertain_when_the_roll_template_stood_in_for_the_frames_own_edges() -> None:
+    profile = np.zeros(101, dtype=np.float32)
+    profile[10] = profile[90] = 1.0
+    from_profile = _evidence(
+        "profile",
+        roi=None,
+        confidence=0.0,
+        supported_sides=frozenset(),
+        geometry_score=0.0,
+        vertical_edge_profile=profile,
+        reason="no_consensus",
+    )
+    low_box = _evidence("low-box", roi=(100, 900, 150, 870), confidence=0.4, supported_sides=frozenset({"left"}))
+
+    resolved = _resolved_by_key([*_trusted_roll(), from_profile, low_box])
+
+    assert resolved["profile"].uncertain is True
+    assert resolved["low-box"].uncertain is True
+    assert not any(resolved[item.key].uncertain for item in _trusted_roll())
+
+
+def test_a_roll_with_no_film_box_anywhere_is_uncertain_throughout() -> None:
+    resolved = _resolved_by_key(_borderless_roll())
+
+    assert len(resolved) == 6 and all(crop.uncertain for crop in resolved.values())
+
+
+@pytest.mark.parametrize("weak", [True, False])
+def test_a_portrait_frames_own_crop_carries_the_single_frame_verdict(monkeypatch: pytest.MonkeyPatch, weak: bool) -> None:
+    monkeypatch.setattr(batch_autocrop, "get_autocrop_coords_with_verdict", lambda *_a, **_k: ((10, 110, 5, 75), weak))
+
+    portrait = detect_crop_candidate("portrait", np.zeros((120, 80, 3), dtype=np.float32))
+
+    assert portrait.fallback_weak is weak
+    assert resolve_roll_crops([portrait])[0].uncertain is weak

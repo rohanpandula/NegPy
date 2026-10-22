@@ -188,6 +188,7 @@ class ArmedCrop(NamedTuple):
     key: str  # autocrop_detection_key of the geometry the rect was found on
     skew: Optional[Tuple[float, float, float]]  # Fine Rotation, Tilt, Swing squared to; None if not measured
     squared: bool  # Square Before Crop ran for this arm
+    weak: bool = False  # the detector read the film edges only weakly
 
 
 def _resolve_armed_autocrop(img: np.ndarray, settings: WorkspaceConfig) -> Tuple[WorkspaceConfig, Optional[ArmedCrop]]:
@@ -211,12 +212,13 @@ def _resolve_armed_autocrop(img: np.ndarray, settings: WorkspaceConfig) -> Tuple
         # Marked here too, so a later resolver call on these settings (export, then its own
         # pipeline) does not fit again.
         geom = dc_replace(geom, autocrop_squared=True)
-    rect = resolve_autocrop_rect(img, geom, APP_CONFIG.preview_render_size)
+    found = resolve_autocrop_rect(img, geom, APP_CONFIG.preview_render_size)
+    rect = found.rect if found else None
     if rect is None and not tried:
         return settings, None
     if rect is not None:
         geom = dc_replace(geom, crop_rect=rect, crop_detect_key=key)
-    return dc_replace(settings, geometry=geom), ArmedCrop(rect, key, skew, tried)
+    return dc_replace(settings, geometry=geom), ArmedCrop(rect, key, skew, tried, found.weak if found else False)
 
 
 _METER_MEMO_SIZE = 64

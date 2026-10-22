@@ -151,6 +151,10 @@ class GeometryConfig:
     # autocrop_detection_key the auto rect was found under; a mismatch re-detects on the
     # next render. Empty for a manual rect, which nothing invalidates.
     crop_detect_key: str = ""
+    # Auto Crop read this frame's edges only weakly: the rect is loose, or borrowed from capture
+    # frame crop_source_frame. Any crop edit, a strong re-run or Looks Right clears both.
+    crop_uncertain: bool = False
+    crop_source_frame: Optional[int] = None
 
     def __post_init__(self) -> None:
         """Ensure a JSON-loaded list is converted back to a tuple, keeping the
@@ -166,6 +170,10 @@ class GeometryConfig:
             object.__setattr__(self, "autocrop_ratio", AspectRatio(self.autocrop_ratio))
         except ValueError:
             object.__setattr__(self, "autocrop_ratio", AspectRatio.FREE)
+
+
+# Clears the weak-crop flag: replace() it onto a geometry, or merge it into a crop edit.
+CROP_UNFLAGGED = {"crop_uncertain": False, "crop_source_frame": None}
 
 
 def crops_frame(geometry: GeometryConfig) -> bool:
@@ -189,7 +197,7 @@ def squares_on_arm(geometry: GeometryConfig) -> bool:
 def with_auto_crop(config: "WorkspaceConfig", on: bool) -> "WorkspaceConfig":
     """*config* with Auto Crop on (armed) or off (uncropped). Every path that turns it on or
     off goes through here: a rect kept across the switch would read as the other kind."""
-    geometry = replace(config.geometry, crop_rect=None, crop_from_auto=on, crop_detect_key="", autocrop_squared=False)
+    geometry = replace(config.geometry, crop_rect=None, crop_from_auto=on, crop_detect_key="", autocrop_squared=False, **CROP_UNFLAGGED)
     return replace(config, geometry=geometry, process=replace(config.process, **invalidate_local_bounds(config.process)))
 
 

@@ -78,7 +78,7 @@ from negpy.desktop.view.keyboard_shortcuts import _close_roll, _reset_roll, _res
 from negpy.features.hdr.logic import anchor_choices
 from negpy.features.hdr.models import hdr_frame_paths
 from negpy.desktop.view.widgets.elided_label import ElidedLabel
-from negpy.desktop.view.widgets.marks import CHIP_FILL, CHIP_RING, draw_mark_badge
+from negpy.desktop.view.widgets.marks import CHIP_FILL, CHIP_RING, draw_crop_badge, draw_mark_badge
 from negpy.desktop.view.widgets.sort_button import SortButton
 from negpy.desktop.view.shortcut_registry import label_with_shortcut, tooltip_with_shortcut
 from negpy.desktop.view.styles.templates import BAR_BUTTON_HEIGHT, BAR_ICON_SIZE, hint_label, with_alpha, wrap_tooltip
@@ -111,7 +111,8 @@ class _ThumbnailDelegate(QStyledItemDelegate):
     rejected; the bottom-left badge says the frame was built from several files
     (stitch, HDR merge, RGB triplet, half-frame split). Top-left holds the
     decode-failure badge, else a small dot saying the bitmap shown predates a settings
-    change (a bulk apply reaches the file before a render reaches its thumbnail)."""
+    change (a bulk apply reaches the file before a render reaches its thumbnail).
+    The top-right badge is an amber crop mark: Auto Crop read the frame's edges weakly."""
 
     _RADIUS = 4  # = button border-radius (modern_dark.qss)
     _COMPOSITE_GLYPH = with_alpha(THEME.mark_photo, 235)
@@ -378,6 +379,8 @@ class _ThumbnailDelegate(QStyledItemDelegate):
             self._draw_mark_badge(painter, img_rect, check=True)
         if kind:
             self._draw_composite_badge(painter, img_rect, kind, int(file_info.get("half") or 0), str(file_info.get("split_axis") or "x"))
+        if file_info.get("crop_uncertain"):
+            draw_crop_badge(painter, img_rect)
         if not failed and self._is_stale_thumbnail(file_info):
             self._draw_stale_dot(painter, img_rect)
         painter.setClipping(False)

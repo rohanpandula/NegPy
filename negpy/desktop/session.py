@@ -885,6 +885,10 @@ class DesktopSessionManager(QObject):
         # searchable facts: file list changes and any settings write.
         self.files_changed.connect(self._invalidate_search_facts)
         self.settings_saved.connect(self._invalidate_search_facts)
+        # The strip's amber crop badge follows each frame's saved crop_uncertain.
+        self.files_changed.connect(lambda: self._sync_crop_flags())
+        self.settings_saved.connect(lambda: self._sync_crop_flags([self.state.current_file_hash]))
+        self.frames_edited_offscreen.connect(self._sync_crop_flags)
         # is_dirty initialised to False via AppState default
 
         # Set by carried_crop_kept: a save inside keeps the carried crop as it was.
@@ -1016,6 +1020,17 @@ class DesktopSessionManager(QObject):
 
     def _invalidate_search_facts(self) -> None:
         self._search_facts = None
+
+    def _sync_crop_flags(self, hashes: Optional[Collection[str]] = None) -> None:
+        """Copy each loaded frame's saved crop_uncertain onto its asset, which the strip's badge reads. *hashes* limits the frames read."""
+        files = [f for f in self.state.uploaded_files if hashes is None or f["hash"] in hashes]
+        flagged = self.repo.crop_uncertain_hashes([f["hash"] for f in files])
+        changed = []
+        for f in files:
+            if f.get("crop_uncertain", False) != (f["hash"] in flagged):
+                f["crop_uncertain"] = f["hash"] in flagged
+                changed.append(asset_thumbnail_key(f))
+        self.asset_model.refresh_thumbnails(changed)
 
     def _drop_thumbnail(self, asset: Dict[str, Any]) -> None:
         """Forget an unloaded asset's in-memory thumbnail (the disk cache keeps it)."""

@@ -224,6 +224,7 @@ Choose the part of the picture to keep, by hand or with Auto Crop.
 
 *   **Draw**: drag a crop on the picture. Drag a corner to resize it, the inside to move it, or outside the box to rotate. The **×** removes a crop you drew. Drawing turns Auto Crop off.
 *   **Auto Crop**: finds the edges of the picture and crops to them.
+*   **Looks Right**: shows when Auto Crop could not see the film edges clearly. The thumbnail has an amber crop mark, and the crop is loose or came from an earlier frame. Check it, then click Looks Right to remove the mark. Drawing a crop or moving Crop Offset also removes it.
 *   **Ratio**: the crop shape, such as `3:2` or `1:1`, turned to fit the frame. **Free** uses the shape NegPy finds, and you can drag one side at a time. **Detect** picks the nearest standard shape.
 *   **Guide**: composition lines, such as thirds, while you draw. The rotate button turns them.
 *   **Mode** (Auto Crop Settings fold): **Image only** crops to the picture. **Film edge** keeps the whole film with its border and holes.

@@ -7,11 +7,12 @@ from unittest.mock import patch
 import numpy as np
 
 from negpy.domain.models import WorkspaceConfig
-from negpy.features.geometry.logic import autocrop_detection_key
+from negpy.features.geometry.logic import AutocropRect, autocrop_detection_key
 from negpy.features.geometry.models import holds_own_skew
 from negpy.services.rendering.image_processor import ArmedCrop, _resolve_armed_autocrop
 
 IMG = np.zeros((40, 60, 3), np.float32)
+FOUND = AutocropRect((0.1, 0.1, 0.9, 0.9), False)
 
 
 def _armed(**geometry) -> WorkspaceConfig:
@@ -32,7 +33,7 @@ def test_a_fresh_arm_is_squared_then_cropped_on_the_squared_frame():
 
     def crop(_img, geometry, _size):
         seen.append(geometry)
-        return (0.1, 0.1, 0.9, 0.9)
+        return FOUND
 
     with (
         patch("negpy.services.rendering.image_processor.squared_geometry", side_effect=_square()),
@@ -49,7 +50,7 @@ def test_a_fresh_arm_is_squared_then_cropped_on_the_squared_frame():
 def test_square_off_crops_as_before():
     with (
         patch("negpy.services.rendering.image_processor.squared_geometry") as fit,
-        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=(0.1, 0.1, 0.9, 0.9)),
+        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=FOUND),
     ):
         _, resolved = _resolve_armed_autocrop(IMG, _armed(autocrop_square=False))
     fit.assert_not_called()
@@ -59,7 +60,7 @@ def test_square_off_crops_as_before():
 def test_a_frame_with_its_own_angle_is_not_squared():
     with (
         patch("negpy.services.rendering.image_processor.squared_geometry") as fit,
-        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=(0.1, 0.1, 0.9, 0.9)),
+        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=FOUND),
     ):
         _, resolved = _resolve_armed_autocrop(IMG, _armed(fine_rotation=0.3))
     fit.assert_not_called()
@@ -72,7 +73,7 @@ def test_a_re_detect_of_a_squared_arm_keeps_the_angle_it_has():
     config = replace(config, geometry=replace(config.geometry, crop_rect=(0.2, 0.2, 0.8, 0.8), crop_detect_key="old"))
     with (
         patch("negpy.services.rendering.image_processor.squared_geometry") as fit,
-        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=(0.1, 0.1, 0.9, 0.9)),
+        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=FOUND),
     ):
         _resolve_armed_autocrop(IMG, config)
     fit.assert_not_called()
@@ -81,7 +82,7 @@ def test_a_re_detect_of_a_squared_arm_keeps_the_angle_it_has():
 def test_an_untrusted_fit_crops_the_frame_as_it_is():
     with (
         patch("negpy.services.rendering.image_processor.squared_geometry", return_value=None),
-        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=(0.1, 0.1, 0.9, 0.9)),
+        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=FOUND),
     ):
         settings, resolved = _resolve_armed_autocrop(IMG, _armed())
     assert resolved.skew is None and resolved.squared and settings.geometry.fine_rotation == 0.0
@@ -140,7 +141,7 @@ def test_turning_square_on_squares_and_re_crops_a_cropped_frame():
     config = replace(config, geometry=replace(cropped, autocrop_square=True))
     with (
         patch("negpy.services.rendering.image_processor.squared_geometry", side_effect=_square()) as fit,
-        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=(0.1, 0.1, 0.9, 0.9)),
+        patch("negpy.services.rendering.image_processor.resolve_autocrop_rect", return_value=FOUND),
     ):
         settings, resolved = _resolve_armed_autocrop(IMG, config)
     fit.assert_called_once()

@@ -63,6 +63,12 @@ class TestThumbnailFingerprint:
         frozen = replace(config, process=replace(config.process, meter_rect=(0.2, 0.2, 0.8, 0.8), meter_key="k|1.50"))
         assert _fp(frozen) == _fp(config)
 
+    def test_a_crop_flag_leaves_it_current(self) -> None:
+        """The flag marks a crop for a check; it moves no pixel."""
+        config = WorkspaceConfig()
+        flagged = replace(config, geometry=replace(config.geometry, crop_uncertain=True, crop_source_frame=3))
+        assert _fp(flagged) == _fp(config)
+
     def test_unhashed_fields_exist(self) -> None:
         config = WorkspaceConfig()
         for section, names in tf._UNHASHED_FIELDS.items():

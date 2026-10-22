@@ -17,12 +17,13 @@ from negpy.domain.types import ROI, ImageBuffer
 from negpy.features.geometry.logic import (
     BORDER_SIDES,
     AutocropDetection,
+    _TRUSTED_CONFIDENCE,
     _closest_standard_ratio,
     _detection_luma,
     _get_threshold_autocrop_coords,
     _trim_opaque_border,
     apply_fine_rotation,
-    get_autocrop_coords,
+    get_autocrop_coords_with_verdict,
     detect_film_bounds_with_confidence,
     enforce_roi_aspect_ratio,
     measure_film_border,
@@ -35,7 +36,6 @@ from negpy.kernel.system.logging import get_logger
 logger = get_logger(__name__)
 
 
-_TRUSTED_CONFIDENCE = 0.58
 _MAX_AUTOMATIC_DESKEW = 8.0
 _DEFAULT_SAFETY_BORDER = 0.01
 _MIN_PROFILE_CONTRAST = 0.06
@@ -104,6 +104,8 @@ class CropEvidence:
     # single-frame Auto Crop falls back to, and only a roll where *no* frame found a box
     # ever uses it -- see _threshold_fallback_frames.
     fallback_roi: ROI | None = None
+    # Single-frame Auto Crop's verdict on fallback_roi. A threshold box is weak by construction.
+    fallback_weak: bool = True
     reason: str = ""
 
 
@@ -140,6 +142,8 @@ class ResolvedCrop:
     correction_angle: float
     confidence: float
     calibrated: bool
+    # The frame's own edges were not clear: the crop rests on the roll template or a weak single-frame read.
+    uncertain: bool = False
 
 
 def _vertical_edge_profile(img: ImageBuffer) -> tuple[np.ndarray, float]:
@@ -317,9 +321,9 @@ def detect_crop_candidate(
         own_angle = skew if skew is not None else 0.0
         own_image = apply_fine_rotation(image, own_angle) if abs(own_angle) > 1e-4 else image
         try:
-            own_roi = get_autocrop_coords(own_image, target_ratio_str=target_ratio, rebate_trim=rebate_trim)
+            own_roi, own_weak = get_autocrop_coords_with_verdict(own_image, target_ratio_str=target_ratio, rebate_trim=rebate_trim)
         except Exception:
-            own_roi = None
+            own_roi, own_weak = None, True
         return CropEvidence(
             key,
             (h, w),
@@ -332,6 +336,7 @@ def detect_crop_candidate(
             vertical_edge_contrast=profile_contrast,
             vertical_edge_profile=profile,
             fallback_roi=own_roi,
+            fallback_weak=own_weak,
             reason="unsupported_orientation",
         )
 
@@ -814,6 +819,7 @@ def _own_crop(item: CropEvidence) -> list[ResolvedCrop]:
             correction_angle=item.correction_angle,
             confidence=_OWN_CROP_CONFIDENCE,
             calibrated=False,
+            uncertain=item.fallback_weak,
         )
     ]
 
@@ -914,6 +920,7 @@ def resolve_roll_crops(
                 correction_angle=angle,
                 confidence=float(np.clip(confidence, 0.0, 1.0)),
                 calibrated=calibrated,
+                uncertain=confidence < _TRUSTED_CONFIDENCE,
             )
         )
     return results
