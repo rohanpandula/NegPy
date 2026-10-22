@@ -1730,6 +1730,7 @@
   "Not applied to a transparency.": "不应用于反转片。",
   "Not applied to an as-captured transparency.": "不应用于保持原样的透明正片。",
   "Not applied to slides.": "不应用于反转片。",
+  "Not loaded yet? Pull the strip out, press Insert, then feed it in.": "还没进片？先抽出胶片条，按“进片”，再把它送入。",
   "Not sure which slider to move? <b>Pick Better</b>, the balance scale, shows two versions beside your edit. Click the better one; each round tunes one control.": "不知道该动哪个滑块？天平图标的<b>择优</b>会在你的编辑旁显示两个版本。点击更好的那个；每一轮调整一个控件。",
   "Not used for a Trichrome triplet.": "三色组不使用此设置。",
   "Note: the Sheet filter is on, so the analysis reads only the {value}.": "注意：胶片条筛选已开启，因此分析只读取 {value}。",

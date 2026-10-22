@@ -851,6 +851,10 @@ class ScanlightSidebar(QWidget):
         self.format_combo.addItems(formats)
         self.format_combo.setCurrentIndex(self.format_combo.findText(self._dock_settings.get("format", "")))
         self.format_combo.blockSignals(False)
+        # Lazy: the Dock driver is fork-only, and this panel also serves a Scanlight.
+        from negpy.infrastructure.capture.lento_dock import film_waiting_at_entrance
+
+        waiting = film_waiting_at_entrance(self._dock_state)
         if self._dock_needs_sync:
             message = tr("Dock connection interrupted. Check the film, then Reconnect. Start Scan to resume.")
         elif settings_missing:
@@ -861,12 +865,15 @@ class ScanlightSidebar(QWidget):
             message = tr("No film detected. Clear the sensors, then Insert.")
         elif self._dock_stopped:
             message = tr("Stopped. Check framing, then start Scan to resume.")
+        elif waiting:
+            # A strip pushed in before Insert sits on the sensor and is never taken: "ready" here read as loaded.
+            message = tr("Not loaded yet? Pull the strip out, press Insert, then feed it in.")
         elif self._dock_state.get("busy") in ("0", "false"):
             message = tr("Dock ready. Check framing before scanning.")
         else:
             message = tr("Waiting for Dock status…")
         self.dock_status.setText(message)
-        set_hint_kind(self.dock_status, "warning" if self._dock_needs_sync else "muted")
+        set_hint_kind(self.dock_status, "warning" if self._dock_needs_sync or waiting else "muted")
 
     def _on_light_off(self) -> None:
         self.controller.set_scanlight_color(0, 0, 0, 0, self._settings.port)

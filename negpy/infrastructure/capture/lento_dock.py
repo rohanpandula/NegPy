@@ -37,6 +37,16 @@ HOLD_REFRESH_S = 45.0
 EVENT_POLL_S = 0.4
 
 
+def film_waiting_at_entrance(state: dict) -> bool:
+    """Film rests on the entrance sensor but the Dock has not taken it in. STATE then reads the Dock
+    seeking with no frame, as it did for a strip pushed into the slot before Insert was pressed."""
+    return (
+        str(state.get("film", "")).lower() in ("1", "yes", "true")
+        and str(state.get("st", "")).upper() == "SEEK"
+        and str(state.get("frame", "")).startswith("-1")
+    )
+
+
 @dataclass(frozen=True)
 class DockEvent:
     """One unsolicited Dock line, already classified.
