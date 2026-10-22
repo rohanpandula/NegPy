@@ -20,6 +20,10 @@ endif
 .PHONY: all
 all: format lint type test
 
+.PHONY: release
+release:
+	@./scripts/release_macos.sh "$(TAG)"
+
 .PHONY: translations translations-check
 translations:
 	@$(UV) python scripts/extract_translations.py

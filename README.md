@@ -37,7 +37,9 @@ See the [fork changelog](docs/CHANGELOG_FORK.md#final-continuation-verification)
 
 ## Use this fork
 
-Run the source checkout with `make run`. See [CONTRIBUTING.md](CONTRIBUTING.md) for dependencies and build instructions. Upstream release downloads do not include this fork's additions.
+Download the **macOS Apple silicon DMG** from this fork's [Releases](https://git.roflix.club/roflix/negpy/releases). Open it and drag NegPy to Applications. Releases include a SHA-256 checksum and state whether the build is notarized; a signed but unnotarized build may need approval in System Settings → Privacy & Security.
+
+Run the source checkout with `make run`. See [CONTRIBUTING.md](CONTRIBUTING.md) for dependencies and [Releasing](docs/RELEASING.md) to publish a DMG. Upstream release downloads do not include this fork's additions.
 
 - [User guide](docs/USER_GUIDE.md)
 - [Camera scanning](docs/CAMERA_SCANNING.md)

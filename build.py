@@ -2,6 +2,7 @@ import functools
 import glob
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 
@@ -164,6 +165,7 @@ elif is_macos:
 
     macos_target_arch = get_macos_target_arch()
     params.append(f"--target-arch={macos_target_arch}")
+    params.append("--osx-bundle-identifier=club.roflix.negpy")
 
 
 def package_linux():
@@ -483,14 +485,25 @@ def check_bundled_dylib_collisions():
 
 
 def codesign_macos_app():
-    """Apply a fresh, consistent ad-hoc signature over the whole .app.
+    """Re-sign the bundle after library repairs; use Developer ID for releases.
 
     PyInstaller's own signing pass does not reliably reach every binary it
     moves or rewrites under --collect-all.
     """
     app_path = os.path.join("dist", f"{APP_NAME}.app")
-    print(f"Re-signing {app_path} (ad-hoc, deep)...")
-    subprocess.run(["codesign", "--force", "--deep", "-s", "-", app_path], check=True)
+    plist_path = os.path.join(app_path, "Contents", "Info.plist")
+    with open(plist_path, "rb") as stream:
+        metadata = plistlib.load(stream)
+    metadata["CFBundleShortVersionString"] = VERSION.split("+")[0]
+    metadata["CFBundleVersion"] = VERSION.split("+")[0]
+    with open(plist_path, "wb") as stream:
+        plistlib.dump(metadata, stream)
+    identity = os.environ.get("NEGPY_CODESIGN_IDENTITY", "-")
+    cmd = ["codesign", "--force", "--deep", "-s", identity]
+    if identity != "-":
+        cmd += ["--timestamp", "--options", "runtime", "--entitlements", "scripts/macos-entitlements.plist"]
+    print(f"Re-signing {app_path} ({identity}, deep)...")
+    subprocess.run([*cmd, app_path], check=True)
 
 
 def package_macos():

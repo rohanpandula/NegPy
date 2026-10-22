@@ -3,6 +3,20 @@
 Changes added by this fork of [NegPy](https://github.com/marcinz606/NegPy).
 Upstream release history remains in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.65.0+dock.1 — 2026-10-22
+
+- First DMG release of the verified Dock/Lab Scan integration on the private
+  [Releases page](https://git.roflix.club/roflix/negpy/releases).
+- Added `make release TAG=v<version>` for a clean, tagged macOS build. It signs
+  the app and DMG, generates SHA-256 checksums, and attaches both to a release.
+- Release publishing uses a local SSH tunnel to avoid the server's upload proxy
+  limit. Failed uploads leave a draft; published releases cannot be overwritten.
+- Optional Apple notarization uses a local keychain profile. Release notes state
+  whether notarization was performed; this release is signed but not notarized.
+- Packaging/publishing regression checks: 8 tests passed; Ruff checks passed.
+- The DMG and app signatures verified, the image checksum verified, and the app
+  launched from the mounted image with Metal rendering in an isolated test profile.
+
 # Lento Dock integration — 2026-10-21
 
 Status: integration branch `lento-dock`. The latest worktree fixes cover alignment,
