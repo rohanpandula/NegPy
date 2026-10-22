@@ -475,8 +475,8 @@ def test_looks_right_leaves_an_unflagged_frame_alone(ctl):
 # --- Crop All Frames sets or clears the flag with each result ------------------------------
 
 
-def _finish(ctl, **results) -> None:
-    """Crop All Frames ends with one BatchAutoCropResult per frame: {hash: uncertain}."""
+def _finish(ctl, from_roll=(), **results) -> None:
+    """Crop All Frames ends with one BatchAutoCropResult per frame: {hash: uncertain}. *from_roll* names the placed ones."""
     controller = ctl.controller
     token = controller._begin_batch("autocrop", "Auto-cropping all frames", True)
     controller._autocrop_batch_token = token
@@ -488,7 +488,7 @@ def _finish(ctl, **results) -> None:
         asset = next(a for a in ctl.state.uploaded_files if a["hash"] == file_hash)
         config = ctl.session.config_for_asset(asset)
         fingerprint = _autocrop_fingerprint(config, ctl.state.workspace_color_space)
-        done.append(BatchAutoCropResult(asset, fingerprint, RECT_1, 0.0, 0.5, False, uncertain=uncertain))
+        done.append(BatchAutoCropResult(asset, fingerprint, RECT_1, 0.0, 0.5, False, uncertain=uncertain, from_roll=file_hash in from_roll))
     controller._on_batch_autocrop_finished(done)
 
 
@@ -501,6 +501,16 @@ def test_crop_all_frames_flags_a_template_placed_crop_and_clears_a_clear_one(ctl
     assert _flags(ctl.repo.load_file_settings("h1")) == (False, None)
     assert _flags(ctl.repo.load_file_settings("h2")) == (True, None)
     assert ctl.repo.load_file_settings("h2").geometry.crop_rect == RECT_1
+
+
+def test_crop_all_frames_marks_the_crops_the_roll_placed(ctl):
+    ctl.save("h1", _frame(1, LOOSE, uncertain=True))
+    ctl.save("h2", _frame(2, RECT_2))
+
+    _finish(ctl, from_roll={"h1"}, h1=False, h2=False)
+
+    assert ctl.repo.load_file_settings("h1").geometry.crop_from_roll is True
+    assert ctl.repo.load_file_settings("h2").geometry.crop_from_roll is False
 
 
 # --- The flag stays on its frame -----------------------------------------------------------

@@ -175,6 +175,7 @@ from negpy.features.geometry.logic import (
     has_manual_crop,
     place_on_roll,
     roll_crop_for,
+    roll_setup,
     solve_keystone_from_edges,
     target_aspect,
 )
@@ -4393,11 +4394,14 @@ class AppController(QObject):
             return False
 
         frames: list[BatchAutoCropInput] = []
+        hand_crops: list[tuple] = []
         preflight_skipped = 0
         for asset in self.state.uploaded_files if assets is None else assets:
             config = self._config_for_batch_asset(asset)
             if has_manual_crop(config.geometry) or config.geometry.autocrop_mode != AutocropMode.IMAGE:
                 preflight_skipped += 1
+                if has_manual_crop(config.geometry):
+                    hand_crops.append((roll_setup(config), config.geometry.crop_rect))  # it stays, and teaches the roll
                 continue
             frames.append(
                 BatchAutoCropInput(
@@ -4427,6 +4431,7 @@ class AppController(QObject):
                 frames=frames,
                 workspace_color_space=self.state.workspace_color_space,
                 generation=token,
+                hand_crops=tuple(hand_crops),
             )
         )
         return True
@@ -4497,6 +4502,7 @@ class AppController(QObject):
                         crop_detect_key=autocrop_detection_key(new_geometry),
                         crop_uncertain=result.uncertain,
                         crop_source_frame=None,
+                        crop_from_roll=result.from_roll,
                     )
                     new_process = replace(latest.process, **invalidate_local_bounds(latest.process))
                     updated = replace(latest, geometry=new_geometry, process=new_process)

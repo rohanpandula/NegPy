@@ -8,7 +8,7 @@ a robust roll template, and resolves only frames that retain film-edge evidence.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -17,6 +17,8 @@ from negpy.domain.types import ROI, ImageBuffer
 from negpy.features.geometry.logic import (
     BORDER_SIDES,
     AutocropDetection,
+    _ROLL_MAX_MAD,
+    _ROLL_MIN_SAMPLES,
     _TRUSTED_CONFIDENCE,
     _closest_standard_ratio,
     _detection_luma,
@@ -29,6 +31,9 @@ from negpy.features.geometry.logic import (
     enforce_roi_aspect_ratio,
     measure_film_border,
     measure_film_edges,
+    place_on_roll,
+    roll_crop,
+    target_aspect,
 )
 from negpy.features.geometry.models import FINE_ROTATION_LIMIT
 from negpy.features.geometry.skew import trusted_frame_skew
@@ -123,6 +128,7 @@ class RollCropTemplate:
     width_mad: float
     center_mad: float
     top_mad: float
+    height_mad: float
     angle_mad: float
     confidence: float
     sample_count: int
@@ -132,6 +138,12 @@ class RollCropTemplate:
     # Built from threshold boxes because no frame in the roll found a film box. The rect it
     # carries is close to the whole frame, so only the border inset makes a crop of it.
     from_fallback: bool = False
+
+    @property
+    def tight(self) -> bool:
+        """Measured film boxes, enough of them and none spread wide: the template may place frames (logic.roll_crop)."""
+        spread = max(self.width_mad, self.height_mad, self.center_mad, self.top_mad)
+        return not self.from_fallback and self.sample_count >= _ROLL_MIN_SAMPLES and spread <= _ROLL_MAX_MAD
 
 
 @dataclass(frozen=True)
@@ -145,6 +157,8 @@ class ResolvedCrop:
     calibrated: bool
     # The frame's own edges were not clear: the crop rests on the roll template or a weak single-frame read.
     uncertain: bool = False
+    # A tight roll's crop set this rect's size, or all of it (logic.place_on_roll).
+    from_roll: bool = False
 
 
 def _vertical_edge_profile(img: ImageBuffer) -> tuple[np.ndarray, float]:
@@ -551,6 +565,7 @@ def build_roll_template(evidence: Sequence[CropEvidence]) -> RollCropTemplate | 
         width_mad=_mad(widths),
         center_mad=_mad(centers),
         top_mad=_mad(tops),
+        height_mad=_mad(heights),
         angle_mad=_mad(angles),
         confidence=float(np.median([item.confidence for item in kept_items])),
         sample_count=len(kept_items),
@@ -616,11 +631,14 @@ def _calibrate_detected_rect(
     item: CropEvidence,
     roi: ROI,
     template: RollCropTemplate,
-) -> tuple[tuple[float, float, float, float], bool]:
+) -> tuple[tuple[float, float, float, float], bool, bool]:
+    """The detected box fitted to the template: the rect, whether anything changed, and whether the template
+    supplied its position rather than the frame's own edges."""
     x1, y1, x2, y2 = _normalized_roi(roi, item.canvas_shape)
     width, height = x2 - x1, y2 - y1
     center = (x1 + x2) * 0.5
     calibrated = False
+    recentred = False
 
     width_tol = max(0.035, 4.0 * template.width_mad)
     center_tol = max(0.035, 4.0 * template.center_mad)
@@ -644,12 +662,12 @@ def _calibrate_detected_rect(
     if item.confidence < _TRUSTED_CONFIDENCE:
         if abs(center - template.center_x) > center_tol:
             x1, x2 = template.center_x - target_width * 0.5, template.center_x + target_width * 0.5
-            calibrated = True
+            calibrated = recentred = True
         if abs(y1 - template.top) > top_tol or abs(height - template.height) > max(0.04, 4.0 * template.top_mad):
             y1, y2 = template.top, template.top + template.height
-            calibrated = True
+            calibrated = recentred = True
 
-    return _clamp_rect((x1, y1, x2, y2)), calibrated
+    return _clamp_rect((x1, y1, x2, y2)), calibrated, recentred
 
 
 def _peak_near(profile: np.ndarray, expected: float, radius: float) -> tuple[float, float]:
@@ -818,12 +836,75 @@ def _own_crop(item: CropEvidence) -> list[ResolvedCrop]:
     ]
 
 
+def _follow_the_roll(
+    evidence: Sequence[CropEvidence],
+    templates: Mapping[str, RollCropTemplate | None],
+    results: Sequence[ResolvedCrop],
+    recentred: set[str],
+    held: set[str],
+    groups: Mapping[str, tuple],
+    hand_crops: Sequence[tuple[tuple, tuple[float, float, float, float]]],
+) -> list[ResolvedCrop]:
+    """Place each roll's frames by its crop (logic.place_on_roll) once the roll is tight. A roll is the frames of one group
+    and ratio whose own template is tight; its samples are their confident crops and the fitting hand-drawn ones.
+    *recentred* names weak frames the template re-centred, *held* the frames left as resolved."""
+    by_key = {crop.key: crop for crop in results}
+    rolls: dict[tuple, list[CropEvidence]] = {}
+    for item in evidence:
+        if item.reason != "unsupported_orientation":
+            rolls.setdefault((groups.get(item.key, ()), item.target_ratio), []).append(item)
+    placed: dict[str, ResolvedCrop] = {}
+    for (group, ratio), frames in rolls.items():
+        template, own = templates.get(ratio), build_roll_template(frames)
+        if template is None or own is None or not own.tight:
+            continue
+        height, width = frames[0].canvas_shape
+        frames = [f for f in frames if f.key not in held]
+        roll = roll_crop(
+            [by_key[f.key].crop_rect for f in frames if f.key in by_key and not by_key[f.key].uncertain],
+            [rect for hand_group, rect in hand_crops if hand_group == group],
+            target_aspect(ratio, (width, height)),
+        )
+        if roll is None:
+            continue
+        for frame in frames:
+            crop = by_key.get(frame.key)
+            if crop is None:
+                placed[frame.key] = ResolvedCrop(
+                    key=frame.key,
+                    crop_rect=place_on_roll(None, True, roll).rect,
+                    correction_angle=template.correction_angle,
+                    confidence=min(0.55, template.confidence * 0.72),
+                    calibrated=True,
+                    uncertain=True,
+                    from_roll=True,
+                )
+                continue
+            rect, from_roll, flagged = place_on_roll(crop.crop_rect, crop.uncertain, roll)
+            uncertain = flagged or (crop.uncertain and frame.key in recentred)
+            if from_roll or uncertain != crop.uncertain:
+                placed[frame.key] = replace(
+                    crop, crop_rect=rect, calibrated=crop.calibrated or from_roll, uncertain=uncertain, from_roll=from_roll
+                )
+    if not placed:
+        return list(results)
+    final = {**by_key, **placed}
+    # Portrait frames lead and the rest follow in frame order, as resolve_roll_crops builds them.
+    portrait = [final[i.key] for i in evidence if i.key in final and i.reason == "unsupported_orientation"]
+    return portrait + [final[i.key] for i in evidence if i.key in final and i.reason != "unsupported_orientation"]
+
+
 def resolve_roll_crops(
     evidence: Sequence[CropEvidence],
     *,
     safety_border: float = _DEFAULT_SAFETY_BORDER,
+    groups: Mapping[str, tuple] | None = None,
+    hand_crops: Sequence[tuple[tuple, tuple[float, float, float, float]]] = (),
 ) -> list[ResolvedCrop]:
-    """Resolve trustworthy and template-supported frames; ambiguous frames abstain."""
+    """Resolve trustworthy and template-supported frames; ambiguous frames abstain, unless the roll is tight.
+
+    *groups* maps a frame's key to its capture roll and setup (logic.roll_setup), and *hand_crops* holds the
+    hand-drawn crops left out of the run as (group, rect); both only feed the roll model (_follow_the_roll)."""
     # A portrait frame's rect and fitted angle describe a different canvas.
     pooled = [item for item in evidence if item.reason != "unsupported_orientation"]
     templates = {
@@ -836,6 +917,8 @@ def resolve_roll_crops(
     results = [crop for item in evidence if item.reason == "unsupported_orientation" for crop in _own_crop(item)]
     if not any(template is not None for template in templates.values()):
         return results
+    recentred_keys: set[str] = set()
+    held_keys: set[str] = set()
 
     for item in evidence:
         if item.reason == "unsupported_orientation":
@@ -845,6 +928,7 @@ def resolve_roll_crops(
             continue
 
         calibrated = False
+        recentred = False
         # Only a fallback template reaches for the threshold box. Where the roll found real
         # boxes, a weak frame still goes to the edge profile: that reads the roll's geometry,
         # where the threshold box is near enough the whole frame to be no crop at all.
@@ -853,7 +937,7 @@ def resolve_roll_crops(
             roi = item.fallback_roi
 
         if roi is not None:
-            rect, calibrated = _calibrate_detected_rect(item, roi, template)
+            rect, calibrated, recentred = _calibrate_detected_rect(item, roi, template)
             if item.roi is None:
                 calibrated = True
                 confidence = min(0.55, template.confidence * 0.72)
@@ -887,6 +971,10 @@ def resolve_roll_crops(
             rect = _map_rect_between_rotations(rect, item.canvas_shape, angle, target_angle)
             angle = target_angle
             calibrated = True
+            if item.roi is not None and own_measurement:
+                # The turned box grew the rect, so its extent is no measure of the film: the roll's crop neither
+                # learns from it nor resizes it.
+                held_keys.add(item.key)
         angle = float(np.clip(angle, -FINE_ROTATION_LIMIT, FINE_ROTATION_LIMIT))
 
         border = _resolve_border(item.border, template.border, item.bright_border)
@@ -917,4 +1005,6 @@ def resolve_roll_crops(
                 uncertain=confidence < _TRUSTED_CONFIDENCE,
             )
         )
-    return results
+        if recentred:
+            recentred_keys.add(item.key)
+    return _follow_the_roll(evidence, templates, results, recentred_keys, held_keys, groups or {}, hand_crops)

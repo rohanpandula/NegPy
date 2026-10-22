@@ -230,7 +230,7 @@ Choose the part of the picture to keep, by hand or with Auto Crop.
 *   **Mode** (Auto Crop Settings fold): **Image only** crops to the picture. **Film edge** keeps the whole film with its border and holes.
 *   **Crop Offset** and **Rebate Trim** (fold under Mode): move the crop inside (positive) or outside (negative) the found edge, and set how far it cuts into the film border (Image only). 0% stops at the film edge and 100% at the picture edge; above 100% cuts into the picture to remove a white border.
 *   **Square First**: straightens the frame to its film edges before Auto Crop crops it.
-*   **Crop All Frames** (Image only): crops every frame together. Clear frames help unclear ones, and crops you drew stay.
+*   **Crop All Frames** (Image only): crops every frame together. Clear frames help unclear ones, and crops you drew stay and set the size of the others.
 
 Auto Crop needs the scanner light or holder to be the brightest part of the scan. It leaves a frame alone when the picture is as bright as the light, or when the next frame fills a large part of one side. Crop such a frame by hand, or use **Film edge** and trim in.
 

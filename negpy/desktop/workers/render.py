@@ -26,6 +26,7 @@ from negpy.features.lens.models import LensCorrections
 from negpy.services.rendering.lens import flatfield_source, lens_decode_token, metadata_lens_corrections
 from negpy.features.hdr.models import HdrConfig, hdr_active
 from negpy.features.geometry.batch_autocrop import CropEvidence, detect_crop_candidate, resolve_roll_crops
+from negpy.features.geometry.logic import roll_setup
 from negpy.features.process.capture_color import wb_only_cam_xyz
 from negpy.features.process.sensor import apply_sensor_correction, effective_sensor_matrix
 from negpy.features.process.logic import effective_highlight_reconstruction, effective_linear_raw, highlight_reconstruction_bakes_wb
@@ -234,6 +235,8 @@ class BatchAutoCropTask:
     frames: list[BatchAutoCropInput]
     workspace_color_space: str
     generation: int = 0
+    # The hand-drawn crops of frames left out of the run, as (roll_setup, rect): they teach the roll their size.
+    hand_crops: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -249,6 +252,7 @@ class BatchAutoCropResult:
     # Tilt and Swing Square Before Crop set before detection; None leaves the frame's own.
     keystone: Optional[tuple[float, float]] = None
     uncertain: bool = False
+    from_roll: bool = False
 
 
 @dataclass(frozen=True)
@@ -1808,7 +1812,8 @@ class BatchAutoCropWorker(QObject):
                 return
             evidence = [item for item in candidates if item is not None]
             source_by_key = {item.key: task.frames[i] for i, item in enumerate(candidates) if item is not None}
-            resolved = resolve_roll_crops(evidence)
+            groups = {item.key: roll_setup(source_by_key[item.key].config) for item in evidence}
+            resolved = resolve_roll_crops(evidence, groups=groups, hand_crops=task.hand_crops)
             if self._emit_cancelled_if_requested(generation):
                 return
 
@@ -1828,6 +1833,7 @@ class BatchAutoCropWorker(QObject):
                         calibrated=crop.calibrated,
                         keystone=keystone_by_key.get(crop.key),
                         uncertain=crop.uncertain,
+                        from_roll=crop.from_roll,
                     )
                 )
             self._emit_finished_unless_cancelled(generation, results)

@@ -6,7 +6,7 @@ from negpy.desktop.controller import AppController, _autocrop_fingerprint
 from negpy.desktop.session import AppState, DesktopSessionManager
 from negpy.desktop.workers.render import BatchAutoCropResult
 from negpy.domain.models import WorkspaceConfig
-from negpy.features.geometry.logic import autocrop_detection_key
+from negpy.features.geometry.logic import autocrop_detection_key, roll_setup
 from negpy.features.geometry.models import AutocropMode
 from negpy.services.rendering.preview_manager import PreviewManager
 
@@ -94,7 +94,7 @@ class TestBatchAutoCropController:
         assert [frame.file_info["hash"] for frame in self.tasks[0].frames] == ["off", "on"]
         self.controller._on_batch_autocrop_cancelled()
 
-    def _finish_one(self, latest: WorkspaceConfig, started: bool, saved_now) -> None:
+    def _finish_one(self, latest: WorkspaceConfig, started: bool, saved_now, **result) -> None:
         asset = {"name": "b.dng", "path": "/roll/b.dng", "hash": "b"}
         self.controller.state.current_file_hash = "a"
         self.session.config_for_asset.return_value = latest
@@ -105,7 +105,9 @@ class TestBatchAutoCropController:
         self.controller._autocrop_preflight_skipped = 0
         self.controller._autocrop_started_auto = {"b": started}
         fingerprint = _autocrop_fingerprint(latest, self.controller.state.workspace_color_space)
-        self.controller._on_batch_autocrop_finished([BatchAutoCropResult(asset, fingerprint, (0.1, 0.1, 0.9, 0.9), 0.0, 0.9, False)])
+        self.controller._on_batch_autocrop_finished(
+            [BatchAutoCropResult(asset, fingerprint, (0.1, 0.1, 0.9, 0.9), 0.0, 0.9, False, **result)]
+        )
 
     def test_finish_skips_a_frame_whose_auto_crop_changed_mid_run(self) -> None:
         self._finish_one(WorkspaceConfig(), started=True, saved_now=WorkspaceConfig())
@@ -135,6 +137,35 @@ class TestBatchAutoCropController:
         self._finish_one(armed, started=True, saved_now=WorkspaceConfig())
 
         assert self.session.repo.save_file_settings.call_args.args[0] == "b"
+
+    def test_finish_saves_whether_the_roll_placed_the_crop(self) -> None:
+        armed = replace(WorkspaceConfig(), geometry=replace(WorkspaceConfig().geometry, crop_from_auto=True))
+
+        self._finish_one(armed, started=True, saved_now=armed, uncertain=True, from_roll=True)
+        placed = self.session.repo.save_file_settings.call_args.args[1].geometry
+        self._finish_one(armed, started=True, saved_now=armed)
+        measured = self.session.repo.save_file_settings.call_args.args[1].geometry
+
+        assert (placed.crop_uncertain, placed.crop_from_roll) == (True, True)
+        assert (measured.crop_uncertain, measured.crop_from_roll) == (False, False)
+
+    def test_request_hands_the_kept_hand_drawn_crops_to_the_run_with_their_setup(self) -> None:
+        files = [{"name": f"{n}.dng", "path": f"/roll/{n}.dng", "hash": n} for n in ("drawn", "fresh")]
+        self.controller.state.uploaded_files = files
+        self.controller.state.current_file_hash = "fresh"
+        self.controller.state.current_file_path = files[1]["path"]
+        base = WorkspaceConfig()
+        in_roll = replace(base, metadata=replace(base.metadata, capture_roll="R", capture_frame=1))
+        drawn = replace(in_roll, geometry=replace(in_roll.geometry, crop_rect=(0.1, 0.1, 0.9, 0.9), rotation=2))
+        fresh = replace(in_roll, geometry=replace(in_roll.geometry, rotation=2))
+        self.controller.state.config = fresh
+        self.session.config_for_asset.side_effect = lambda asset: {"drawn": drawn, "fresh": fresh}[asset["hash"]]
+
+        self.controller.request_batch_auto_crop()
+
+        assert self.tasks[0].hand_crops == ((roll_setup(drawn), (0.1, 0.1, 0.9, 0.9)),)
+        assert roll_setup(drawn) == roll_setup(fresh) and roll_setup(drawn)[:2] == ("R", 2)
+        self.controller._on_batch_autocrop_cancelled()
 
     def test_request_with_no_frames_says_so(self) -> None:
         self.controller.set_status = MagicMock()

@@ -917,3 +917,157 @@ def test_a_portrait_frames_own_crop_carries_the_single_frame_verdict(monkeypatch
 
     assert portrait.fallback_weak is weak
     assert resolve_roll_crops([portrait])[0].uncertain is weak
+
+
+# --- A tight roll places the frames the template could not -----------------------------------------------------------
+
+
+def _agreeing_roll(count: int = 5) -> list[CropEvidence]:
+    return [_evidence(f"roll-{index}") for index in range(count)]
+
+
+def _edgeless(key: str = "edgeless", **fields) -> CropEvidence:
+    fields.setdefault("vertical_edge_profile", np.zeros(101, dtype=np.float32))
+    return _evidence(key, roi=None, confidence=0.0, supported_sides=frozenset(), geometry_score=0.0, reason="no_consensus", **fields)
+
+
+def test_an_edgeless_frame_on_a_tight_roll_gets_the_roll_crop_instead_of_abstaining() -> None:
+    resolved = _resolved_by_key([*_agreeing_roll(), _edgeless()])
+
+    crop = resolved["edgeless"]
+    assert crop.crop_rect == pytest.approx((0.1, 0.1, 0.9, 0.9))
+    assert crop.uncertain is True and crop.from_roll is True
+    assert crop.correction_angle == pytest.approx(1.0)
+    assert not any(resolved[f"roll-{index}"].from_roll for index in range(5))
+
+
+def test_a_loose_roll_still_abstains_on_an_edgeless_frame() -> None:
+    spread = [_evidence(f"loose-{i}", roi=(100, 900, 100 + 40 * i, 900 - 40 * i)) for i in range(5)]  # widths 0.8, 0.72 ... 0.48
+
+    assert "edgeless" not in _resolved_by_key([*spread, _edgeless()])
+    assert "edgeless" not in _resolved_by_key([*_agreeing_roll(3), _edgeless()])  # too few frames
+
+
+def test_the_abstainers_keep_their_place_in_the_results() -> None:
+    evidence = [*_agreeing_roll(2), _edgeless(), *_agreeing_roll(5)[2:]]
+
+    assert [crop.key for crop in resolve_roll_crops(evidence, safety_border=0.0)] == [item.key for item in evidence]
+
+
+def test_a_confident_frame_of_the_wrong_size_takes_the_roll_size_around_its_own_centre() -> None:
+    wide = _evidence("wide", roi=(50, 950, 60, 960))  # 0.9 wide, rebate taken in; centre 0.01 right of the roll's
+
+    crop = _resolved_by_key([*_agreeing_roll(), wide])["wide"]
+
+    assert crop.crop_rect == pytest.approx((0.11, 0.1, 0.91, 0.9))
+    assert crop.from_roll is True and crop.uncertain is False
+
+
+def test_a_confident_frame_far_from_the_roll_is_placed_by_it_and_flagged() -> None:
+    half = _evidence("half", roi=(100, 900, 0, 400))
+
+    crop = _resolved_by_key([*_agreeing_roll(), half])["half"]
+
+    assert crop.crop_rect == pytest.approx((0.1, 0.1, 0.9, 0.9))
+    assert crop.from_roll is True and crop.uncertain is True
+
+
+def test_a_confident_frame_of_the_rolls_size_is_untouched() -> None:
+    near = _evidence("near", roi=(100, 900, 105, 905))
+
+    crop = _resolved_by_key([*_agreeing_roll(), near])["near"]
+
+    assert crop.crop_rect == pytest.approx((0.105, 0.1, 0.905, 0.9))
+    assert crop.from_roll is False and crop.uncertain is False
+
+
+def test_a_weak_frame_whose_position_came_from_its_own_edges_is_not_flagged_on_a_tight_roll() -> None:
+    profile = np.zeros(101, dtype=np.float32)
+    profile[10] = profile[90] = 1.0
+    from_profile = _edgeless("profile", correction_angle=1.0, vertical_edge_profile=profile)
+    kept_centre = _evidence("kept-centre", roi=(100, 900, 105, 905), confidence=0.4, supported_sides=frozenset({"left"}))
+
+    resolved = _resolved_by_key([*_agreeing_roll(), from_profile, kept_centre])
+
+    assert resolved["profile"].uncertain is False and resolved["profile"].from_roll is True
+    assert resolved["kept-centre"].uncertain is False and resolved["kept-centre"].from_roll is True
+
+
+def test_a_weak_frame_whose_position_came_from_the_template_is_flagged_on_a_tight_roll() -> None:
+    off = _evidence("off", roi=(100, 900, 0, 500), confidence=0.4, supported_sides=frozenset({"left"}))
+
+    crop = _resolved_by_key([*_agreeing_roll(), off])["off"]
+
+    assert crop.crop_rect == pytest.approx((0.1, 0.1, 0.9, 0.9))
+    assert crop.uncertain is True and crop.from_roll is True
+
+
+def test_without_a_tight_roll_the_flags_are_the_templates() -> None:
+    profile = np.zeros(101, dtype=np.float32)
+    profile[10] = profile[90] = 1.0
+    from_profile = _edgeless("profile", correction_angle=1.0, vertical_edge_profile=profile)
+
+    crop = _resolved_by_key([*_agreeing_roll(3), from_profile])["profile"]
+
+    assert crop.uncertain is True and crop.from_roll is False
+
+
+def _drawn(width: float, height: float | None = None) -> tuple[float, float, float, float]:
+    height = width if height is None else height
+    return (0.5 - width / 2, 0.5 - height / 2, 0.5 + width / 2, 0.5 + height / 2)
+
+
+def test_a_hand_drawn_crop_sets_the_size_the_roll_gives_its_frames() -> None:
+    evidence = _agreeing_roll()
+
+    resolved = {c.key: c for c in resolve_roll_crops(evidence, safety_border=0.0, hand_crops=[((), _drawn(0.75))])}
+
+    for index in range(5):
+        crop = resolved[f"roll-{index}"]
+        assert crop.crop_rect == pytest.approx(_drawn(0.75))
+        assert crop.from_roll is True and crop.uncertain is False  # the size changed; the centre is the frame's own
+
+
+def test_an_artistic_hand_drawn_crop_teaches_the_roll_nothing() -> None:
+    panorama = (0.2, 0.3, 0.8, 0.7)
+
+    resolved = resolve_roll_crops(_agreeing_roll(), safety_border=0.0, hand_crops=[((), panorama)])
+
+    assert all(crop.crop_rect == pytest.approx((0.1, 0.1, 0.9, 0.9)) and not crop.from_roll for crop in resolved)
+
+
+def test_a_hand_drawn_crop_of_another_setup_teaches_nothing() -> None:
+    resolved = resolve_roll_crops(_agreeing_roll(), safety_border=0.0, hand_crops=[(("Other", 2), _drawn(0.75))])
+
+    assert all(crop.crop_rect == pytest.approx((0.1, 0.1, 0.9, 0.9)) for crop in resolved)
+
+
+def test_frames_of_different_setups_do_not_share_a_roll() -> None:
+    evidence = [*_agreeing_roll(), _edgeless()]
+    groups = {item.key: ("R", 0) for item in evidence}
+    groups["edgeless"] = ("R", 2)  # another rotation: its own roll has no crops
+
+    assert "edgeless" not in {c.key for c in resolve_roll_crops(evidence, safety_border=0.0, groups=groups)}
+    assert "edgeless" in {c.key for c in resolve_roll_crops(evidence, safety_border=0.0, groups={**groups, "edgeless": ("R", 0)})}
+
+
+def test_each_setup_is_judged_by_its_own_roll_when_the_selection_mixes_them() -> None:
+    upright = [_evidence(f"up-{i}", roi=(60, 860, 100, 900)) for i in range(5)]
+    turned = [_evidence(f"turned-{i}", roi=(140, 940, 100, 900)) for i in range(5)]  # the film sits lower in this setup
+    evidence = [*upright, *turned, _edgeless("edgeless")]
+    groups = {**{e.key: ("R", 0) for e in upright}, **{e.key: ("R", 2) for e in turned}, "edgeless": ("R", 2)}
+
+    resolved = {c.key: c for c in resolve_roll_crops(evidence, safety_border=0.0, groups=groups)}
+
+    assert resolved["edgeless"].crop_rect == pytest.approx((0.1, 0.14, 0.9, 0.94))
+    assert build_roll_template(evidence).top_mad > 0.01  # pooled across setups, the template is not tight
+
+
+def test_the_roll_does_not_place_a_frame_whose_angle_it_overrode() -> None:
+    # The turned box grows to hold the picture, so its extent is no measure of the film: it stays as resolved.
+    divergent = _evidence("divergent", correction_angle=4.0, supported_sides=frozenset({"left"}))
+
+    crop = _resolved_by_key([*_agreeing_roll(), divergent])["divergent"]
+
+    assert crop.from_roll is False
+    assert crop.crop_rect == pytest.approx(_map_rect_between_rotations((0.1, 0.1, 0.9, 0.9), _LANDSCAPE_SHAPE, 4.0, 1.0), abs=6e-4)

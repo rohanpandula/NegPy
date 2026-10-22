@@ -14,6 +14,7 @@ from negpy.desktop.workers.render import (
 )
 from negpy.domain.models import WorkspaceConfig
 from negpy.features.geometry.batch_autocrop import ResolvedCrop
+from negpy.features.geometry.logic import roll_setup
 from negpy.features.rgbscan.models import RgbScanConfig
 
 
@@ -93,7 +94,7 @@ def _stub_detection(monkeypatch) -> None:
         "detect_crop_candidate",
         lambda key, _image, *, target_ratio, rebate_trim=1.0: SimpleNamespace(key=key, target_ratio=target_ratio),
     )
-    monkeypatch.setattr(render_workers, "resolve_roll_crops", lambda _evidence: [])
+    monkeypatch.setattr(render_workers, "resolve_roll_crops", lambda _evidence, **_roll: [])
 
 
 def test_batch_autocrop_decodes_with_render_white_balance(qapp, monkeypatch) -> None:
@@ -185,7 +186,7 @@ def test_batch_autocrop_applies_flatfield_and_crop_free_geometry(qapp, monkeypat
     monkeypatch.setattr(lens_module, "apply_flatfield", _apply_flatfield)
     monkeypatch.setattr(render_workers, "GeometryProcessor", _GeometryProcessor)
     monkeypatch.setattr(render_workers, "detect_crop_candidate", _detect)
-    monkeypatch.setattr(render_workers, "resolve_roll_crops", lambda _evidence: [])
+    monkeypatch.setattr(render_workers, "resolve_roll_crops", lambda _evidence, **_roll: [])
 
     worker.process(_task(_input("frame", config)))
 
@@ -254,7 +255,7 @@ def test_batch_autocrop_per_file_failure_does_not_abort_roll(qapp, monkeypatch) 
         detected.append(key)
         return SimpleNamespace(key=key)
 
-    def _resolve(evidence):
+    def _resolve(evidence, **_roll):
         assert len(evidence) == 1
         return [ResolvedCrop(evidence[0].key, (0.1, 0.2, 0.8, 0.9), 1.25, 0.7, True)]
 
@@ -293,7 +294,7 @@ def test_batch_autocrop_cancellation_after_decode_emits_no_results(qapp, monkeyp
     detect_calls: list[bool] = []
     resolve_calls: list[bool] = []
     monkeypatch.setattr(render_workers, "detect_crop_candidate", lambda *_a, **_k: detect_calls.append(True))
-    monkeypatch.setattr(render_workers, "resolve_roll_crops", lambda _e: resolve_calls.append(True))
+    monkeypatch.setattr(render_workers, "resolve_roll_crops", lambda _e, **_roll: resolve_calls.append(True))
     finished: list[list] = []
     cancelled: list[bool] = []
     worker.finished.connect(finished.append)
@@ -333,7 +334,7 @@ def test_batch_autocrop_honors_cancel_during_final_resolution(qapp, monkeypatch)
         lambda key, _image, *, target_ratio, rebate_trim=1.0: SimpleNamespace(key=key),
     )
 
-    def _resolve(evidence):
+    def _resolve(evidence, **_roll):
         worker.cancel(77)
         return [ResolvedCrop(evidence[0].key, (0.1, 0.1, 0.9, 0.9), 0.0, 0.8, False)]
 
@@ -361,7 +362,7 @@ def test_batch_autocrop_propagates_resolved_payload_to_source_frames(qapp, monke
         lambda key, _image, *, target_ratio, rebate_trim=1.0: SimpleNamespace(key=key),
     )
 
-    def _resolve(evidence):
+    def _resolve(evidence, **_roll):
         return [
             ResolvedCrop(evidence[1].key, (0.2, 0.3, 0.7, 0.8), -0.75, 0.82, True),
             ResolvedCrop(evidence[0].key, (0.1, 0.15, 0.9, 0.95), 1.5, 0.91, False),
@@ -380,10 +381,39 @@ def test_batch_autocrop_propagates_resolved_payload_to_source_frames(qapp, monke
     ]
 
 
+def test_batch_autocrop_gives_the_resolver_each_frames_roll_setup_and_the_kept_hand_drawn_crops(qapp, monkeypatch) -> None:
+    base = WorkspaceConfig()
+    in_roll = replace(base, metadata=replace(base.metadata, capture_roll="R", capture_frame=1))
+    frame = _input("frame", in_roll)
+    hand_crops = ((roll_setup(in_roll), (0.1, 0.1, 0.9, 0.9)),)
+    worker = BatchAutoCropWorker(_PreviewService())
+    seen: dict = {}
+
+    def _resolve(evidence, **roll):
+        seen.update(roll)
+        return [ResolvedCrop(evidence[0].key, (0.1, 0.1, 0.9, 0.9), 0.0, 0.8, True, False, True)]
+
+    monkeypatch.setattr(
+        render_workers,
+        "detect_crop_candidate",
+        lambda key, _image, *, target_ratio, rebate_trim=1.0: SimpleNamespace(key=key),
+    )
+    monkeypatch.setattr(render_workers, "resolve_roll_crops", _resolve)
+    finished: list[list[BatchAutoCropResult]] = []
+    worker.finished.connect(finished.append)
+
+    worker.process(replace(_task(frame), hand_crops=hand_crops))
+
+    assert seen == {"groups": {"0:hash-frame": roll_setup(in_roll)}, "hand_crops": hand_crops}
+    assert finished[0][0].from_roll is True
+
+
 def test_batch_autocrop_resolve_failure_emits_error_not_finished(qapp, monkeypatch) -> None:
     _stub_detection(monkeypatch)
     worker = BatchAutoCropWorker(_PreviewService())
-    monkeypatch.setattr(render_workers, "resolve_roll_crops", lambda _evidence: (_ for _ in ()).throw(RuntimeError("resolve failed")))
+    monkeypatch.setattr(
+        render_workers, "resolve_roll_crops", lambda _evidence, **_roll: (_ for _ in ()).throw(RuntimeError("resolve failed"))
+    )
     finished: list[list] = []
     errors: list[str] = []
     worker.finished.connect(finished.append)
