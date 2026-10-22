@@ -3,12 +3,12 @@
 ## State
 
 - Repo `/Users/rohan/Projects/negpy`, branch `lento-dock`.
-- Head `d778f8d0`; merge `9da21b28` brings `origin/main` through `7d683daa`.
+- Head `6fa1d317`; merge `9da21b28` brings `origin/main` through `7d683daa`.
 - Working tree clean at handoff. App running as PID 82355, log
   `/tmp/negpy_dock_autoroll34.log`.
-- Full suite: rerun was in flight when the handoff was requested. Last complete
-  targeted runs: capture worker 46, Scanlight sidebar 192, Dock 7, i18n 42, all
-  passing; `ruff check .` clean. **Confirm the full suite result before merging.**
+- Full suite running as job `bash-9b52a5536e6047ca` at handoff. Targeted runs
+  all pass: capture worker 46, Scanlight sidebar 192, Dock 7, i18n/help 139;
+  `ruff check .` clean. **Collect that job before merging.**
 
 ## What is done and physically verified
 
@@ -31,7 +31,7 @@
 
 ## Immediate next steps
 
-1. Get the full-suite result for job `bash-92968cda351344b8` (or rerun
+1. Get the full-suite result for job `bash-9b52a5536e6047ca` (or rerun
    `uv run pytest -q`); fix anything it reports before merging.
 2. Restart once so the live crop guide build is loaded, then check the crop
    toggle on real live view: outline should track the moving frame during a roll
