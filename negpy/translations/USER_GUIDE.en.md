@@ -776,15 +776,6 @@ NegPy keeps macOS and Windows awake while it scans. On Linux, turn off automatic
 
 Scans with a USB camera in **PC Remote** mode. A NegPy Scanlight adds light control; CAMERA_SCANNING.md covers setup.
 
-*   **Camera** / **Light**: connection status. Amber means the light is warm; Linux needs `dialout`.
-*   **Live View**: click to focus with the **Focus meter** at peak. Set exposure here or on the camera.
-*   **Histogram**, **Zebras**: clipping view in the chosen colors.
-*   **Meter**: sets shutter below clipping.
-*   **Scan** shoots and imports; **Retake** repeats. In Live View, `Space`/`S` and `R` work.
-*   **Capture Delay** lets a shaky table settle.
-*   **Auto-align** centers each frame horizontally; the crosshair does it once.
-*   **Keep Light On** leaves the light lit for framing.
-
 With a **Lento Dock**, press **Insert** and use the frame controls. Keep firmware autoalign off.
 
 *   **Frame**, **Prev**, **Next**, **Jump** move the strip.
@@ -801,21 +792,19 @@ With a **Lento Dock**, press **Insert** and use the frame controls. Keep firmwar
 *   **Clear tail** runs the tail out; turn it off to leave it in the gate.
 *   **Base meter** (target) sets a safe exposure from the clear film base.
 *   **Sliders** (diagnostics) covers speeds, sleep, work light, fixed pitch, frame capacity and firmware.
-*   **Fixed pitch** moves an exact spacing for cut strips or mounted slides; leave it off for a full roll.
 *   The **planner** shows how many frames remain and warns before a run asks for more.
 *   **Firmware update** warns before flashing and reconnects the Dock afterwards.
 *   **Camera** / **Light**: the connection status. The light turns amber when it runs warm. On Linux, the Scanlight needs your user in the `dialout` group.
-*   **Live View**: a live picture from the camera. Click to place the focus magnifier, and focus until the **Focus meter** reads **at peak**. Set ISO, shutter and aperture here or on the camera. When it closes, the Scanlight goes back to how it was before.
+*   **Live View** frames and focuses; a click aims the magnifier, a double-click re-centres.
 *   **Histogram** and **Zebras**: the frame's histogram, and stripes on parts that are about to clip, in the clipping colors that Color vision sets.
 *   **Meter**: sets the shutter so the brightest part that must not clip (a negative's clear film, a slide's highlights) lands just under clipping.
-*   **Scan** shoots the next frame and imports it; **Retake** (the redo arrow) shoots the last frame again. In the Live View window, `Space` or `S` scans and `R` retakes. With a Scanlight, **R**, **G**, **B** and **IR** pick which exposures Retake repeats.
-*   **Capture Delay**: waits before the first exposure, so a shaky table can settle.
-*   **Keep Light On** (the bulb): keeps the Scanlight lit after each scan, so you can frame the next shot.
+*   **Scan** captures; **Pause** stops the transport, **Align** centres by CV, **Retake** redoes the frame.
 
 <!-- panel:scan_light -->
-### Preset
+### Light
 
 Shown while a Scanlight or Lento Dock is connected. The LED levels, the camera exposure and the infrared row sit on a rail under the preset dropdown: they are the preset's values. Channel Delay, below the rail, is a setting of the rig.
+
 
 *   **Preset**: the light and exposure for each scan. **+** adds one in three ways:
     *   **Built-in Presets**: ready to use, with no calibration: **White Light**, **White Light + IR**, **Trichrome** and **Trichrome + IR**. They use the camera's exposure, which the meter sets. White Light needs a Scanlight with a white LED (v4, Big Scanlight).
