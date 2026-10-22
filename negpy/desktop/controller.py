@@ -272,11 +272,18 @@ class _PendingCaptureImport:
     crop_ratio: str = ""
     linear_raw: Optional[bool] = None  # the rig's decode for this frame; None leaves the sticky default
     paper_profile: Optional[str] = None  # the light's print stock, applied under the Setup card's guard
+    view_turns: int = 0  # the live view's clockwise quarter turns when the frame was shot
+    view_mirror: bool = False  # the live view's left-right mirror when the frame was shot
 
 
 def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport) -> WorkspaceConfig:
     if pending.process_mode is not None:
         config = with_process_mode(config, pending.process_mode)
+    if pending.view_turns or pending.view_mirror:
+        # The scan starts the way the live view showed it, before auto crop reads the frame.
+        # The view turns clockwise and np.rot90 turns counterclockwise, hence 4 - turns.
+        geometry = replace(config.geometry, rotation=(4 - pending.view_turns) % 4, flip_horizontal=pending.view_mirror)
+        config = replace(config, geometry=geometry)
     if pending.crop_ratio:
         config = with_auto_crop(
             replace(
@@ -6976,6 +6983,14 @@ class AppController(QObject):
                 capture_frame=capture_frame,
                 crop_ratio=crop_ratio,
                 **_rig_fields("white"),
+            )
+        key = _capture_import_key(main[0])
+        pending = self._pending_capture_imports.get(key)
+        if pending is not None:
+            turns = self.session.repo.get_global_setting("live_view_rotation", 0)
+            mirror = self.session.repo.get_global_setting("live_view_mirror", False)
+            self._pending_capture_imports[key] = replace(
+                pending, view_turns=turns % 4 if isinstance(turns, int) else 0, view_mirror=mirror is True
             )
         # The capture shot these three exposures for one frame, in red/green/blue order
         # (CaptureResult.paths), so hand discovery the triplet instead of asking it to

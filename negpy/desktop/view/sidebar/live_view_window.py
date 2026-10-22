@@ -156,9 +156,9 @@ class LiveViewWindow(QDialog):
         layout.addLayout(bar)
 
         view_bar = QHBoxLayout()
-        self.rotate_btn = labeled_action("fa5s.redo", tr("Rotate"), tr("Rotate the preview 90° clockwise; captured files are unchanged"))
+        self.rotate_btn = labeled_action("fa5s.redo", tr("Rotate"), tr("Rotate the preview 90° clockwise; new scans start turned the same way"))
         self.mirror_btn = labeled_action(
-            "fa5s.arrows-alt-h", tr("Mirror"), tr("Mirror the preview horizontally; captured files are unchanged")
+            "fa5s.arrows-alt-h", tr("Mirror"), tr("Mirror the preview horizontally; new scans start mirrored the same way")
         )
         self.mirror_btn.setCheckable(True)
         self.reset_view_btn = labeled_action("fa5s.undo", tr("Reset view"), tr("Reset preview rotation and mirroring"))
