@@ -17,6 +17,7 @@ from typing import Callable
 from negpy.infrastructure.capture.base import Camera, LightSource
 from negpy.kernel.system.logging import get_logger
 from negpy.services.capture.calibration import (
+    SHUTTER_CANDIDATES,
     REFERENCE_LEVELS,
     REFERENCE_SHUTTER,
     TARGET_FRACTION,
@@ -88,6 +89,14 @@ def supports_single_capture(light: LightSource, camera: Camera) -> bool:
     return callable(getattr(light, "set_color", None)) and callable(getattr(camera, "capture", None))
 
 
+def _position(light: object) -> float | None:
+    value = getattr(light, "position_mm", None)
+    try:
+        return float(value() if callable(value) else value)
+    except (TypeError, ValueError):
+        return None
+
+
 class DockBaseMeter:
     """Meters the base on the Dock and returns the corrected RGB LED levels."""
 
@@ -102,6 +111,7 @@ class DockBaseMeter:
         current_shutter: str = REFERENCE_SHUTTER,
         roi: Roi = DEFAULT_ROI,
         target_fraction: float = TARGET_FRACTION,
+        candidates: tuple[str, ...] = (),
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -113,6 +123,7 @@ class DockBaseMeter:
         self._current_shutter = current_shutter
         self._roi = roi
         self._target_fraction = target_fraction
+        self._candidates = tuple(candidates)
         self._sleep = sleep
         self._clock = clock
 
@@ -129,12 +140,15 @@ class DockBaseMeter:
         """Continuous exposure with the panel on, ready for repeated probes."""
         self._light.set_color(*self._current_levels)
         _send(self._light, "EXPMODE CONT")
-        _send(self._light, "CONT 1 1000")
+        # `CONT 1 1000` also parks the carriage at a fixed continuous position and
+        # would yank the centred rebate out of the gate. `CONTHOLD` keeps the panel
+        # driven where it already is.
+        _send(self._light, "CONTHOLD 1")
 
     def _dark_panel(self) -> None:
         """Always the last thing a run does, including after a cancel or a failure."""
         try:
-            _send(self._light, "CONT 0 0")
+            _send(self._light, "CONTHOLD 0")
         except Exception:  # a dead panel must not mask the run's own outcome
             logger.warning("dock meter: could not blank the panel", exc_info=True)
 
@@ -145,6 +159,8 @@ class DockBaseMeter:
             raise DockMeterBusy("the Dock is moving; wait for it to settle before metering the base")
 
         started = self._clock()
+        start_mm = _position(self._light)
+        logger.info("dock meter start: position=%s mm", start_mm)
         attempts = 2  # one transient CaptureError is retried
         try:
             for attempt in range(1, attempts + 1):
@@ -156,6 +172,7 @@ class DockBaseMeter:
                         start_levels=self._current_levels,
                         start_shutter=self._current_shutter,
                         target_fraction=self._target_fraction,
+                        candidates=self._candidates or SHUTTER_CANDIDATES,
                         progress=progress,
                         cancel=cancel,
                         single_capture=supports_single_capture(self._light, self._camera),
@@ -178,4 +195,9 @@ class DockBaseMeter:
                 )
             raise AssertionError("unreachable")  # pragma: no cover - the loop always returns or raises
         finally:
+            logger.info(
+                "dock meter end: position=%s mm (moved %s mm)",
+                _position(self._light),
+                None if start_mm is None or _position(self._light) is None else round(float(_position(self._light)) - float(start_mm), 2),
+            )
             self._dark_panel()

@@ -6937,6 +6937,9 @@ class AppController(QObject):
         # have kept: a blank or untextured frame gives the content test nothing to match.
         triplet = {main[0]: [main[1], main[2]]} if rgb and not white and len(main) == 3 else None
         self._discover_scanned(list(paths), main[0], as_roll, triplet)
+        # Crop to the film frame after the scan has loaded; uncovered rebate looks like a
+        # bad photo and pollutes the histogram.
+        QTimer.singleShot(1500, self.apply_auto_crop)
 
     def effective_output_icc(self) -> Optional[str]:
         """Profile the *export* converts to and tags with: a custom override, else the

@@ -302,8 +302,12 @@ class GphotoCamera:
         on_preview_died: Optional[Callable[[str], None]] = None,
         on_preview_unusable: Optional[Callable[[str], None]] = None,
         on_magnifier_unusable: Optional[Callable[[str], None]] = None,
+        want_preview: bool = True,
     ) -> None:
         self._gp = gp_module or _gp()
+        # Capture workers only need settings + shutter; a preview failure on the body must
+        # not add seconds to every shot.
+        self._want_preview = want_preview
         self._jpeg_path = jpeg_path or default_jpeg_path()
         self._settings_path = settings_path or default_settings_path()
         # Called from the preview thread when the stream dies after retries, never on a normal
@@ -384,6 +388,11 @@ class GphotoCamera:
             camera = self._gp.Camera()
             try:
                 camera.init()
+                # Without a USB timeout a wedged body blocks a setting call forever.
+                try:
+                    self._gp.gp_set_timeout(camera, 5000)
+                except Exception:  # noqa: BLE001
+                    pass
                 break
             except self._gp.GPhoto2Error as exc:
                 if getattr(exc, "code", None) == -53:
@@ -909,11 +918,18 @@ class GphotoCamera:
         except LiveViewUnsupported:
             pass
 
+    def start_preview(self) -> None:
+        """Start the stream even when the camera was opened in capture-only mode."""
+        self._want_preview = True
+        self.start()
+
     def start(self) -> None:
         self._preview_wanted = True
         if self.is_running():
             return
         self.open()
+        if not self._want_preview:
+            return
         if self._preview_broken:
             # A stream already failed on this body while it kept answering. Restarting it turns
             # one bad preview into a reconnect loop, so refuse until the session is closed. A
@@ -987,6 +1003,16 @@ class GphotoCamera:
 
     def is_running(self) -> bool:
         return self._preview is not None and self._preview.is_alive()
+
+    def reset_preview_state(self) -> None:
+        """Forget preview expectations on a session opened purely for stills.
+
+        `capture()` otherwise tears down and reopens the PTP session because it thinks a
+        preview still owns it. On a meter session that reopen loses the body for a few
+        hundred milliseconds and the first capture fails with -105.
+        """
+        self._preview_wanted = False
+        self._preview_broken = False
 
     def preview_sequence(self) -> int:
         """The number of frames published so far, safe to call from another thread."""

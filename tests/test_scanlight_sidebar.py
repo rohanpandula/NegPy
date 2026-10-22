@@ -159,6 +159,7 @@ def test_meter_base_emits_capture_calibration_progress():
     w = _sidebar()
     w._light_verified = True
     w._meter_base()
+    QApplication.instance().processEvents()
     w.controller.capture_calibration_progress.emit.assert_called_once()
     w.controller.base_meter_requested.emit.assert_called_once()
 
@@ -2213,6 +2214,30 @@ def _finish_scan(w):
     w.set_scanning(True)
     w.controller.set_scanlight_color.reset_mock()
     w._on_finished(["/roll/Roll_Frame004_R.cr3"])
+
+
+def test_autoroll_waits_for_capture_finished_before_next_scan(monkeypatch):
+    w = _sidebar()
+    monkeypatch.setattr(w, "isVisible", lambda: True)
+    w.autoroll_btn.setChecked(True)
+    w.set_scanning(True)
+
+    w._on_dock_scan()
+
+    assert w._autoroll_pending
+    w._on_finished(["/roll/Roll_Frame004_R.cr3"])
+    assert w._autoroll_timer.isActive()
+    w._autoroll_timer.stop()
+    monkeypatch.setattr(w, "_start_capture", MagicMock())
+    w._autoroll_next()
+    w._start_capture.assert_called_once_with(retake=False)
+
+
+def test_autoroll_end_message_respects_clear_tail():
+    w = _sidebar()
+    w.clear_tail_btn.setChecked(False)
+    w._on_dock_event("roll_end", {})
+    assert w.status_strip.message() == "End of roll."
 
 
 def test_scan_without_live_view_leaves_the_light_off_by_default():

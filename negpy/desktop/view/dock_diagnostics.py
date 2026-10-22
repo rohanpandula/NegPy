@@ -298,7 +298,13 @@ class DockDiagnosticsDialog(QDialog):
         self.plan_apply_btn = QPushButton(tr("Send plan"))
         self.plan_apply_btn.setToolTip(tr("Ask the dock to move by this window."))
         self.plan_apply_btn.clicked.connect(self._apply_plan)
-        layout.addWidget(self.plan_apply_btn)
+        self.plan_back_btn = QPushButton(tr("Rewind"))
+        self.plan_back_btn.setToolTip(tr("Move back by the same distance."))
+        self.plan_back_btn.clicked.connect(self._rewind_plan)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.plan_apply_btn)
+        buttons.addWidget(self.plan_back_btn)
+        layout.addLayout(buttons)
         layout.addStretch(1)
         self._update_plan_warning()
         return page
@@ -411,7 +417,16 @@ class DockDiagnosticsDialog(QDialog):
         self._request("fw_start", {"version": self._latest_fw})
 
     def _apply_plan(self) -> None:
-        self._request("plan", {"frames": self.plan_frames.value(), "pitch_mm": self.plan_pitch.value()})
+        self._request(
+            "plan",
+            {"frames": self.plan_frames.value(), "pitch_mm": self.plan_pitch.value(), "direction": 1},
+        )
+
+    def _rewind_plan(self) -> None:
+        self._request(
+            "plan",
+            {"frames": self.plan_frames.value(), "pitch_mm": self.plan_pitch.value(), "direction": -1},
+        )
 
     # -- results --------------------------------------------------------------
 
@@ -519,6 +534,10 @@ class DockDiagnosticsDialog(QDialog):
         if isinstance(capacity, (int, float)):
             self._capacity_mm = float(capacity)
             self.capacity_label.setText(tr("{mm:.0f} mm", mm=self._capacity_mm))
+        moved = data.get("moved_mm")
+        if isinstance(moved, (int, float)) and moved:
+            self.plan_warning.setText(tr("Moved {mm:.0f} mm.", mm=abs(float(moved))))
+            return
         need = data.get("need_mm")
         if isinstance(need, (int, float)):
             self.plan_warning.setText(tr("This plan needs {mm:.0f} mm of travel.", mm=float(need)))

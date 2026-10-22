@@ -11,7 +11,7 @@ from typing import Optional
 
 import numpy as np
 import qtawesome as qta
-from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QRectF, QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCursor, QKeySequence
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
@@ -152,8 +152,10 @@ class LiveViewWindow(QDialog):
         # Exposure readouts of the preview frame.
         self.histogram_btn = tool_toggle("fa5s.chart-area", "", tr("Show the frame's R, G and B histogram under the image"))
         self.zebra_btn = tool_toggle("fa5s.grip-lines", "", tr("Hatch the clipped pixels in the Clipping Overlay colors"))
+        self.crop_btn = tool_toggle("fa5s.crop-alt", "", tr("Outline what Auto Crop would keep; the shaded rebate is discarded"))
         bar.addWidget(self.histogram_btn)
         bar.addWidget(self.zebra_btn)
+        bar.addWidget(self.crop_btn)
         layout.addLayout(bar)
 
         self.image = RoiImageLabel()
@@ -167,12 +169,17 @@ class LiveViewWindow(QDialog):
         self.histogram.setFixedHeight(2 * default_button_height())
         layout.addWidget(self.histogram)
         self._repo = repo
-        for btn, key in ((self.histogram_btn, "live_view_histogram"), (self.zebra_btn, "live_view_zebra")):
+        for btn, key in (
+            (self.histogram_btn, "live_view_histogram"),
+            (self.zebra_btn, "live_view_zebra"),
+            (self.crop_btn, "live_view_crop_guide"),
+        ):
             btn.setChecked(bool(repo.get_global_setting(key, False)) if repo is not None else False)
             btn.toggled.connect(lambda on, key=key: self._remember(key, on))
         self.histogram.setVisible(self.histogram_btn.isChecked())
         self.histogram_btn.toggled.connect(self.histogram.setVisible)
         self.zebra_btn.toggled.connect(self._on_zebra_toggled)
+        self.crop_btn.toggled.connect(lambda on: None if on else self.image.set_crop_guide(None))
 
         self.focus_label = hint_label("")
         self.focus_label.setToolTip(
@@ -351,6 +358,10 @@ class LiveViewWindow(QDialog):
         if color:
             self.progress.setStyleSheet(f"QProgressBar::chunk {{ background-color: {color}; }}")
             self.progress.setFormat(tr("Capturing {letter}… %p%", letter=letter))
+
+    def set_crop_guide(self, rect: QRectF | None) -> None:
+        if self.crop_btn.isChecked():
+            self.image.set_crop_guide(rect)
 
     def flash_captured(self, frame: str) -> None:
         """Fill the bar green with a checkmark for a beat, then hide it — the 'frame is

@@ -51,7 +51,7 @@ class ScanlightSettings:
     port: str = ""  # Scanlight serial port ("" = autodetect); the camera needs no address
     keep_light_on: bool = False  # re-light the framing light after each scan without Live View
     autoalign: bool = True  # CV-centre the frame horizontally before each scan
-    autoroll: bool = False  # scan each frame as the Dock reports its border
+    autoroll: bool = False  # scan each frame after one verified pitch
     firmware_sync: bool = False  # let the Dock clock the RGB sequence
     clear_on_roll_end: bool = True  # run the tail out at the roll end
     capture_delay_s: float = 0.0  # seconds Scan and Retake hold the first exposure

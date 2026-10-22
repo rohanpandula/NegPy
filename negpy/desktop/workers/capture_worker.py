@@ -10,6 +10,7 @@ import math
 import os
 from functools import partial
 import threading
+import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -70,9 +71,9 @@ class CaptureRequest:
     infrared: bool = False  # end the frame with an infrared exposure at shutter_ir
     capture_delay_s: float = 0.0  # seconds to hold the first exposure; Stop ends the wait
     autoalign: bool = True  # CV-centre the frame before the first exposure
-    autoroll: bool = False  # scan each frame when the Dock reports its border
+    autoroll: bool = False  # scan each frame after one verified pitch
     firmware_sync: bool = False  # let the Dock clock RGB exposures (experimental)
-    clear_on_roll_end: bool = True  # run the tail out when the Dock reports the roll end
+    clear_on_roll_end: bool = True  # run the tail out at the roll end
 
 
 @dataclass(frozen=True)
@@ -191,6 +192,7 @@ class CaptureWorker(QObject):
         super().__init__()
         self._light: Optional[object] = None
         self._light_port = ""
+        self._align_unsupported = False
         self._paused = threading.Event()
         self._roll_frames = 0
         self._clear_on_roll_end = True
@@ -233,7 +235,34 @@ class CaptureWorker(QObject):
             )
         if not self._camera.is_open():
             try:
-                self._camera.open()
+                # A preview session that was just stopped can take a moment to tear its
+                # process down. Retry the claim instead of failing the meter on the first
+                # refusal while our own preview still owns the interface.
+                deadline = time.monotonic() + 8.0
+                killed_daemon = False
+                while True:
+                    try:
+                        self._camera.open()
+                        break
+                    except CameraClaimedError:
+                        try:
+                            self._camera.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if not killed_daemon:
+                            # Stopping the preview hands the body straight back to
+                            # macOS's PTP daemon, which then beats the retry. It is
+                            # respawned on demand, so killing it is safe.
+                            killed_daemon = True
+                            subprocess.run(
+                                ["pkill", "-9", "ptpcamerad"],
+                                check=False,
+                                capture_output=True,
+                            )
+                        if time.monotonic() >= deadline:
+                            raise
+                        self.status.emit(tr("Waiting for the camera to be released…"))
+                        time.sleep(0.3)
             except CameraClaimedError:
                 # Another program holds the USB claim (on macOS usually the system's own camera
                 # daemon, which needs no visible window). Flip the dot on the False-to-True
@@ -288,6 +317,7 @@ class CaptureWorker(QObject):
             except Exception:
                 logger.exception("error closing previous Scanlight connection")
             self._light = None
+        self._align_unsupported = False
         self._light = open_light(port or None)
         self._light_port = port
         if hasattr(self._light, "set_event_callback"):
@@ -315,33 +345,12 @@ class CaptureWorker(QObject):
         self.dock_event.emit(event.kind, event.fields)
 
     def _end_roll(self, frames: int = 0) -> None:
+        if self._roll_ended.is_set():
+            return
         self._roll_frames = frames
         self._roll_ended.set()
         if self._clear_on_roll_end and self._light is not None:
             threading.Thread(target=self._clear_tail, name="dock-clear", daemon=True).start()
-
-    def _find_next_border(self, light) -> None:
-        """After an advance, start the next frame on its border or after a short fallback."""
-        try:
-            while self._busy.is_set() and not self._cancel.is_set():
-                time.sleep(0.1)
-            if self._roll_ended.is_set():
-                return
-            need = light.window_fill_mm() if hasattr(light, "window_fill_mm") else None
-            pitch = float(getattr(light, "pitch_mm", 0) or 0)
-            if need is not None and pitch and need < pitch:
-                self.status.emit(tr("Only {mm} mm of film remains; ending the roll.", mm=need))
-                self._end_roll()
-                self.dock_event.emit("roll_end", {"frames": "0"})
-                return
-            self.status.emit(tr("Auto Roll: waiting for the next border."))
-            light.next_dock_event("border", 2.5)
-            if self._roll_ended.is_set() or self._cancel.is_set():
-                return
-            self.scan_requested.emit()
-        except Exception as e:
-            logger.warning("auto roll wait failed: %s", e)
-            self.status.emit(tr("Auto Roll could not reach the next border: {e}", e=e))
 
     def _clear_tail(self) -> None:
         try:
@@ -408,9 +417,29 @@ class CaptureWorker(QObject):
                 data = payload if isinstance(payload, dict) else {}
                 need = parse_winfill(light.window_fill_reply())
                 plan = planned_frames(data.get("pitch_mm"), data.get("frames"), need)
+                pitch = float(data.get("pitch_mm") or 0)
+                # WINFILL is unavailable while the roll has no established window;
+                # the Dock clamps at the end, so honour the request rather than
+                # silently doing nothing when capacity is unknown.
+                frames_to_move = plan.will_scan if need is not None else plan.requested
+                direction = -1 if data.get("direction", 1) < 0 else 1
+                moved = frames_to_move * pitch * direction
+                if moved:
+                    before = getattr(light, "position_mm", None)
+                    started_mm = float(before() if callable(before) else before or 0.0)
+                    logger.info("window plan: moving %.1f mm from %.2f mm", moved, started_mm)
+                    light.move_mm(moved)
+                    after = getattr(light, "position_mm", None)
+                    ended_mm = float(after() if callable(after) else after or 0.0)
+                    logger.info(
+                        "window plan: stopped at %.2f mm (delta %.2f mm)",
+                        ended_mm,
+                        ended_mm - started_mm,
+                    )
                 self.dock_admin_result.emit(
                     action,
                     {
+                        "moved_mm": moved,
                         "need_mm": need,
                         "capacity_mm": need,
                         "frames": plan.capacity,
@@ -443,6 +472,14 @@ class CaptureWorker(QObject):
             light = self._ensure_light(port)
             self.status.emit(tr("Connecting to camera…"))
             camera = self._acquire_camera()
+            # Stop the preview thread and drop the live-view PTP session. A body left in
+            # live view refuses stills, and simply reusing the preview session makes
+            # `capture()` close and reopen without the daemon retry that lives in
+            # `_acquire_camera`.
+            camera.stop()
+            camera.close()
+            camera = self._acquire_camera()
+            camera.reset_preview_state()
             data = payload if isinstance(payload, dict) else {}
             with tempfile.TemporaryDirectory(prefix="negpy-meter-") as scratch_dir:
                 meter = DockBaseMeter(
@@ -452,6 +489,7 @@ class CaptureWorker(QObject):
                     os.path.join(scratch_dir, "capture.raw"),
                     current_levels=tuple(data.get("levels", (100, 100, 100))),
                     current_shutter=str(data.get("shutter", "1/60")),
+                    candidates=tuple(data.get("shutter_candidates") or ()),
                     target_fraction=float(data.get("target", 0.9)),
                 )
                 result = meter.meter(cancel=self._cancel, progress=self.calibration_progress.emit)
@@ -572,8 +610,23 @@ class CaptureWorker(QObject):
     def _align_frame(self, light, levels: tuple[int, int, int]) -> bool:
         """Centre the frame horizontally from live-view edges, self-calibrating the nudge sign."""
         camera = self._acquire_camera()
+        if self._align_unsupported:
+            self.status.emit(tr("Align: live view is not supported on this body."))
+            return False
         if not camera.is_running():
-            camera.start()
+            try:
+                camera.start()
+            except LiveViewUnsupported as exc:
+                # Reopening from a failed live-view attempt otherwise leaves the PTP
+                # session half-closed and the first capture dies with a claim error.
+                self._align_unsupported = True
+                logger.warning("frame auto-align disabled: %s", exc)
+                try:
+                    camera.stop()
+                    camera.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return False
             deadline = time.monotonic() + 1.5
             while not camera.is_running() and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -651,12 +704,37 @@ class CaptureWorker(QObject):
         light = light or self._light
         if req.is_retake or light is None:
             return
+        logger.info("advance transport retake=%s autoroll=%s light=%r", req.is_retake, req.autoroll, type(light).__name__)
         advance = getattr(light, "advance", None)
         if advance is None:
             return
         self.status.emit(tr("Advancing film…"))
         try:
+            if req.autoroll:
+                before = light.position_mm()
+                pitch = light.pitch_mm
             advance()
+            if req.autoroll:
+                after = light.position_mm()
+                logger.info("auto roll advance: %.2f mm -> %.2f mm (pitch %.2f mm)", before, after, pitch)
+                if abs(after - before - pitch) > 3:
+                    self.status.emit(tr("Searching for the next frame border…"))
+                    light.find_next_border()
+                if self._roll_ended.is_set() or self._cancel.is_set():
+                    return
+                need = light.window_fill_mm()
+                logger.info("auto roll window fill: %r mm", need)
+                # WINFILL is the remaining travel inside the window, so at a frame
+                # centre it is roughly half a pitch. Only a genuinely empty window
+                # (or an unreadable one) ends the roll.
+                # An unreadable WINFILL is common right after a move; only a real
+                # empty-window reading ends the roll.
+                if need is not None and need <= 2:
+                    self._end_roll()
+                    self.dock_event.emit("roll_end", {})
+                    return
+                logger.info("requesting the next Auto Roll frame")
+                self.scan_requested.emit()
         except Exception as e:
             # A failed advance must not discard RAW files that already landed.
             self.status.emit(tr("Film advance failed: {error}", error=str(e)))
@@ -666,6 +744,7 @@ class CaptureWorker(QObject):
         _t0 = time.perf_counter()
         self._busy.set()
         self._roll_ended.clear()
+        self._clear_on_roll_end = req.clear_on_roll_end
         try:
             if not self._holds_camera():
                 self.status.emit(tr("Connecting to camera…"))
@@ -815,8 +894,6 @@ class CaptureWorker(QObject):
             )
 
             self._advance_transport(req, light)
-            if req.autoroll:
-                threading.Thread(target=self._find_next_border, args=(light,), daemon=True).start()
             self.finished.emit(_with_ir(result.paths))
         except Exception as e:
             self._cleanup_partial_frame(req)  # keep the folder a clean multiple of 3 for NegPy's grouper
@@ -1005,7 +1082,7 @@ class CaptureWorker(QObject):
     def start_live_view(self, req: LiveViewRequest) -> None:
         try:
             camera = self._acquire_camera()
-            camera.start()  # a no-op when the preview thread is already up
+            camera.start_preview()  # capture-only sessions must enable the stream
             self.live_view_started.emit(camera.jpeg_path)
         except LiveViewUnsupported as e:
             # Not a failure: the body scans fine, it only has no preview to show. Reported on

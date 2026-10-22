@@ -135,7 +135,10 @@ def test_plan_warns_and_emits(dialog, controller):
     assert "300 mm" in dialog.plan_warning.text()
 
     dialog.plan_apply_btn.click()
-    assert controller.requests == [("plan", {"frames": 10, "pitch_mm": 60.0})]
+    assert controller.requests == [("plan", {"frames": 10, "pitch_mm": 60.0, "direction": 1})]
+
+    dialog.plan_back_btn.click()
+    assert controller.requests[-1] == ("plan", {"frames": 10, "pitch_mm": 60.0, "direction": -1})
 
 
 def test_firmware_check_and_update(dialog, controller, monkeypatch):

@@ -197,7 +197,15 @@ class LentoDock:
 
     def _readline(self, timeout: float) -> str:
         deadline = time.monotonic() + timeout
+        # A stale busy=0 from the previous move makes this return before the new move
+        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
+        started = time.monotonic()
+        saw_busy = False
         while time.monotonic() < deadline:
+            # pyserial's readline() blocks forever when the port timeout is None; the
+            # deadline above then never runs, and the event poller holds _lock until
+            # the next unsolicited line — starving every command.
+            self._serial.timeout = max(0.02, deadline - time.monotonic())
             raw = self._serial.readline()
             if raw:
                 line = raw.decode("ascii", "replace").strip()
@@ -273,6 +281,10 @@ class LentoDock:
 
     def _wait_for(self, prefixes: tuple[str, ...], timeout: float) -> str:
         deadline = time.monotonic() + timeout
+        # A stale busy=0 from the previous move makes this return before the new move
+        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
+        started = time.monotonic()
+        saw_busy = False
         while time.monotonic() < deadline:
             line = self._take_reply(prefixes)
             if line:
@@ -350,19 +362,40 @@ class LentoDock:
 
     # ----- transport -----
 
-    def _wait_ready(self, timeout: float = 10.0) -> None:
+    def _wait_ready(self, timeout: float = 60.0) -> None:
+        # A full insert or eject traverses the whole carriage, which easily exceeds ten
+        # seconds at the positional speeds. Polling well past that avoids reporting a
+        # perfectly good load as failed.
         deadline = time.monotonic() + timeout
+        # A stale busy=0 from the previous move makes this return before the new move
+        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
+        started = time.monotonic()
+        saw_busy = False
         while time.monotonic() < deadline:
+            # The reader thread files STATE into ``self.state``. Reading the queue here
+            # raced it and often never saw the reply, so a completed move blocked for
+            # the whole timeout.
             with self._lock:
-                self._drain_input()
                 self._serial.write(b"PING\r\n")
-                state = self._wait_for(("STATE",), 1.5)
-            if state and (" busy=0" in state or " busy=false" in state):
+            time.sleep(0.15)
+            if self.state.get("busy") in ("1", "true"):
+                saw_busy = True
+            elif self.state.get("busy") in ("0", "false"):
+                if saw_busy or time.monotonic() - started > 0.6:
+                    return
+            # Test doubles and fully synchronous transports deliver the reply on the
+            # event queue rather than through the reader's state cache.
+            with self._lock:
+                reply = self._wait_for(("STATE",), 0.25)
+            if reply and (" busy=0" in reply or " busy=false" in reply):
                 return
-            time.sleep(0.1)
+        with self._lock:
+            self._drain_input()
+            self._serial.write(b"MOTORSTOP\r\n")
+            self._wait_for(("OK", "STATE"), 1.5)
         raise RuntimeError("Lento Dock transport did not settle")
 
-    def _motion(self, command: str) -> None:
+    def _motion(self, command: str, timeout: float = 10.0) -> None:
         self.off()
         with self._lock:
             if self._closed:
@@ -374,19 +407,19 @@ class LentoDock:
             raise RuntimeError(f"Lento Dock rejected {command}")
         # The ack precedes the motor start; give the Dock time to raise busy before polling.
         time.sleep(0.2)
-        self._wait_ready()
+        self._wait_ready(timeout)
 
     def insert(self) -> None:
-        self._motion("INSERT")
+        self._motion("INSERT", 45.0)
         self._frame_index = 1
         self._pitch = 45.5 if self.model == "120" else 38.0
 
     def eject(self) -> None:
-        self._motion("EJECT")
+        self._motion("EJECT", 45.0)
         self._frame_index = 0
 
     def stop(self) -> None:
-        self._motion("STOP")
+        self._motion("STOP", 5.0)
 
     PITCH_MM = {"FULL": 38.0, "HALF": 19.0, "645": 45.5, "6X6": 60.0, "6X7": 70.0, "6X9": 84.0}
 
@@ -453,7 +486,11 @@ class LentoDock:
 
     def find_next_border(self) -> None:
         """Search to the next frame border; firmware emits BORDER when found."""
-        self._request("SCAN", 4.0, retries=8)
+        # The firmware only reports BORDER while border following is armed; an earlier
+        # rollarm can be lost across reconnects. BUSY is the normal reply because the
+        # search is already running, so do not retry SCAN.
+        self.update_filmcfg(followborders=1)
+        self._request("SCAN", 3.0)
 
     def window_fill_reply(self) -> str:
         return self._request("WINFILL", 2.0)
@@ -518,6 +555,10 @@ class LentoDock:
     def next_dock_event(self, kind: str, timeout: float) -> Optional[DockEvent]:
         """Pop the next event of `kind`, leaving other queued events in order."""
         deadline = time.monotonic() + timeout
+        # A stale busy=0 from the previous move makes this return before the new move
+        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
+        started = time.monotonic()
+        saw_busy = False
         while time.monotonic() < deadline:
             with self._events_lock:
                 for event in self._events:

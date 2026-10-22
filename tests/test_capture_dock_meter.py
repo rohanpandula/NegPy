@@ -119,7 +119,7 @@ def test_puts_the_panel_in_continuous_mode_then_dark(meter):
     meter.meter()
 
     assert meter.light.colors == [(1, 2, 3)]
-    assert meter.light.commands == ["EXPMODE CONT", "CONT 1 1000", "CONT 0 0"]
+    assert meter.light.commands == ["EXPMODE CONT", "CONTHOLD 1", "CONTHOLD 0"]
 
 
 def test_cancel_leaves_the_panel_dark(meter):
@@ -129,7 +129,7 @@ def test_cancel_leaves_the_panel_dark(meter):
     with pytest.raises(RuntimeError, match="cancelled"):
         meter.meter(cancel=cancel)
 
-    assert meter.light.commands[-1] == "CONT 0 0"
+    assert meter.light.commands[-1] == "CONTHOLD 0"
 
 
 def test_cancel_error_while_calibrating_still_blanks(meter):
@@ -145,7 +145,7 @@ def test_cancel_error_while_calibrating_still_blanks(meter):
     with pytest.raises(RuntimeError, match="cancelled"):
         meter.meter(cancel=cancel)
 
-    assert meter.light.commands[-1] == "CONT 0 0"
+    assert meter.light.commands[-1] == "CONTHOLD 0"
 
 
 def test_busy_motion_refuses_without_touching_the_panel(monkeypatch):
@@ -179,7 +179,7 @@ def test_panel_dark_even_when_the_solve_explodes(meter):
     with pytest.raises(ValueError):
         meter.meter()
 
-    assert meter.light.commands[-1] == "CONT 0 0"
+    assert meter.light.commands[-1] == "CONTHOLD 0"
 
 
 def test_retries_once_on_a_transient_capture_error(meter):
@@ -198,7 +198,7 @@ def test_retries_once_on_a_transient_capture_error(meter):
 
     assert result.levels == (40, 80, 120)
     assert len(FakeService.instances) == 2
-    assert meter.light.commands[-1] == "CONT 0 0"
+    assert meter.light.commands[-1] == "CONTHOLD 0"
 
 
 def test_no_retry_when_the_capture_error_coincides_with_cancel(meter):
@@ -214,7 +214,7 @@ def test_no_retry_when_the_capture_error_coincides_with_cancel(meter):
         meter.meter(cancel=threading.Event())
 
     assert len(FakeService.instances) == 1
-    assert meter.light.commands[-1] == "CONT 0 0"
+    assert meter.light.commands[-1] == "CONTHOLD 0"
 
 
 def test_uses_a_supplied_roi(meter):

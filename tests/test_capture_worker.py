@@ -152,12 +152,19 @@ def test_single_capture_emits_one_file_and_no_triplet(tmp_path, monkeypatch):
 
     worker.run_capture(
         CaptureRequest(
-            roll_name="Roll01", frame_number=2, output_folder=str(tmp_path), levels=(200, 180, 255), settle_s=0, single_capture=True
+            roll_name="Roll01",
+            frame_number=2,
+            output_folder=str(tmp_path),
+            levels=(200, 180, 255),
+            settle_s=0,
+            single_capture=True,
+            clear_on_roll_end=False,
         )
     )
 
     assert finished == [[str(tmp_path / "Roll01_Frame002.ARW")]]
     assert light.advance_calls == 1
+    assert not worker._clear_on_roll_end
 
 
 def test_retake_does_not_advance_the_dock(tmp_path, monkeypatch):
@@ -999,6 +1006,7 @@ def test_roll_end_clears_the_tail_once_not_busy(qapp):
     worker._clear_on_roll_end = True
     worker._busy.set()
     worker._on_dock_event(DockEvent("roll_end", "ROLLEND frames=36", {"frames": "36"}))
+    worker._on_dock_event(DockEvent("roll_end", "ROLLEND frames=36", {"frames": "36"}))
     assert light.clears == 0
     worker._busy.clear()
     for _ in range(50):
@@ -1020,23 +1028,33 @@ def test_roll_end_does_not_clear_when_disabled(qapp):
     assert light.clears == 0
 
 
-def test_autoroll_signals_the_next_frame_after_a_border(qapp):
+def test_autoroll_requests_next_scan_without_border_event(qapp, caplog):
     worker = CaptureWorker()
-    worker._light = SimpleNamespace(next_dock_event=lambda kind, timeout: SimpleNamespace(kind="border"))
+    light = SimpleNamespace(position_mm=lambda: light.position, pitch_mm=38.0, position=10.0, corrections=0)
+    light.advance = lambda: setattr(light, "position", light.position + 38.0)
+    light.find_next_border = lambda: setattr(light, "corrections", light.corrections + 1)
+    light.window_fill_mm = lambda: 76
     scans: list[bool] = []
     worker.scan_requested.connect(lambda: scans.append(True))
-    worker._find_next_border(worker._light)
+    with caplog.at_level("INFO"):
+        worker._advance_transport(CaptureRequest("Roll", 1, "", (255, 255, 255), autoroll=True), light)
     assert scans == [True]
+    assert light.position == 48.0
+    assert light.corrections == 0
+    assert "10.00 mm -> 48.00 mm" in caplog.text
 
 
-def test_autoroll_stops_after_roll_end(qapp):
+def test_autoroll_corrects_bad_position_delta_once(qapp):
     worker = CaptureWorker()
-    worker._light = SimpleNamespace(next_dock_event=lambda kind, timeout: None)
-    worker._roll_ended.set()
+    light = SimpleNamespace(position_mm=lambda: light.position, pitch_mm=38.0, position=10.0, corrections=0)
+    light.advance = lambda: setattr(light, "position", light.position + 30.0)
+    light.find_next_border = lambda: setattr(light, "corrections", light.corrections + 1)
+    light.window_fill_mm = lambda: 76
     scans: list[bool] = []
     worker.scan_requested.connect(lambda: scans.append(True))
-    worker._find_next_border(worker._light)
-    assert scans == []
+    worker._advance_transport(CaptureRequest("Roll", 1, "", (255, 255, 255), autoroll=True), light)
+    assert light.corrections == 1
+    assert scans == [True]
 
 
 def test_cancel_stops_the_dock_carriage(qapp):
@@ -1047,14 +1065,21 @@ def test_cancel_stops_the_dock_carriage(qapp):
     assert calls == ["stop"]
 
 
-def test_autoroll_ends_when_less_than_one_pitch_remains(qapp):
+@pytest.mark.parametrize("capacity", [0])
+def test_autoroll_ends_only_on_an_empty_window(qapp, capacity):
     worker = CaptureWorker()
-    worker._light = SimpleNamespace(window_fill_mm=lambda: 12, pitch_mm=38.0, next_dock_event=lambda k, t: None)
+    light = SimpleNamespace(position_mm=lambda: light.position, pitch_mm=38.0, position=0.0)
+    light.advance = lambda: setattr(light, "position", 38.0)
+    light.window_fill_mm = lambda: capacity
+    worker._clear_on_roll_end = False
     events: list[str] = []
+    scans: list[bool] = []
     worker.dock_event.connect(lambda kind, fields: events.append(kind))
-    worker._find_next_border(worker._light)
+    worker.scan_requested.connect(lambda: scans.append(True))
+    worker._advance_transport(CaptureRequest("Roll", 1, "", (255, 255, 255), autoroll=True), light)
     assert worker._roll_ended.is_set()
     assert events == ["roll_end"]
+    assert scans == []
 
 
 def test_dock_admin_applies_speeds_and_plans(qapp):
@@ -1068,15 +1093,17 @@ def test_dock_admin_applies_speeds_and_plans(qapp):
         set_idle_light=lambda v: calls.append(("idle", v)),
         set_fixed_feed=lambda *a: calls.append(("pitch", a)),
         window_fill_reply=lambda: "WIN FILL need=76",
+        move_mm=lambda mm: calls.append(("move", mm)),
     )
     worker._ensure_light = lambda port: fake
     results: list[tuple] = []
     worker.dock_admin_result.connect(lambda action, data: results.append((action, data)))
     worker.dock_admin("speeds", {"jog": 120, "move": 600})
     worker.dock_admin("plan", {"pitch_mm": 38, "frames": 3})
-    assert calls == [("speeds", (120, 600, None))]
+    assert calls == [("speeds", (120, 600, None)), ("move", 76.0)]
     assert results[0][0] == "speeds"
     assert results[1][1]["frames"] == 2
+    assert results[1][1]["moved_mm"] == 76.0
     assert results[1][1]["short_by"] == 1
 
 
@@ -1093,7 +1120,7 @@ def test_meter_base_returns_levels(qapp, monkeypatch):
     monkeypatch.setattr(meter_mod, "DockBaseMeter", FakeMeter)
     worker = CaptureWorker()
     worker._ensure_light = lambda port: SimpleNamespace()
-    worker._acquire_camera = lambda: SimpleNamespace()
+    worker._acquire_camera = lambda: SimpleNamespace(stop=lambda: None, close=lambda: None, reset_preview_state=lambda: None)
     out: list[tuple] = []
     worker.base_metered.connect(lambda *a: out.append(a))
     worker.meter_base("/dev/fake", {"levels": (100, 100, 100), "shutter": "1/60"})

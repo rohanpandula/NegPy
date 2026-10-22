@@ -1,5 +1,7 @@
 """Scanlight RGB-scan capture sidebar.
 
+logger = logging.getLogger(__name__)
+
 Live R/G/B light sliders + per-channel shutter, one-button triplet capture,
 film-stock presets, and a live-view preview for framing/focus. Captured
 exposures land in the hot folder and are handed to NegPy's RGB-Scan mode, which
@@ -9,7 +11,9 @@ aligns + merges + inverts them.
 from negpy.kernel.system.i18n import mark, tr
 
 import json
+import logging
 import os
+import time
 import re
 from dataclasses import asdict, dataclass, fields, replace
 from functools import partial
@@ -17,7 +21,7 @@ from functools import partial
 import cv2
 import numpy as np
 import qtawesome as qta
-from PyQt6.QtCore import QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QRectF, QTimer, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction, QImage, QPixmap, QStandardItemModel
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -62,6 +66,7 @@ from negpy.infrastructure.capture.settings import ScanlightSettings, WhiteCaptur
 from negpy.features.exposure.analysis import output_histogram
 from negpy.services.capture.focus_meter import FocusMeter
 from negpy.services.capture.live_stats import clip_masks
+from negpy.features.geometry.logic import film_and_picture
 from negpy.services.capture.meter import framing_mismatch, ranked_thumb, raw_clip_mask
 from negpy.services.capture.calibration import (
     CLIP_CEILING,
@@ -72,6 +77,8 @@ from negpy.services.capture.calibration import (
 )
 from negpy.services.assets.sensor import SensorProfiles
 from negpy.services.capture.presets import PresetStore, ScanlightPreset, framing_levels
+
+logger = logging.getLogger(__name__)
 
 _CAPTURE_BAR = tr("Capturing… %p%")  # the status strip's bar while a scan runs
 _CHANNEL_COLORS = {"R": THEME.channel_red_text, "G": THEME.channel_green_text, "B": THEME.channel_blue_text, "W": THEME.text_secondary}
@@ -205,6 +212,7 @@ class ScanlightSidebar(QWidget):
         self._magnifier_on = False  # camera focus magnifier state (driven by clicks on the live image)
         self._magnifier_seen = False  # the state the stream last published, or a click's own
         self._metering = False  # a Meter probe is on the worker; Scan, Retake and Meter wait for it
+        self._resume_live_after_meter = False
         self._meter_raw: dict[str, int] = {}  # the body's shutter labels → raw indexes, read once per probe
         self._meter_fastest = ""  # the probe's ladder's fastest label, for the too-bright report
         # The last probe's predicted RAW clipping, the exposure it holds for, and the preview it
@@ -552,7 +560,7 @@ class ScanlightSidebar(QWidget):
         self.autoroll_btn = tool_toggle(
             "fa5s.fast-forward",
             tr("Auto Roll"),
-            tr("Scan each frame when the Dock reaches its border, then clear the tail at the roll end"),
+            tr("Scan each frame after the Dock moves one frame; stop when no full frame remains"),
         )
         self.autoroll_btn.setChecked(self._settings.autoroll)
         self.autoroll_btn.toggled.connect(self._on_autoroll_toggled)
@@ -1334,6 +1342,14 @@ class ScanlightSidebar(QWidget):
         if self._lv_target is self.lv_image:
             self.lv_window.set_focus(self._focus_meter.update(_gray_array(pixmap)))
             self._update_exposure_readouts(pixmap)
+            if self._lv_frames_seen % 6 == 0 and self.lv_window.crop_btn.isChecked():
+                # Coarse copy only: the guide needs the gate, not detail, and this runs on
+                # the UI thread. Film is inverted in the live JPEG, hence 1 - grey.
+                small = pixmap.scaled(320, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
+                grey = _gray_array(small)
+                _, (x1, y1, x2, y2) = film_and_picture(1.0 - grey.astype(np.float32) / 255.0)
+                w, h = grey.shape[1], grey.shape[0]
+                self.lv_window.set_crop_guide(QRectF(x1 / w, y1 / h, (x2 - x1) / w, (y2 - y1) / h))
         if self._lv_frames_seen % 12 == 0:
             # About once a second: keep the ISO/shutter/aperture dropdowns fresh in whichever
             # pop-up is streaming. Gated to the scan window, this left the calibration pop-up's
@@ -1599,10 +1615,13 @@ class ScanlightSidebar(QWidget):
         self._save_settings()
         if on:
             self._at_roll_end = False
+        else:
+            self._autoroll_pending = False
+            self._autoroll_timer.stop()
         if self._light_verified:
             self._on_transport("rollarm on" if on else "rollarm off")
         else:
-            self._set_status(tr("Auto Roll armed: advance to the next border.") if on else tr("Auto Roll off."))
+            self._set_status(tr("Auto Roll armed: advance one frame after each scan.") if on else tr("Auto Roll off."))
 
     def _meter_base(self) -> None:
         if self._scanning or not self._light_verified:
@@ -1613,12 +1632,26 @@ class ScanlightSidebar(QWidget):
             self._current_setting_label("iso"), self._current_setting_label("aperture", require_writable=True)
         )
         self._meter_shutter = shutter
+        # The preview worker owns the camera; release it before the meter opens
+        # its own session or gphoto gets a claim error on the same body.
+        # The ladder must be read while the preview session is still up; stopping it
+        # first leaves the body unreachable and the meter falls back to generic labels.
+        candidates = self._available_shutters()
+        self._resume_live_after_meter = self.lv_btn.isChecked()
+        if self._resume_live_after_meter:
+            self.controller.stop_live_view()
+        payload = {
+            "levels": levels,
+            "shutter": shutter,
+            "shutter_candidates": candidates,
+            "target": 0.9,
+        }
         self.controller.capture_calibration_progress.emit(0.0, tr("Metering the film base…"))
-        self.controller.base_meter_requested.emit(
-            self._settings.port,
-            {"levels": levels, "shutter": shutter, "target": 0.9},
-        )
         self._set_status(tr("Metering the film base…"))
+        QTimer.singleShot(
+            600 if self._resume_live_after_meter else 0,
+            lambda: self.controller.base_meter_requested.emit(self._settings.port, payload),
+        )
 
     @pyqtSlot(int, int, int, str)
     def _on_base_metered(self, r: int, g: int, b: int, shutter: str) -> None:
@@ -1635,6 +1668,12 @@ class ScanlightSidebar(QWidget):
         self._show_lone(self.shutter_stepper, shutter)
         self._save_settings()
         self._set_status(tr("Base metered. Review the preview before scanning."))
+        self._resume_meter_live()
+
+    def _resume_meter_live(self) -> None:
+        if self._resume_live_after_meter:
+            self._resume_live_after_meter = False
+            self._start_live_view_worker()
 
     def _open_dock_admin(self) -> None:
         from negpy.desktop.view.dock_diagnostics import DockDiagnosticsDialog
@@ -2124,13 +2163,13 @@ class ScanlightSidebar(QWidget):
             iso=s.iso if rgb and not s.white_mode else "",
             aperture=s.aperture if rgb and not s.white_mode else "",
             as_roll=self.output.as_roll(),
+            autoroll=self.autoroll_btn.isChecked(),
             single_capture=single,
             sensor_profile=preset.sensor_profile if preset is not None else "",
             channels=channels,
             shutter_ir=shutter_ir,
             infrared=s.infrared and rgb and self._light_has_ir,
             capture_delay_s=s.capture_delay_s,
-            autoroll=self.autoroll_btn.isChecked(),
             firmware_sync=self.firmware_sync_btn.isChecked(),
             clear_on_roll_end=s.clear_on_roll_end,
         )
@@ -2140,11 +2179,25 @@ class ScanlightSidebar(QWidget):
             # Triplet progress arrives only after each channel, so the bar shows at 0% at once.
             # A single-exposure capture emits no progress, so it gets no bar.
             self.lv_window.set_progress(0.0)
+        # The preview subprocess owns the body. Let it die before CaptureWorker opens
+        # its own session, otherwise the two gphoto handles fight over the USB claim.
+        # Always stop it: the window can be open even when the checkbox state moved on.
+        self.controller.stop_live_view()
+        time.sleep(2.0)  # let the preview subprocess exit and release the USB claim
         self.controller.start_capture(req)
 
     @pyqtSlot()
     def _on_dock_scan(self) -> None:
-        if self._scanning or not self.isVisible():
+        logger.info("scan requested: visible=%s scanning=%s armed=%s", self.isVisible(), self._scanning, self.autoroll_btn.isChecked())
+        # A roll must keep going even when the sidebar is swapped out of the panel.
+        if not self.isVisible() and not self.autoroll_btn.isChecked():
+            return
+        if self._scanning:
+            if self.autoroll_btn.isChecked():
+                self._autoroll_pending = True
+                # The finished signal may already have run; retry on the timer so a
+                # request that lands just after the last frame still starts.
+                self._autoroll_timer.start(500)
             return
         self._at_roll_end = False
         self._set_status(tr("Scan requested at the Dock."))
@@ -2158,23 +2211,30 @@ class ScanlightSidebar(QWidget):
 
     @pyqtSlot(str, object)
     def _on_dock_event(self, kind: str, fields: dict) -> None:
-        if kind == "border" and self.autoroll_btn.isChecked():
-            self._at_roll_end = False
-        elif kind == "reader_stalled":
+        if kind == "reader_stalled":
             self._set_status(tr("Dock event reader stalled; pause and border controls are offline."))
         elif kind == "roll_end":
             self._autoroll_pending = False
             self._at_roll_end = True
             self._autoroll_timer.stop()
             frames = fields.get("frames", "")
-            self._set_status(
-                tr("End of roll after {frames} frames; clearing the tail.", frames=frames)
-                if frames
-                else tr("End of roll; clearing the tail.")
-            )
+            if self.clear_tail_btn.isChecked():
+                message = (
+                    tr("End of roll after {frames} frames; clearing the tail.", frames=frames)
+                    if frames
+                    else tr("End of roll; clearing the tail.")
+                )
+            else:
+                message = tr("End of roll after {frames} frames.", frames=frames) if frames else tr("End of roll.")
+            self._set_status(message)
 
     def _autoroll_next(self) -> None:
-        if self._scanning or not self.autoroll_btn.isChecked() or not self.isVisible():
+        if not self.autoroll_btn.isChecked():
+            return
+        if self._scanning:
+            # The request landed while the previous frame was still finishing; poll.
+            self._autoroll_pending = True
+            self._autoroll_timer.start(500)
             return
         if self._at_roll_end:
             return
@@ -2264,7 +2324,9 @@ class ScanlightSidebar(QWidget):
             # New-preset calibration failed: report in the pop-up, drop back to the scan target.
             self._finish_calibration_terminal(tr("Calibration failed: {msg}", msg=msg))
         else:
-            if self.lv_btn.isChecked():
+            if self._resume_live_after_meter:
+                self._resume_meter_live()
+            elif self.lv_btn.isChecked():
                 # CaptureWorker discards its camera session on errors, so close the frozen
                 # preview. The operator can reopen it to establish a fresh session.
                 self.lv_btn.setChecked(False)

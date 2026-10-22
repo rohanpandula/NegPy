@@ -84,11 +84,17 @@ class RoiImageLabel(QLabel):
         self.hover_ring = False  # when True a cursor hover draws the gray hover ring (Pick Better)
         self._hover = False
         # Video-player-style buffering spinner drawn on the black frame while a stream spins up.
+        self._crop_guide: QRectF | None = None
         self._loading = False
         self._spin_angle = 0
         self._spin_timer = QTimer(self)
         self._spin_timer.setInterval(70)
         self._spin_timer.timeout.connect(self._advance_spinner)
+
+    def set_crop_guide(self, rect: QRectF | None) -> None:
+        """Normalised (0-1) rectangle of the frame's picture gate, or None to hide it."""
+        self._crop_guide = rect
+        self.update()
 
     def set_frame(self, pixmap: QPixmap) -> None:
         self._pixmap = pixmap
@@ -246,6 +252,20 @@ class RoiImageLabel(QLabel):
             elif self.roi_mode:  # calibration window: guide the user to pick the film base
                 painter.setPen(QColor(THEME.text_hint))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, tr("Live View → click the clear film base"))
+        if self._crop_guide is not None and self._pixmap is not None:
+            # Dim everything outside the gate, then outline it: cheap enough per frame.
+            w, h = self.width(), self.height()
+            g = self._crop_guide
+            gate = QRectF(g.x() * w, g.y() * h, g.width() * w, g.height() * h)
+            shade = QColor(0, 0, 0, 120)
+            painter.fillRect(QRectF(0, 0, w, gate.top()), shade)
+            painter.fillRect(QRectF(0, gate.bottom(), w, h - gate.bottom()), shade)
+            painter.fillRect(QRectF(0, gate.top(), gate.left(), gate.height()), shade)
+            painter.fillRect(QRectF(gate.right(), gate.top(), w - gate.right(), gate.height()), shade)
+            pen = QPen(QColor(255, 210, 90), 1.5, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(gate)
         painter.end()
 
     def _paint_spinner(self, painter: QPainter) -> None:
