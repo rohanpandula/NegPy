@@ -52,6 +52,7 @@ class ScanlightSettings:
     keep_light_on: bool = False  # re-light the framing light after each scan without Live View
     autoalign: bool = True  # CV-centre the frame horizontally before each scan
     autoroll: bool = False  # scan each frame after one verified pitch
+    expected_frames: int = 0  # frames on the strip in the gate, so Auto Roll scans to the last one; 0 = unknown
     firmware_sync: bool = False  # let the Dock clock the RGB sequence
     clear_on_roll_end: bool = True  # run the tail out at the roll end
     capture_delay_s: float = 0.0  # seconds Scan and Retake hold the first exposure

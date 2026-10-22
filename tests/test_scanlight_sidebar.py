@@ -2270,6 +2270,36 @@ def test_autoroll_end_message_respects_clear_tail():
     assert w.status_strip.message() == "End of roll."
 
 
+def test_expected_frames_reaches_the_request_and_is_saved_and_restored(tmp_path):
+    w = _sidebar()
+    w.output.folder_edit.setText(str(tmp_path))
+    w.autoroll_btn.setChecked(True)
+    w.expected_frames_spin.setValue(5)
+    key, saved = w.controller.session.repo.save_global_setting.call_args[0]
+    assert key == "scanlight_settings" and saved["expected_frames"] == 5
+
+    w._start_capture(retake=False)
+
+    req = w.controller.start_capture.call_args.args[0]
+    assert req.autoroll and req.expected_frames == 5
+    ctrl = MagicMock()
+    ctrl.session.repo.get_global_setting.return_value = saved
+    assert ScanlightSidebar(ctrl).expected_frames_spin.value() == 5
+
+
+def test_expected_frames_is_unknown_by_default_and_waits_for_auto_roll():
+    w = _sidebar()
+    assert w.expected_frames_spin.value() == 0 and w.expected_frames_spin.specialValueText() == "Unknown"
+    _connected_dock(w)
+    assert not w.expected_frames_spin.isEnabled()  # Auto Roll is off
+    w.autoroll_btn.setChecked(True)
+    w._on_dock_event("transport_idle", {})  # the Dock finished arming the roll
+    assert w.expected_frames_spin.isEnabled()
+    w.autoroll_btn.setChecked(False)
+    w._on_dock_event("transport_idle", {})
+    assert not w.expected_frames_spin.isEnabled()
+
+
 def test_scan_without_live_view_leaves_the_light_off_by_default():
     w = _sidebar()
     assert not w.keep_light_btn.isChecked()

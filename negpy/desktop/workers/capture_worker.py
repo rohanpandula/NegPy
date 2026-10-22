@@ -76,6 +76,7 @@ class CaptureRequest:
     autoroll: bool = False  # scan each frame after one verified pitch
     firmware_sync: bool = False  # let the Dock clock RGB exposures (experimental)
     clear_on_roll_end: bool = True  # run the tail out at the roll end
+    expected_frames: int = 0  # frames on the strip in the gate, so Auto Roll scans to the last one; 0 = unknown
 
 
 @dataclass(frozen=True)
@@ -197,6 +198,9 @@ class CaptureWorker(QObject):
         self._align_unsupported = False
         self._paused = threading.Event()
         self._roll_frames = 0
+        self._expected_frames = 0
+        self._strip_frames = 0  # frames scanned on the strip in the gate, since Auto Roll started or the roll last ended
+        self._autoroll_session = False  # the last capture request ran with Auto Roll on
         self._clear_on_roll_end = True
         self._busy = threading.Event()
         self._roll_ended = threading.Event()
@@ -348,16 +352,30 @@ class CaptureWorker(QObject):
                 frames = int(event.fields.get("frames", "0"))
             except ValueError:
                 frames = 0
-            self._end_roll(frames)
+            if not self._end_roll(frames):
+                return  # the sidebar stops Auto Roll on a roll_end event
         self.dock_event.emit(event.kind, event.fields)
 
-    def _end_roll(self, frames: int = 0) -> None:
+    def _end_roll(self, frames: int = 0, *, force: bool = False) -> bool:
+        """End the roll. Return False and keep scanning when the strip has frames left and `force` is off."""
         if self._roll_ended.is_set():
-            return
+            return True
+        if not force and 0 < self._strip_frames < self._expected_frames:
+            logger.info("roll end refused at frame %d of %d", self._strip_frames, self._expected_frames)
+            self.status.emit(
+                tr(
+                    "The Dock reports the end of the roll at frame {k} of {n}. Scanning on.",
+                    k=self._strip_frames,
+                    n=self._expected_frames,
+                )
+            )
+            return False
         self._roll_frames = frames
+        self._strip_frames = 0
         self._roll_ended.set()
         if self._clear_on_roll_end and self._light is not None:
             threading.Thread(target=self._clear_tail, name="dock-clear", daemon=True).start()
+        return True
 
     def _clear_tail(self) -> None:
         try:
@@ -682,6 +700,12 @@ class CaptureWorker(QObject):
 
     # ----- capture -----
 
+    def _frame_done(self, req: CaptureRequest, light=None) -> None:
+        """Count a shot that landed on the strip, then roll the film on."""
+        if not req.is_retake:
+            self._strip_frames += 1
+        self._advance_transport(req, light)
+
     def _advance_transport(self, req: CaptureRequest, light=None) -> None:
         """Roll the Dock to the next frame after a successful shot (not a retake)."""
         light = light or self._light
@@ -690,6 +714,10 @@ class CaptureWorker(QObject):
         logger.info("advance transport retake=%s autoroll=%s light=%r", req.is_retake, req.autoroll, type(light).__name__)
         advance = getattr(light, "advance", None)
         if advance is None:
+            return
+        if req.autoroll and req.expected_frames and self._strip_frames >= req.expected_frames:
+            self._end_roll(force=True)
+            self.dock_event.emit("roll_end", {})
             return
         self.status.emit(tr("Advancing film…"))
         self.dock_event.emit("transport_busy", {})
@@ -710,9 +738,12 @@ class CaptureWorker(QObject):
                 present = light.film_present() if hasattr(light, "film_present") else None
                 logger.info("auto roll film present: %r", present)
                 if present is False:
-                    self._end_roll()
-                    self.dock_event.emit("roll_end", {})
-                    return
+                    if self._end_roll():
+                        self.dock_event.emit("roll_end", {})
+                        return
+                    logger.info(
+                        "auto roll: frame %d of %d, scanning on despite the roll-end reading", self._strip_frames, req.expected_frames
+                    )
                 logger.info("requesting the next Auto Roll frame")
                 self.scan_requested.emit()
         except Exception as e:
@@ -727,6 +758,10 @@ class CaptureWorker(QObject):
         self._busy.set()
         self._roll_ended.clear()
         self._clear_on_roll_end = req.clear_on_roll_end
+        if req.autoroll and not self._autoroll_session:
+            self._strip_frames = 0
+        self._autoroll_session = req.autoroll
+        self._expected_frames = req.expected_frames if req.autoroll else 0
         try:
             if not self._holds_camera():
                 self.status.emit(tr("Connecting to camera…"))
@@ -749,7 +784,7 @@ class CaptureWorker(QObject):
                     shutter=(req.shutters[0] or None),
                     cancel=self._cancel,
                 )
-                self._advance_transport(req)
+                self._frame_done(req)
                 self.finished.emit([path])
                 return
 
@@ -761,7 +796,7 @@ class CaptureWorker(QObject):
             def _finish_empty_roll() -> bool:
                 if not req.autoroll or not hasattr(light, "film_present") or light.film_present():
                     return False
-                self._end_roll()
+                self._end_roll(force=True)
                 self.dock_event.emit("roll_end", {})
                 self.finished.emit([])
                 return True
@@ -870,7 +905,7 @@ class CaptureWorker(QObject):
                     cancel=self._cancel,
                     end_light=visible_end,
                 )
-                self._advance_transport(req, light)
+                self._frame_done(req, light)
                 self.finished.emit(_with_ir([path]))
                 return
 
@@ -889,7 +924,7 @@ class CaptureWorker(QObject):
             if req.single_capture:  # one narrowband exposure, imported as an ordinary single RAW
                 self.status.emit(tr("Capturing…"))
                 path = service.capture_rgb_single(settings, cancel=self._cancel, end_light=visible_end)
-                self._advance_transport(req, light)
+                self._frame_done(req, light)
                 self.finished.emit(_with_ir([path]))
                 return
 
@@ -916,7 +951,7 @@ class CaptureWorker(QObject):
                             end_light=visible_end if [ch] == last else None,
                         )
                     )
-                self._advance_transport(req, light)
+                self._frame_done(req, light)
                 self.finished.emit(_with_ir(paths))
                 return
 
@@ -936,7 +971,7 @@ class CaptureWorker(QObject):
                 end_light=visible_end,
             )
 
-            self._advance_transport(req, light)
+            self._frame_done(req, light)
             self.finished.emit(_with_ir(result.paths))
         except Exception as e:
             self._cleanup_partial_frame(req)  # keep the folder a clean multiple of 3 for NegPy's grouper

@@ -1404,3 +1404,193 @@ def test_clear_gap_resumes_capture_when_the_next_picture_returns(qapp, monkeypat
     assert advance.call_count == 1
     service.capture_triplet.assert_called_once()
     assert finished == [["r", "g", "b"]] and not errors
+
+
+class _StripLight:
+    """A Dock with a film sensor and a border search, for Auto Roll on a short strip."""
+
+    pitch_mm = 38.0
+
+    def __init__(self, worker, *, empty_after=None, jump=38.0, roll_end_on_search=False) -> None:
+        self.worker = worker
+        self.empty_after = empty_after  # the sensor reads empty once this many advances are done
+        self.jump = jump
+        self.roll_end_on_search = roll_end_on_search
+        self.position = 0.0
+        self.advances = 0
+        self.border_searches = 0
+        self.clears = 0
+
+    def position_mm(self) -> float:
+        return self.position
+
+    def advance(self) -> None:
+        self.advances += 1
+        self.position += self.jump
+
+    def find_next_border(self) -> None:
+        self.border_searches += 1
+        if self.roll_end_on_search:  # the driver hands the firmware's answer to the worker's callback
+            self.worker._on_dock_event(DockEvent("roll_end", "ROLLEND frames=4", {"frames": "4"}))
+
+    def film_present(self) -> bool:
+        return self.empty_after is None or self.advances < self.empty_after
+
+    def clear_window(self, **_kwargs) -> None:
+        self.clears += 1
+
+
+def _listen(worker):
+    heard = SimpleNamespace(events=[], scans=[], statuses=[], finished=[], errors=[])
+    worker.dock_event.connect(lambda kind, _fields: heard.events.append(kind))
+    worker.scan_requested.connect(lambda: heard.scans.append(True))
+    worker.status.connect(heard.statuses.append)
+    worker.finished.connect(heard.finished.append)
+    worker.error.connect(heard.errors.append)
+    return heard
+
+
+def _auto_roll(monkeypatch, worker, light, heard, expected, shots=20, first=1, **fields):
+    """Auto Roll as the sidebar drives it: the next frame runs only when the last one asked for it."""
+    from negpy.desktop.workers import capture_worker
+
+    service = SimpleNamespace(capture_triplet=MagicMock(return_value=SimpleNamespace(paths=["r", "g", "b"])))
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: object())
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(capture_worker, "CaptureService", lambda *_: service)
+    fields.setdefault("autoroll", True)
+    fields.setdefault("clear_on_roll_end", False)
+    for frame in range(first, first + shots):
+        asked = len(heard.scans)
+        worker.run_capture(CaptureRequest("Roll", frame, "", (116, 205, 70), expected_frames=expected, **fields))
+        if len(heard.scans) == asked:
+            break
+    return service
+
+
+def test_autoroll_scans_on_when_the_advance_reads_no_film_below_the_expected_frames(qapp, monkeypatch):
+    worker = CaptureWorker()
+    light = _StripLight(worker, empty_after=4)
+    heard = _listen(worker)
+
+    _auto_roll(monkeypatch, worker, light, heard, expected=5, shots=4)
+
+    assert not worker._roll_ended.is_set()
+    assert worker._strip_frames == 4
+    assert heard.scans == [True] * 4
+    assert "roll_end" not in heard.events
+    assert "The Dock reports the end of the roll at frame 4 of 5. Scanning on." in heard.statuses
+    assert len(heard.finished) == 4 and not heard.errors
+
+
+def test_autoroll_ends_the_roll_after_the_last_expected_frame_without_a_border_search(qapp, monkeypatch):
+    worker = CaptureWorker()
+    light = _StripLight(worker)
+    worker._light = light
+    heard = _listen(worker)
+
+    service = _auto_roll(monkeypatch, worker, light, heard, expected=5, clear_on_roll_end=True)
+
+    assert service.capture_triplet.call_count == 5
+    assert worker._roll_ended.is_set()
+    assert heard.events.count("roll_end") == 1
+    assert heard.scans == [True] * 4
+    assert (light.advances, light.border_searches) == (4, 0)  # the fifth frame stays in the gate
+    for _ in range(50):
+        if light.clears:
+            break
+        time.sleep(0.02)
+    assert light.clears == 1
+
+
+def test_autoroll_with_unknown_frames_still_ends_when_the_advance_reads_no_film(qapp, monkeypatch):
+    worker = CaptureWorker()
+    light = _StripLight(worker, empty_after=1)
+    heard = _listen(worker)
+
+    service = _auto_roll(monkeypatch, worker, light, heard, expected=0)
+
+    assert service.capture_triplet.call_count == 1
+    assert worker._roll_ended.is_set()
+    assert heard.events == ["transport_busy", "roll_end", "transport_idle"]
+    assert heard.scans == []
+
+
+def test_a_no_film_reading_at_the_start_of_a_capture_ends_the_roll_below_the_expected_frames(qapp, monkeypatch):
+    worker = CaptureWorker()
+    light = _StripLight(worker, empty_after=4)
+    heard = _listen(worker)
+
+    service = _auto_roll(monkeypatch, worker, light, heard, expected=5)  # the advance after frame 4 reads empty, then frame 5 does too
+
+    assert service.capture_triplet.call_count == 4
+    assert worker._roll_ended.is_set()
+    assert heard.events.count("roll_end") == 1
+    assert heard.finished[-1] == []
+
+
+@pytest.mark.parametrize(("expected", "shots", "ends"), [(5, 4, False), (0, 4, True)])
+def test_a_firmware_roll_end_ends_the_roll_only_at_the_expected_frames(qapp, monkeypatch, expected, shots, ends):
+    worker = CaptureWorker()
+    light = _StripLight(worker, jump=30.0, roll_end_on_search=True)
+    heard = _listen(worker)
+
+    service = _auto_roll(monkeypatch, worker, light, heard, expected=expected, shots=shots)
+
+    assert worker._roll_ended.is_set() is ends
+    assert ("roll_end" in heard.events) is ends
+    assert service.capture_triplet.call_count == (1 if ends else shots)
+    assert heard.scans == ([] if ends else [True] * shots)
+
+
+@pytest.mark.parametrize(
+    ("done", "expected", "force", "ends"),
+    [(4, 5, False, False), (4, 5, True, True), (5, 5, False, True), (0, 5, False, True), (4, 0, False, True)],
+)
+def test_end_roll_refuses_only_below_the_expected_frames_and_without_force(qapp, done, expected, force, ends):
+    worker = CaptureWorker()
+    worker._clear_on_roll_end = False
+    worker._strip_frames, worker._expected_frames = done, expected
+
+    assert worker._end_roll(force=force) is ends
+    assert worker._roll_ended.is_set() is ends
+    assert worker._strip_frames == (0 if ends else done)  # only a real end starts the next strip's count
+
+
+def test_a_second_strip_in_the_same_roll_folder_is_scanned_to_its_own_last_frame(qapp, monkeypatch):
+    worker = CaptureWorker()
+    light = _StripLight(worker)
+    heard = _listen(worker)
+
+    strip_one = _auto_roll(monkeypatch, worker, light, heard, expected=6)  # frames 1 to 6
+    strip_two = _auto_roll(monkeypatch, worker, light, heard, expected=6, first=7)  # frames 7 to 12
+
+    assert strip_one.capture_triplet.call_count == strip_two.capture_triplet.call_count == 6
+    assert heard.events.count("roll_end") == 2
+    assert worker._roll_ended.is_set() and worker._strip_frames == 0
+
+
+def test_a_retake_does_not_advance_the_strip_count(qapp, monkeypatch):
+    worker = CaptureWorker()
+    light = _StripLight(worker)
+    heard = _listen(worker)
+
+    _auto_roll(monkeypatch, worker, light, heard, expected=5, shots=3)
+    _auto_roll(monkeypatch, worker, light, heard, expected=5, first=3, is_retake=True)
+    assert worker._strip_frames == 3
+    rest = _auto_roll(monkeypatch, worker, light, heard, expected=5, first=4)
+
+    assert rest.capture_triplet.call_count == 2  # frames 4 and 5, then the roll ends
+    assert worker._roll_ended.is_set()
+
+
+def test_a_new_auto_roll_session_starts_the_strip_count_over(qapp, monkeypatch):
+    worker = CaptureWorker()
+    light = _StripLight(worker)
+    heard = _listen(worker)
+
+    _auto_roll(monkeypatch, worker, light, heard, expected=5, shots=2)
+    _auto_roll(monkeypatch, worker, light, heard, expected=5, shots=1, first=3, autoroll=False)
+    _auto_roll(monkeypatch, worker, light, heard, expected=5, shots=1, first=4)
+
+    assert worker._strip_frames == 1

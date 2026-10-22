@@ -619,6 +619,20 @@ class ScanlightSidebar(QWidget):
         workflow.addWidget(self.autoalign_btn)
         workflow.addWidget(self.align_btn)
         dock_layout.addLayout(workflow)
+        expected = QHBoxLayout()
+        expected_tip = tr("How many frames this strip has, so Auto Roll does not stop before the last one.")
+        expected_label = hint_label(tr("Expected frames"))
+        expected_label.setToolTip(expected_tip)
+        expected.addWidget(expected_label, 1)
+        self.expected_frames_spin = QSpinBox()
+        expected_label.setBuddy(self.expected_frames_spin)
+        self.expected_frames_spin.setRange(0, 99)
+        self.expected_frames_spin.setSpecialValueText(tr("Unknown"))
+        self.expected_frames_spin.setValue(self._settings.expected_frames)
+        self.expected_frames_spin.setToolTip(expected_tip)
+        self.expected_frames_spin.setEnabled(self._settings.autoroll)
+        expected.addWidget(self.expected_frames_spin)
+        dock_layout.addLayout(expected)
         advanced_row = QHBoxLayout()
         self.dock_advanced_btn = QPushButton(tr("More Dock controls"))
         self.dock_advanced_btn.setCheckable(True)
@@ -703,6 +717,7 @@ class ScanlightSidebar(QWidget):
         self.inter_exposure_delay_slider.valueChanged.connect(self._update_settings_from_ui)
         self.capture_delay_slider.valueChanged.connect(self._update_settings_from_ui)
         self.capture_delay_slider.valueChanged.connect(self.lv_window.set_capture_delay)
+        self.expected_frames_spin.valueChanged.connect(self._update_settings_from_ui)
         self.lv_window.captureDelayChanged.connect(self._on_lv_capture_delay)
         self.lv_window.set_capture_delay(self._settings.capture_delay_s)
 
@@ -2354,6 +2369,7 @@ class ScanlightSidebar(QWidget):
             crop_ratio="" if retake else self._capture_crop_ratio(),
             autoalign=s.autoalign,
             autoroll=self.autoroll_btn.isChecked(),
+            expected_frames=s.expected_frames,
             single_capture=single,
             sensor_profile=preset.sensor_profile if preset is not None else "",
             channels=channels,
@@ -2781,6 +2797,7 @@ class ScanlightSidebar(QWidget):
             *self.nudge_buttons,
         ):
             button.setEnabled(workflow_ok)
+        self.expected_frames_spin.setEnabled(workflow_ok and self.autoroll_btn.isChecked())
         self.stop_btn.setEnabled(bool(self._dock_model) and self._light_verified)
         self.dock_reconnect_btn.setEnabled(not self._scanning and not self._dock_busy)
         self.meter_base_btn.setEnabled(workflow_ok and self._camera_verified)
@@ -2950,6 +2967,7 @@ class ScanlightSidebar(QWidget):
             w_level=int(self.w_slider.value()),
             inter_exposure_delay_ms=int(self.inter_exposure_delay_slider.value()),
             capture_delay_s=float(self.capture_delay_slider.value()),
+            expected_frames=int(self.expected_frames_spin.value()),
             single_capture=self.capture_btn.currentIndex() == 1,
             shutter_r=shutter,
             shutter_g=shutter,
