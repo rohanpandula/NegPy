@@ -110,9 +110,10 @@ def test_scan_request_respects_autoalign_toggle(tmp_path, enabled):
     assert w.controller.start_capture.call_args.args[0].autoalign is enabled
 
 
-def test_scan_queues_preview_stop_before_capture_without_sleeping(tmp_path, monkeypatch):
+def test_scan_keeps_the_preview_running_and_does_not_sleep(tmp_path, monkeypatch):
+    # The camera parks the preview for each still and resumes it afterwards. A stop queued
+    # here cleared its resume flag, so the live view froze after every scan (issue #1).
     from types import SimpleNamespace
-    from unittest.mock import call
     from negpy.desktop.view.sidebar import scanlight
 
     w = _sidebar()
@@ -124,7 +125,8 @@ def test_scan_queues_preview_stop_before_capture_without_sleeping(tmp_path, monk
     w._start_capture(retake=False)
 
     sleep.assert_not_called()
-    w.controller.assert_has_calls([call.stop_live_view(), call.start_capture(ANY)])
+    w.controller.stop_live_view.assert_not_called()
+    w.controller.start_capture.assert_called_once()
 
 
 def test_update_settings_from_ui_reads_every_widget():

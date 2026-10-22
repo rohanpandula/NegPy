@@ -2370,8 +2370,8 @@ class ScanlightSidebar(QWidget):
             # Triplet progress arrives only after each channel, so the bar shows at 0% at once.
             # A single-exposure capture emits no progress, so it gets no bar.
             self.lv_window.set_progress(0.0)
-        # Both commands queue on the same worker, so preview stop completes before capture.
-        self.controller.stop_live_view()
+        # The preview stays up: the camera parks it for each still and resumes it (issue #1).
+        # An explicit stop here cleared the camera's resume flag, so the window went stale.
         self.controller.start_capture(req)
 
     @pyqtSlot()

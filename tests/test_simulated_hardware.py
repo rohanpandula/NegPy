@@ -54,6 +54,27 @@ def test_camera_streams_a_jpeg_preview(camera):
         assert f.read(2) == b"\xff\xd8"
 
 
+def test_still_taken_during_live_view_resumes_the_preview(camera, tmp_path):
+    """The sidebar leaves the preview running across a scan: the camera parks it for the
+    still and must bring it back on its own, or the live view window freezes (issue #1)."""
+    from negpy.services.capture.service import capture_single
+
+    camera.start()
+    deadline = time.monotonic() + 5
+    while camera.preview_sequence() < 3 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert camera.preview_sequence() >= 3
+
+    capture_single(camera, roll_name="roll", frame_number=1, output_folder=str(tmp_path / "out"))
+
+    seq = camera.preview_sequence()
+    deadline = time.monotonic() + 5
+    while camera.preview_sequence() <= seq and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert camera.is_running()
+    assert camera.preview_sequence() > seq
+
+
 def _base_signal(path):
     img = linear_demosaic(path, half_size=True)
     return [meter_base(img[..., c], _REBATE) for c in range(3)]
