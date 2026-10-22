@@ -6,7 +6,7 @@ from negpy.desktop.session import ToolMode
 from negpy.desktop.view.canvas.crop_guides import GUIDE_LABELS, ORIENTATION_COUNT, CropGuide
 from negpy.desktop.view.shortcut_registry import tooltip_with_shortcut
 from negpy.desktop.view.sidebar.base import BaseSidebar
-from negpy.desktop.view.styles.templates import clearable_tool_toggle, field_row, wrap_tooltip
+from negpy.desktop.view.styles.templates import clearable_tool_toggle, field_row, hint_label, wrap_tooltip
 from negpy.desktop.view.widgets.step_combo import StepCombo
 from negpy.domain.models import CROP_RATIO_CHOICES, canonical_crop_ratio
 from negpy.desktop.view.widgets.fold import group_fold, rail_fold
@@ -30,6 +30,14 @@ class AutocropSidebar(BaseSidebar):
         tool_row.addWidget(self.manual_crop_btn, 1)
         tool_row.addWidget(self.auto_frame_btn, 1)
         self.layout.addLayout(tool_row)
+
+        self.crop_hint = hint_label("", "warning")
+        self.looks_right_btn = self._labeled_action(
+            "fa5s.check", tr("Looks Right"), tr("Keep this crop and remove the amber mark from the thumbnail.")
+        )
+        self.layout.addWidget(self.crop_hint)
+        self.layout.addWidget(self.looks_right_btn)
+        self._sync_crop_flag(conf)
 
         self.ratio_combo = StepCombo()
         # One entry per shape (see CROP_RATIO_CHOICES). The crop tool auto-orients to match the
@@ -126,6 +134,7 @@ class AutocropSidebar(BaseSidebar):
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.square_btn.toggled.connect(lambda on: self.controller.set_crop_settings(autocrop_square=bool(on)))
         self.auto_crop_all_btn.clicked.connect(self.controller.request_batch_auto_crop)
+        self.looks_right_btn.clicked.connect(self.controller.crop_looks_right)
 
         self.offset_slider.valueChanged.connect(
             lambda v: self.controller.set_crop_settings(persist=False, readback_metrics=False, autocrop_offset=int(v))
@@ -157,8 +166,18 @@ class AutocropSidebar(BaseSidebar):
         self.auto_crop_all_btn.setEnabled(mode == AutocropMode.IMAGE)
         self.rebate_trim_slider.setEnabled(mode == AutocropMode.IMAGE)
 
+    def _sync_crop_flag(self, conf) -> None:
+        """The hint and Looks Right show while Auto Crop reads this frame's edges as weak."""
+        self.crop_hint.setVisible(conf.crop_uncertain)
+        self.looks_right_btn.setVisible(conf.crop_uncertain)
+        if conf.crop_source_frame is not None:
+            self.crop_hint.setText(tr("Edges unclear here, so this crop came from frame {n}. Check it.", n=conf.crop_source_frame))
+        else:
+            self.crop_hint.setText(tr("Edges unclear here, so the crop is loose. Check it."))
+
     def sync_ui(self) -> None:
         conf = self.state.config.geometry
+        self._sync_crop_flag(conf)
         self.block_signals(True)
         try:
             self.manual_crop_btn.setChecked(self.state.active_tool == ToolMode.CROP_MANUAL)

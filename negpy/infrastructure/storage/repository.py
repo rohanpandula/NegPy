@@ -257,6 +257,22 @@ class StorageRepository(IRepository):
                     out[str(file_hash)] = WorkspaceConfig.from_flat_dict(json.loads(settings_json))
         return out
 
+    def crop_uncertain_hashes(self, hashes: List[str]) -> set[str]:
+        """The hashes among *hashes* whose saved edit flags a weak crop. A text match on the JSON, so a roll costs no parse."""
+        out: set[str] = set()
+        if not hashes:
+            return out
+        with self._connect(self.edits_db_path) as conn:
+            for start in range(0, len(hashes), 500):
+                chunk = hashes[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                cursor = conn.execute(
+                    f"SELECT file_hash FROM file_settings WHERE file_hash IN ({placeholders}) AND instr(settings_json, ?) > 0",
+                    [*chunk, '"crop_uncertain": true'],
+                )
+                out.update(str(row[0]) for row in cursor.fetchall())
+        return out
+
     def saved_hashes(self, hashes: List[str]) -> set[str]:
         """The hashes among *hashes* that hold a saved edit, without parsing any of them."""
         out: set[str] = set()

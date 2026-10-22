@@ -622,6 +622,7 @@ class ShortcutManager:
             "toggle_ir_removal": controls.retouch_sidebar.ir_dust_btn.click,
             "toggle_flat_field": controls.flatfield_sidebar.enable_btn.click,
             "batch_autocrop": controls.autocrop_sidebar.auto_crop_all_btn.click,
+            "crop_looks_right": controls.autocrop_sidebar.looks_right_btn.click,
             "toggle_auto_density": controls.tone_sidebar.auto_density_action.trigger,
             "toggle_auto_grade": controls.tone_sidebar.auto_grade_action.trigger,
             "toggle_auto_both": controls.tone_sidebar.auto_both_action.trigger,

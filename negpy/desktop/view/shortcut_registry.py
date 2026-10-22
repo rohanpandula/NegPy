@@ -98,6 +98,7 @@ REGISTRY: dict[str, ShortcutEntry] = {
     "toggle_flat_field": ShortcutEntry("", tr("Toggle Apply Flat Field"), tr("Geometry")),
     "toggle_flatfield_peek": ShortcutEntry("", tr("Check Flat Field (how well the profile corrects its reference)"), tr("Geometry")),
     "batch_autocrop": ShortcutEntry("", tr("Auto-crop all frames"), tr("Geometry")),
+    "crop_looks_right": ShortcutEntry("", tr("Looks Right: keep a flagged crop and clear its mark"), tr("Geometry")),
     "toggle_auto_density": ShortcutEntry("", tr("Toggle Auto Density"), tr("Exposure")),
     "toggle_auto_grade": ShortcutEntry("", tr("Toggle Auto Grade"), tr("Exposure")),
     "toggle_auto_both": ShortcutEntry("", tr("Toggle Auto Density and Auto Grade together"), tr("Exposure")),
