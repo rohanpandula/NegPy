@@ -8,6 +8,8 @@ from negpy.kernel.system.i18n import mark, tr
 
 import math
 import os
+import statistics
+from collections import deque
 from functools import partial
 import threading
 import subprocess
@@ -28,6 +30,7 @@ from negpy.infrastructure.capture.gphoto import (
 )
 from negpy.infrastructure.capture.protocol import describe_hardware, has_ir_channel, has_white_channel
 from negpy.infrastructure.capture.factory import open_light
+from negpy.infrastructure.capture.lento_dock import LentoDock
 from negpy.infrastructure.capture.settings import WhiteCaptureMode
 from negpy.kernel.system.logging import get_logger
 from negpy.services.capture.align import is_clear_film, measure_frame_shift
@@ -148,6 +151,90 @@ def _shutters_or_none(shutters: tuple[str, str, str]):
     return tuple(s.strip() or None for s in shutters)
 
 
+class RollSpacing:
+    """The frame spacing of the strip in the gate, learned from the frames Auto Align centered.
+
+    A sample is the distance between two centered frames, read from the carriage position before
+    each advance. The Dock moves its position baseline with a new strip, so a sample counts only
+    while the last advance and Align's nudges were the only moves between the two readings.
+    """
+
+    WINDOW = 8  # samples kept
+    MIN_SAMPLES = 3
+    MAX_SPREAD_MM = 0.25  # largest median absolute deviation that still counts as agreement
+    MAX_OFFSET_MM = 1.5  # the learned spacing stays this close to the pitch
+    OUTLIER_MM = 1.0  # a sample this far from the median is logged
+    MAX_TRIM_MM = 3.0  # a gap further than this from the advance sent is no advance plus a trim (a rebased position, say)
+
+    def __init__(self) -> None:
+        self._samples: deque[float] = deque(maxlen=self.WINDOW)
+        self._last: Optional[tuple[float, float]] = None  # position read before the last advance, and the distance it was sent
+        self._pitch = 0.0
+        self._learned: Optional[float] = None  # what the log last announced
+
+    @property
+    def samples(self) -> tuple[float, ...]:
+        return tuple(self._samples)
+
+    def reset(self, why: str) -> None:
+        """Forget the strip: its samples, its chain and the pitch they were taken at."""
+        if self._learned is not None:
+            logger.info("auto roll spacing: forgotten (%s)", why)
+        self._samples.clear()
+        self._last = None
+        self._pitch = 0.0
+        self._learned = None
+
+    def break_chain(self) -> None:
+        """The film moved by something besides the last advance and Align: the next frame starts a new chain."""
+        self._last = None
+
+    def next_advance(self, position: float, pitch: float, centered: bool, frame: int = 0) -> float:
+        """Take the carriage position read before an advance. Return the distance that advance moves."""
+        if pitch != self._pitch:
+            self.reset("pitch changed")
+            self._pitch = pitch
+        last = self._last  # a roll end on the Dock's thread can reset the chain at any point
+        if centered and last is not None:
+            self._take(position - last[0], last[1], frame)
+        distance = self._distance(pitch)
+        self._last = (position, distance) if centered else None
+        return distance
+
+    def _take(self, sample: float, sent: float, frame: int) -> None:
+        if abs(sample - sent) > self.MAX_TRIM_MM:
+            logger.info(
+                "auto roll spacing: frame %d dropped a %.2f mm gap, %+.2f mm from the %.2f mm advance", frame, sample, sample - sent, sent
+            )
+            return
+        self._samples.append(sample)
+        values = list(self._samples)
+        if len(values) >= self.MIN_SAMPLES:
+            median = statistics.median(values)
+            if abs(sample - median) > self.OUTLIER_MM:
+                logger.info(
+                    "auto roll spacing: frame %d sample %.2f mm is %.2f mm off the %.2f mm median, align may have misread it",
+                    frame,
+                    sample,
+                    abs(sample - median),
+                    median,
+                )
+
+    def _distance(self, pitch: float) -> float:
+        values = list(self._samples)
+        median = round(statistics.median(values), 2) if values else 0.0
+        spread = statistics.median(abs(v - median) for v in values) if values else 0.0
+        usable = len(values) >= self.MIN_SAMPLES and spread <= self.MAX_SPREAD_MM and abs(median - pitch) <= self.MAX_OFFSET_MM
+        learned = median if usable else None
+        if learned != self._learned:
+            self._learned = learned
+            if learned is None:
+                logger.info("auto roll spacing: back to the pitch %.2f mm (median %.2f mm, spread %.2f mm)", pitch, median, spread)
+            else:
+                logger.info("auto roll spacing: %.2f mm from %d frames (pitch %.2f mm)", learned, len(values), pitch)
+        return pitch if learned is None else learned
+
+
 class CaptureWorker(QObject):
     """Drives the Scanlight + camera off the UI thread."""
 
@@ -202,6 +289,8 @@ class CaptureWorker(QObject):
         self._roll_frames = 0
         self._expected_frames = 0
         self._strip_frames = 0  # frames scanned on the strip in the gate, since Auto Roll started or the roll last ended
+        self._spacing = RollSpacing()
+        self._centered = False  # Auto Align centered the frame being shot
         self._autoroll_session = False  # the last capture request ran with Auto Roll on
         self._clear_on_roll_end = True
         self._busy = threading.Event()
@@ -327,6 +416,7 @@ class CaptureWorker(QObject):
             self._light = None
         self._align_unsupported = False
         self._align_slope = None
+        self._spacing.reset("light reconnect")
         self._light = open_light(port or None)
         self._light_port = port
         if hasattr(self._light, "cancel_event"):
@@ -375,6 +465,7 @@ class CaptureWorker(QObject):
             return False
         self._roll_frames = frames
         self._strip_frames = 0
+        self._spacing.reset("roll end")
         self._roll_ended.set()
         if self._clear_on_roll_end and self._light is not None:
             threading.Thread(target=self._clear_tail, name="dock-clear", daemon=True).start()
@@ -444,6 +535,7 @@ class CaptureWorker(QObject):
                 self.dock_admin_result.emit(action, light.read_settings())
             elif action == "pitch":
                 data = payload if isinstance(payload, dict) else {}
+                self._spacing.reset("pitch change")
                 light.set_fixed_feed(bool(data["on"]), data.get("pitch_mm"))
                 self.dock_admin_result.emit(action, light.read_settings())
             elif action == "plan":
@@ -462,6 +554,7 @@ class CaptureWorker(QObject):
                 direction = -1 if data.get("direction", 1) < 0 else 1
                 moved = frames_to_move * pitch * direction
                 if moved:
+                    self._spacing.break_chain()
                     before = getattr(light, "position_mm", None)
                     started_mm = float(before() if callable(before) else before or 0.0)
                     logger.info("window plan: moving %.1f mm from %.2f mm", moved, started_mm)
@@ -542,6 +635,7 @@ class CaptureWorker(QObject):
             light = self._ensure_light(port)
             verb, _, argument = action.partition(" ")
             if verb == "resync":
+                self._spacing.reset("resync")
                 light.resync()
                 self.transport_done.emit(action)
                 return
@@ -573,6 +667,10 @@ class CaptureWorker(QObject):
                     self.status.emit(tr("Stored this light on the Dock."))
                 self.transport_done.emit(action)
                 return
+            if verb in ("insert", "eject", "format"):
+                self._spacing.reset(verb)
+            else:
+                self._spacing.break_chain()
             if verb == "goto":
                 move = partial(light.goto_frame, int(argument))
             elif verb == "next":
@@ -743,12 +841,19 @@ class CaptureWorker(QObject):
             if req.autoroll:
                 before = light.position_mm()
                 pitch = light.pitch_mm
+                distance = pitch
+                if isinstance(light, LentoDock):
+                    distance = self._spacing.next_advance(before, pitch, self._centered, req.frame_number)
+                    advance = partial(advance, distance)
+            else:
+                self._spacing.break_chain()
             advance()
             if req.autoroll:
                 after = light.position_mm()
                 logger.info("auto roll advance: %.2f mm -> %.2f mm (pitch %.2f mm)", before, after, pitch)
-                if abs(after - before - pitch) > 3:
+                if abs(after - before - distance) > 3:
                     self.status.emit(tr("Searching for the next frame border…"))
+                    self._spacing.break_chain()
                     light.find_next_border()
                 if self._roll_ended.is_set() or self._cancel.is_set():
                     return
@@ -766,6 +871,7 @@ class CaptureWorker(QObject):
                 self.scan_requested.emit()
         except Exception as e:
             # A failed advance must not discard RAW files that already landed.
+            self._spacing.break_chain()
             self.status.emit(tr("Film advance failed: {error}", error=str(e)))
         finally:
             self.dock_event.emit("transport_idle", {})
@@ -775,6 +881,9 @@ class CaptureWorker(QObject):
         _t0 = time.perf_counter()
         self._busy.set()
         self._roll_ended.clear()
+        self._centered = False
+        if req.is_retake:
+            self._spacing.break_chain()
         self._clear_on_roll_end = req.clear_on_roll_end
         if req.autoroll and not self._autoroll_session:
             self._strip_frames = 0
@@ -896,6 +1005,7 @@ class CaptureWorker(QObject):
                         raise CaptureError("Dock capture stopped")
                     logger.info("auto roll skipping clear film without an exposure")
                     self.dock_event.emit("transport_busy", {})
+                    self._spacing.break_chain()
                     try:
                         light.advance()
                     finally:
@@ -907,6 +1017,7 @@ class CaptureWorker(QObject):
             if req.autoalign and hasattr(light, "nudge_mm"):
                 try:
                     aligned = self._align_frame(light, req.levels)
+                    self._centered = bool(aligned)
                 except Exception as exc:  # noqa: BLE001 — alignment must not lose the scan
                     logger.warning("frame auto-align failed: %s", exc)
                     aligned = True

@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 import time
 
-from negpy.desktop.workers.capture_worker import CalibrationRequest, CaptureRequest, CaptureWorker, SensorResponseRequest
-from negpy.infrastructure.capture.lento_dock import DockEvent
+from negpy.desktop.workers.capture_worker import CalibrationRequest, CaptureRequest, CaptureWorker, RollSpacing, SensorResponseRequest
+from negpy.infrastructure.capture.lento_dock import DockEvent, LentoDock
 from negpy.services.capture.calibration import Roi
 
 
@@ -1634,3 +1634,432 @@ def test_a_new_auto_roll_session_starts_the_strip_count_over(qapp, monkeypatch):
     _auto_roll(monkeypatch, worker, light, heard, expected=5, shots=1, first=4)
 
     assert worker._strip_frames == 1
+
+
+class _Film:
+    """A strip on a carriage with a position readout. Frame k is centered at origin + k * spacing,
+    moved by misplaced[k] where the align misreads it. `moves` holds every move_mm distance and
+    `nudges` every align trim; `slip` is extra travel on the next move."""
+
+    def __init__(self, spacing=37.5, misplaced=None) -> None:
+        self.spacing, self.misplaced = spacing, misplaced or {}
+        self.origin = self.position = self.slip = 0.0
+        self.searches = 0
+        self.connected = True
+        self.fail_move = False
+        self.moves: list[float] = []
+        self.nudges: list[float] = []
+
+    def center(self, frame: int) -> float:
+        return self.origin + frame * self.spacing + self.misplaced.get(frame, 0.0)
+
+    def under_gate(self) -> int:
+        return round((self.position - self.origin) / self.spacing)
+
+    def position_mm(self) -> float:
+        return self.position
+
+    def move_mm(self, delta: float) -> None:
+        self.moves.append(delta)
+        self.position += delta + self.slip
+        self.slip = 0.0
+        if self.fail_move:
+            self.fail_move = False
+            raise RuntimeError("Dock movement stopped")
+
+    def nudge_mm(self, delta: float) -> None:
+        self.nudges.append(delta)
+        self.position += delta
+
+    def find_next_border(self) -> None:
+        self.searches += 1
+
+    def film_present(self) -> bool:
+        return True
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def ready_for_capture(self) -> None:
+        pass
+
+    def set_color(self, **_channels) -> None:
+        pass
+
+
+class _PlainFilm(_Film):
+    """A transport that is not a Lento Dock: its advance() takes no distance."""
+
+    pitch_mm = 38.0
+
+    def advance(self) -> None:
+        self.move_mm(self.pitch_mm)
+
+
+class _FilmDock(_Film, LentoDock):
+    """The Lento Dock driver on that strip with no serial port, so advance() and the frame count are the driver's own."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        _Film.__init__(self, *args, **kwargs)
+        self._pitch, self._frame_index, self.needs_sync = 38.0, 0, False
+
+    def stop_motion(self) -> None:
+        pass
+
+    def update_filmcfg(self, **_changes) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def resync(self) -> None:
+        pass
+
+    def insert(self) -> None:
+        self._frame_index = 1
+
+    def eject(self) -> None:
+        self._frame_index = 0
+
+    def format(self, value: str) -> None:
+        self._pitch = self.PITCH_MM.get(value, self._pitch)
+
+    def set_fixed_feed(self, on: bool, pitch_mm=None) -> None:
+        self._pitch = pitch_mm if on and pitch_mm else self._pitch
+
+    def read_settings(self) -> dict:
+        return {}
+
+    def frame_position(self) -> tuple[int, int]:
+        return self._frame_index - 1, self._frame_index
+
+    def window_fill_reply(self) -> str:
+        return "WINFILL need=76"
+
+
+def _rig(monkeypatch, light, *, gives_up=(), raises=()):
+    """A worker holding `light` that shoots a mock camera and aligns as the real align ends: the frame under the
+    gate centered to within its 0.12 mm dead band. A frame in `gives_up` or `raises` fails its align once."""
+    from negpy.desktop.workers import capture_worker
+
+    gives_up, raises = set(gives_up), set(raises)
+
+    def align(held, _levels) -> bool:
+        frame = held.under_gate()
+        if frame in raises:
+            raises.discard(frame)
+            raise RuntimeError("Dock movement stopped")
+        if frame in gives_up:
+            gives_up.discard(frame)
+            return False
+        error = held.center(frame) - held.position
+        if abs(error) >= 0.12:
+            held.nudge_mm(error)
+        return True
+
+    worker = CaptureWorker()
+    service = SimpleNamespace(capture_triplet=MagicMock(return_value=SimpleNamespace(paths=["r", "g", "b"])))
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: object())
+    monkeypatch.setattr(worker, "_align_frame", align)
+    monkeypatch.setattr(capture_worker, "CaptureService", lambda *_: service)
+    worker._light, worker._light_port = light, ""
+    return worker
+
+
+def _roll(worker, frames, first=1, **fields):
+    """Auto Roll `frames` frames from frame `first`, each with its align and its shot, as the sidebar chains them."""
+    fields.setdefault("autoroll", True)
+    for number in range(first, first + frames):
+        worker.run_capture(CaptureRequest("Roll", number, "", (116, 205, 70), clear_on_roll_end=False, **fields))
+
+
+def test_auto_roll_learns_the_strips_spacing_then_advances_by_it(qapp, monkeypatch, caplog):
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 7)
+
+    assert light.moves == [38.0] * 3 + [37.5] * 4  # the third sample needs four frames
+    assert light.nudges == pytest.approx([-0.5] * 3)  # and then the align has nothing left to trim
+    assert "auto roll spacing: 37.50 mm from 3 frames (pitch 38.00 mm)" in caplog.text
+    assert light.frame_position() == (6, 7)  # the driver counts a frame for the learned advance too
+
+
+def test_a_misread_frame_does_not_move_the_learned_spacing(qapp, monkeypatch, caplog):
+    light = _FilmDock(spacing=37.5, misplaced={6: -1.6})  # the align stops frame 7 1.6 mm short
+    worker = _rig(monkeypatch, light)
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 10)
+
+    assert light.moves[3:] == [37.5] * 7
+    assert "frame 7 sample 35.90 mm is 1.60 mm off the 37.50 mm median, align may have misread it" in caplog.text
+    assert "frame 8 sample 39.10 mm is 1.60 mm off the 37.50 mm median" in caplog.text  # the next frame pays for it
+    assert "back to the pitch" not in caplog.text
+
+
+def test_frames_that_do_not_agree_keep_the_pitch(qapp, monkeypatch):
+    light = _FilmDock(spacing=37.5, misplaced={k: 0.6 * (-1) ** k for k in range(12)})  # misread alternately long and short
+    worker = _rig(monkeypatch, light)
+
+    _roll(worker, 10)
+
+    assert light.moves == [38.0] * 10
+
+
+@pytest.mark.parametrize(("spacing", "advance"), [(36.6, 36.6), (39.4, 39.4), (36.5, 36.5), (36.4, 38.0), (39.6, 38.0), (35.0, 38.0)])
+def test_the_learned_spacing_stays_within_1_5_mm_of_the_pitch(qapp, monkeypatch, spacing, advance):
+    light = _FilmDock(spacing=spacing)
+    worker = _rig(monkeypatch, light)
+
+    _roll(worker, 8)
+
+    assert light.moves[-1] == advance
+
+
+def test_the_border_search_compares_the_move_with_the_distance_sent(qapp, monkeypatch):
+    light = _FilmDock(spacing=36.5)
+    worker = _rig(monkeypatch, light)
+    _roll(worker, 6)  # advancing by 36.5 now
+    light.slip = 4.0  # 2.5 mm over the pitch, 4 mm over what was sent
+
+    _roll(worker, 1)
+
+    assert light.searches == 1
+
+
+def test_other_transports_advance_by_their_own_pitch_and_learn_nothing(qapp, monkeypatch):
+    light = _PlainFilm(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+    heard = _listen(worker)
+
+    _roll(worker, 8)
+
+    assert light.moves == [38.0] * 8
+    assert worker._spacing.samples == ()
+    assert len(heard.scans) == 8 and not any("Film advance failed" in text for text in heard.statuses)
+
+
+@pytest.mark.parametrize("trigger", ["insert", "eject", "roll end", "light reconnect", "pitch change", "format change", "resync"])
+def test_each_reset_point_starts_the_strip_over(qapp, monkeypatch, trigger):
+    from negpy.desktop.workers import capture_worker
+
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+    _roll(worker, 5)
+    assert light.moves[-1] == 37.5 and len(worker._spacing.samples) == 4
+
+    if trigger in ("insert", "eject", "resync"):
+        worker.transport(trigger, "")
+    elif trigger == "roll end":
+        worker._end_roll(force=True)
+    elif trigger == "light reconnect":
+        replacement = _FilmDock(spacing=37.5)
+        monkeypatch.setattr(capture_worker, "open_light", lambda _port: replacement)
+        light.connected = False
+        worker._ensure_light("")
+    elif trigger == "pitch change":
+        worker.dock_admin("pitch", {"on": True, "pitch_mm": 38.0})
+    else:
+        worker.transport("format CUSTOM", "")  # a format with no pitch of its own, so only the reset can tell
+    assert worker._spacing.samples == ()
+
+    held = worker._light
+    _roll(worker, 1)
+    assert held.moves[-1] == 38.0
+
+
+@pytest.mark.parametrize("trigger", ["retake", "jog", "prev and next", "window plan", "scan with Auto Roll off"])
+def test_a_move_between_frames_ends_the_chain(qapp, monkeypatch, trigger):
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+    _roll(worker, 5)
+    assert len(worker._spacing.samples) == 4
+    # Each trigger nets zero movement, so a reading across it would still pass as one frame: only the break keeps it out.
+
+    if trigger == "retake":
+        _roll(worker, 1, is_retake=True)
+    elif trigger == "jog":
+        worker.transport("nudge 0.4", "")
+    elif trigger == "prev and next":
+        worker.transport("prev", "")
+        worker.transport("next", "")
+    elif trigger == "window plan":
+        worker.dock_admin("plan", {"pitch_mm": 38, "frames": 1})
+        worker.dock_admin("plan", {"pitch_mm": 38, "frames": 1, "direction": -1})
+    else:
+        light.slip = -38.0
+        _roll(worker, 1, autoroll=False)
+        assert light.moves[-1] == 38.0  # the learned spacing is for Auto Roll only
+
+    _roll(worker, 1)  # the frame after the move starts a chain
+    assert len(worker._spacing.samples) == 4
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 5
+
+
+def test_a_clear_film_skip_ends_the_chain(qapp, monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+    _roll(worker, 5)
+    clear = iter([True, False])
+    camera = SimpleNamespace(is_running=lambda: True, preview_sequence=lambda: 0, wait_preview_frame=lambda *a, **kw: (object(), 1))
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(capture_worker, "is_clear_film", lambda _frame: next(clear))
+    monkeypatch.setattr(capture_worker.time, "sleep", lambda _: None)
+
+    light.slip = -38.0  # the skip moves nothing, so only the break keeps the next reading out
+    _roll(worker, 1)
+    assert light.moves[-2:] == [38.0, 37.5]
+    assert len(worker._spacing.samples) == 4
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: object())
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 5
+
+
+def test_a_border_search_ends_the_chain(qapp, monkeypatch):
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+    _roll(worker, 5)
+    light.slip = 5.0
+
+    _roll(worker, 1)  # this frame still counts: its advance is what slipped
+    assert (light.searches, len(worker._spacing.samples)) == (1, 5)
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 5
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 6
+
+
+def test_an_advance_that_fails_after_the_film_moved_ends_the_chain(qapp, monkeypatch):
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+    heard = _listen(worker)
+    _roll(worker, 5)
+
+    light.fail_move = True  # a Stop during the move surfaces once the carriage has gone
+    _roll(worker, 1)  # this frame still counts: the failure comes after its reading
+    assert "Film advance failed: Dock movement stopped" in heard.statuses
+    assert len(worker._spacing.samples) == 5
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 5
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 6
+
+
+@pytest.mark.parametrize("failure", ["gives up", "raises"])
+def test_a_frame_the_align_did_not_center_gives_no_sample_either_side(qapp, monkeypatch, failure):
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light, gives_up={5} if failure == "gives up" else (), raises={5} if failure == "raises" else ())
+    _roll(worker, 5)
+    assert len(worker._spacing.samples) == 4
+
+    _roll(worker, 1)  # frame 6: not centered, so its position says nothing
+    assert len(worker._spacing.samples) == 4
+    _roll(worker, 1)  # frame 7 would measure from frame 6
+    assert len(worker._spacing.samples) == 4
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 5
+
+
+def test_nothing_is_learned_with_auto_align_off(qapp, monkeypatch):
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+
+    _roll(worker, 8, autoalign=False)
+
+    assert light.moves == [38.0] * 8 and worker._spacing.samples == ()
+
+
+def test_a_rebased_position_is_dropped_and_the_next_frame_starts_a_chain(qapp, monkeypatch, caplog):
+    light = _FilmDock(spacing=37.5)
+    worker = _rig(monkeypatch, light)
+    _roll(worker, 5)
+    light.position -= 1400.0  # the Dock moves its baseline
+    light.origin -= 1400.0
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 1, first=6)
+    assert len(worker._spacing.samples) == 4
+    assert "frame 6 dropped a -1362.50 mm gap" in caplog.text
+    _roll(worker, 1)
+    assert len(worker._spacing.samples) == 5
+    assert light.moves[-1] == 37.5
+
+
+def _chain(gaps, pitch=38.0, spacing=None):
+    """Feed one centered chain to RollSpacing, frames `gaps` mm apart. Return the distance asked at each frame."""
+    spacing = spacing or RollSpacing()
+    position, asked = 0.0, [spacing.next_advance(0.0, pitch, True)]
+    for gap in gaps:
+        position += gap
+        asked.append(spacing.next_advance(position, pitch, True))
+    return asked
+
+
+def test_three_samples_are_the_fewest_that_count():
+    assert _chain([37.5, 37.5, 37.5]) == [38.0, 38.0, 38.0, 37.5]
+
+
+@pytest.mark.parametrize(("gaps", "learned"), [([37.3, 37.5, 37.7], 37.5), ([37.2, 37.5, 37.8], 38.0), ([37.5, 37.5, 37.0, 38.0], 37.5)])
+def test_the_samples_must_agree_within_a_quarter_millimetre(gaps, learned):
+    assert _chain(gaps)[-1] == learned
+
+
+@pytest.mark.parametrize(("gap", "learned"), [(36.5, 36.5), (36.49, 38.0), (39.5, 39.5), (39.51, 38.0)])
+def test_the_median_must_lie_within_1_5_mm_of_the_pitch(gap, learned):
+    assert _chain([gap] * 3)[-1] == learned
+
+
+def test_the_last_eight_samples_are_the_ones_that_count():
+    spacing = RollSpacing()
+
+    asked = _chain([37.5] * 8 + [36.5] * 8, spacing=spacing)  # a wider window would read the two halves as disagreeing
+
+    assert len(spacing.samples) == 8 and asked[-1] == 36.5
+
+
+@pytest.mark.parametrize(("gap", "kept"), [(41.0, 1), (35.0, 1), (41.01, 0), (34.99, 0), (-1362.5, 0)])
+def test_a_gap_beyond_what_align_can_trim_is_no_sample(gap, kept):
+    spacing = RollSpacing()
+    spacing.next_advance(0.0, 38.0, True)
+    spacing.next_advance(gap, 38.0, True)
+    assert len(spacing.samples) == kept
+
+
+def test_a_gap_is_judged_against_the_distance_sent_not_the_pitch():
+    spacing = RollSpacing()
+
+    _chain([36.5] * 3 + [34.9], spacing=spacing)  # 3.1 mm under the pitch, 1.6 mm under the 36.5 mm sent
+
+    assert len(spacing.samples) == 4
+
+
+def test_a_new_pitch_forgets_the_samples_taken_at_the_old_one():
+    spacing = RollSpacing()
+    assert _chain([37.5] * 3, spacing=spacing)[-1] == 37.5
+    assert spacing.next_advance(200.0, 19.0, True) == 19.0
+    assert spacing.samples == ()
+
+
+def test_a_broken_chain_takes_no_sample_and_the_next_frame_starts_another():
+    spacing = RollSpacing()
+    spacing.next_advance(0.0, 38.0, True)
+    spacing.break_chain()
+    spacing.next_advance(37.5, 38.0, True)
+    assert spacing.samples == ()
+    spacing.next_advance(75.0, 38.0, True)
+    assert spacing.samples == (37.5,)
+
+
+def test_an_uncentered_frame_ends_the_chain_whatever_its_position_says():
+    spacing = RollSpacing()
+    spacing.next_advance(0.0, 38.0, True)
+    spacing.next_advance(37.5, 38.0, False)
+    spacing.next_advance(37.5, 38.0, True)  # 37.5 mm from the first reading, which the uncentered frame ended
+    assert spacing.samples == ()
+    spacing.next_advance(75.0, 38.0, True)
+    assert spacing.samples == (37.5,)
