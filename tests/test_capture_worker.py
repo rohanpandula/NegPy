@@ -1289,6 +1289,46 @@ def test_alignment_restores_probe_when_the_edge_does_not_move(qapp, monkeypatch)
     assert light.moves == [0.8, -0.8]
 
 
+def test_alignment_keeps_its_trusted_response_over_a_lagging_preview(qapp, monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    light = _AlignLight()
+    camera = _AlignCamera()
+    camera.light = light
+    worker = CaptureWorker()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(capture_worker.time, "sleep", lambda _: None)
+    assert worker._align_frame(light, (255, 255, 255))  # learns the response
+    assert worker._align_slope is not None
+
+    # The next frame lands 1.5 mm off, and the preview lags two frames behind the 0.8 mm probe,
+    # so the probe reads as a move that barely happened (the 5 mm overshoot on a real roll).
+    light.position_mm, light.moves = 1.5, []
+    live = camera.wait_preview_frame
+    before_probe, _ = live()
+    lagging = {"frames": 0}
+
+    def preview(after_seq=-1, timeout=1.5):
+        if lagging["frames"]:
+            lagging["frames"] -= 1
+            camera.seq += 1
+            return before_probe, camera.seq
+        return live(after_seq, timeout)
+
+    nudge = light.nudge_mm
+
+    def probe_then_lag(delta):
+        nudge(delta)
+        if len(light.moves) == 1:
+            lagging["frames"] = 2
+
+    camera.wait_preview_frame = preview
+    light.nudge_mm = probe_then_lag
+    assert worker._align_frame(light, (255, 255, 255))
+    assert abs(light.position_mm) < 0.35
+    assert max(abs(move) for move in light.moves) < 2.5
+
+
 @pytest.mark.parametrize("presence", [(False,), (True, False)])
 def test_roll_end_after_alignment_never_starts_the_shutter(qapp, monkeypatch, presence):
     worker = CaptureWorker()

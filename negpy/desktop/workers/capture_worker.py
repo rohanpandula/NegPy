@@ -196,6 +196,8 @@ class CaptureWorker(QObject):
         self._light: Optional[object] = None
         self._light_port = ""
         self._align_unsupported = False
+        self._align_slope: Optional[float] = None  # the response the last successful align confirmed
+        self._align_moved = False  # the last align moved the film past its probe
         self._paused = threading.Event()
         self._roll_frames = 0
         self._expected_frames = 0
@@ -324,6 +326,7 @@ class CaptureWorker(QObject):
                 logger.exception("error closing previous Scanlight connection")
             self._light = None
         self._align_unsupported = False
+        self._align_slope = None
         self._light = open_light(port or None)
         self._light_port = port
         if hasattr(self._light, "cancel_event"):
@@ -600,6 +603,7 @@ class CaptureWorker(QObject):
 
     def _align_frame(self, light, levels: tuple[int, int, int]) -> bool:
         """Centre the frame horizontally from live-view edges, self-calibrating the nudge sign."""
+        self._align_moved = False
         camera = self._acquire_camera()
         if self._align_unsupported:
             self.status.emit(tr("Align: live view is not supported on this body."))
@@ -628,8 +632,12 @@ class CaptureWorker(QObject):
         time.sleep(0.35)
         seq = camera.preview_sequence()
 
-        def _measure():
+        def _measure(settle: bool = False):
             nonlocal seq
+            if settle:
+                # The first preview after a move can have been exposed while the film still slid,
+                # and it reads as a move that barely happened: measure the one after it.
+                _, seq = camera.wait_preview_frame(seq, timeout=1.5)
             frame, seq = camera.wait_preview_frame(seq, timeout=1.5)
             if frame is None:
                 return None
@@ -650,13 +658,19 @@ class CaptureWorker(QObject):
         self.status.emit(tr("Align: measuring…"))
         light.nudge_mm(0.8)
         time.sleep(0.4)
-        second = _measure()
+        second = _measure(settle=True)
         if second is None or second.confidence < 0.25:
             light.nudge_mm(-0.8)
             self.status.emit(tr("Align: frame edge lost while measuring."))
             return False
         slope = (second.error_mm - first.error_mm) / 0.8
         logger.info("auto align response %.3f measured mm per motor mm", slope)
+        trusted = self._align_slope
+        if trusted is not None and (slope * trusted <= 0 or not 0.5 <= abs(slope / trusted) <= 2.0):
+            # The optics and the transport do not change between frames, so a response that flips
+            # sign or halves is a misread preview. Acting on one overshot a frame by 5 mm.
+            logger.warning("auto align response %.3f disagrees with the trusted %.3f; using the trusted one", slope, trusted)
+            slope = trusted
         if abs(slope) < 0.2:
             light.nudge_mm(-0.8)
             self.status.emit(tr("Align: edge did not respond to the transport."))
@@ -667,10 +681,12 @@ class CaptureWorker(QObject):
         for _ in range(5):
             if abs(final.error_mm) < 0.12 or abs(delta) < 0.04:
                 break
+            self._align_moved = True
             light.nudge_mm(delta)
             time.sleep(0.4)
-            measured = _measure()
+            measured = _measure(settle=True)
             if measured is None or measured.confidence < 0.25:
+                self._align_slope = None
                 self.status.emit(tr("Align: frame edge lost while measuring."))
                 return False
             response = (measured.error_mm - final.error_mm) / delta
@@ -681,6 +697,8 @@ class CaptureWorker(QObject):
         remaining = abs(final.error_mm)
         self.status.emit(tr("Aligned frame ({error:.2f} mm out).", error=remaining))
         logger.info("auto align residual %.3f mm", remaining)
+        # A miss forgets the trusted response, so a rig that really changed is learned again.
+        self._align_slope = slope if remaining < 0.3 else None
         return remaining < 0.3
 
     @pyqtSlot(int, int, int, int, str)
@@ -888,9 +906,14 @@ class CaptureWorker(QObject):
                     raise CaptureError("No picture found after eight clear-film advances; check the film and exposure.")
             if req.autoalign and hasattr(light, "nudge_mm"):
                 try:
-                    self._align_frame(light, req.levels)
+                    aligned = self._align_frame(light, req.levels)
                 except Exception as exc:  # noqa: BLE001 — alignment must not lose the scan
                     logger.warning("frame auto-align failed: %s", exc)
+                    aligned = True
+                if req.autoroll and not aligned and self._align_moved:
+                    # The align moved the film and could not centre it, so the frame would be shot
+                    # off-centre: Auto Roll stops for a look instead of saving it.
+                    raise CaptureError(f"Frame {req.frame_number} could not be centered. Check the framing, then start Scan to resume.")
             if _finish_empty_roll():
                 return
             if req.white_mode:  # one broadband white exposure (slide / B&W), no RGB triplet
