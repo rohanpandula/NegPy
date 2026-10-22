@@ -64,10 +64,11 @@
 - Baseline: **9787 passed, 51 skipped, 14 deselected, 99 subtests passed**,
   original job `bash-9b52a5536e6047ca`, independently reproduced in
   `/tmp/negpy-handoff-baseline-tests.log`.
-- Current integration full suite: running in
-  `/tmp/negpy-conservative-full-suite.log` (exec session 59457). It started before
-  the final faint-rebate threshold/margin adjustment; the targeted run below
-  covers those final changes. Do not report this full run as finished until read.
+- Integration full suite: **9766 passed, 51 skipped, 14 deselected, 99 subtests
+  passed** in 330.69s, `/tmp/negpy-conservative-full-suite.log`. It started before
+  the final faint-rebate threshold/margin adjustment; the 377-test targeted run
+  below covers those final changes. The final resolution/real-frame cases also
+  passed separately after their last assertion/comment adjustment (3 passed).
 - Final geometry/autocrop/batch checks: **377 passed** in 8.08s,
   `/tmp/negpy-bright-border-tests.log`. Earlier crop/import/sidebar run: 601 passed.
 - Discovery, transport reliability and deterministic timing test: 23 passed.
@@ -113,7 +114,7 @@
   R116/G205/B70, ISO80, shutter1/6, channel delay845ms. Auto Roll is **off**.
   Clear tail and Auto-align remain selected. Capture output:
   `/Users/rohan/Desktop/negpyscan` (51 session entries, including initial loose RAW).
-- Preserve captures. About 10GB remain; each RGB frame is roughly 350MB.
+- Preserve captures. About 6.8GB remain after the test run; each RGB frame is roughly 350MB.
 - Repeated restarts are disruptive. Only reload for a required code change, and
   verify the previous process has exited before launching another.
 - User authorized alternate native UI automation. `/tmp/axd`, `/tmp/winlist`,
@@ -127,6 +128,7 @@
 
 ## Git handoff
 
+- Implementation commit: `e93ccfa3` (followed by this validation record).
 - All implementation is in `/Users/rohan/Projects/negpy-lento-fixes`, branch
   `codex/lento-fixes`, based on `9878cd49`. Main `lento-dock` remains unchanged.
 - Do not merge until the remaining physical gates above are resolved. No push or
