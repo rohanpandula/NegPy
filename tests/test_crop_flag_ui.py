@@ -94,6 +94,27 @@ def test_the_hint_says_loose_when_no_frame_lent_the_crop(qapp):
     assert sidebar.crop_hint.text() == "Edges unclear here, so the crop is loose. Check it."
 
 
+def test_the_hint_says_the_crop_follows_the_roll_when_the_roll_placed_it(qapp):
+    sidebar, controller = _sidebar()
+    flagged = _flagged(controller.state.config)
+    controller.state.config = replace(flagged, geometry=replace(flagged.geometry, crop_from_roll=True))
+
+    sidebar.sync_ui()
+
+    assert not sidebar.crop_hint.isHidden()
+    assert sidebar.crop_hint.text() == "This frame did not match the rest of the roll, so its crop follows the roll. Check it."
+
+
+def test_a_crop_the_roll_placed_without_a_flag_shows_no_hint(qapp):
+    sidebar, controller = _sidebar()
+    config = controller.state.config
+    controller.state.config = replace(config, geometry=replace(config.geometry, crop_from_roll=True))
+
+    sidebar.sync_ui()
+
+    assert sidebar.crop_hint.isHidden() and sidebar.looks_right_btn.isHidden()
+
+
 def test_the_hint_and_looks_right_show_only_on_a_flagged_crop(qapp):
     sidebar, controller = _sidebar()
     assert sidebar.crop_hint.isHidden() and sidebar.looks_right_btn.isHidden()

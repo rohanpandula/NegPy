@@ -23,7 +23,7 @@ from negpy.services.rendering.preview_manager import PreviewManager
 LOOSE = (0.01, 0.0, 1.0, 1.0)  # what the threshold fallback leaves: nearly the whole frame
 RECT_1 = (0.12, 0.10, 0.88, 0.90)
 RECT_2 = (0.13, 0.10, 0.89, 0.90)
-FLAG = {"crop_uncertain", "crop_source_frame"}
+FLAG = {"crop_uncertain", "crop_source_frame", "crop_from_roll"}
 
 
 def _frame(number, rect=None, roll="R", uncertain=False, **geometry) -> WorkspaceConfig:
@@ -38,6 +38,18 @@ def _frame(number, rect=None, roll="R", uncertain=False, **geometry) -> Workspac
 
 def _flags(config: WorkspaceConfig) -> tuple:
     return config.geometry.crop_uncertain, config.geometry.crop_source_frame
+
+
+def _rect(w=0.84, h=0.75, cx=0.50, cy=0.46):
+    return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+
+
+def _size(rect):
+    return rect[2] - rect[0], rect[3] - rect[1]
+
+
+def _centre(rect):
+    return (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
 
 
 @pytest.fixture
@@ -123,6 +135,32 @@ def test_a_weak_crop_borrows_the_rect_of_the_nearest_earlier_confident_frame(ctl
     assert ctl.controller._thumb_config is None
 
 
+def test_a_replaced_crop_renders_against_bounds_metered_inside_it(ctl):
+    ctl.save("h2", _frame(2, RECT_2))
+    process = replace(ctl.state.config.process, local_floors=(0.1, 0.1, 0.1), local_ceils=(0.9, 0.9, 0.9))  # metered in the painted crop
+    ctl.state.config = replace(ctl.state.config, process=process)
+    with patch("negpy.desktop.controller.QTimer.singleShot") as later:
+        _freeze(ctl, LOOSE, weak=True)
+
+    later.call_args.args[1]()
+
+    assert ctl.state.config.process.local_floors == (0.0, 0.0, 0.0) and ctl.state.config.process.local_ceils == (0.0, 0.0, 0.0)
+    assert ctl.repo.load_file_settings("h4").process.local_floors == (0.0, 0.0, 0.0)
+    ctl.controller.request_render.assert_called_once_with()
+
+
+def test_locked_bounds_survive_a_replaced_crop(ctl):
+    ctl.save("h2", _frame(2, RECT_2))
+    process = replace(ctl.state.config.process, local_floors=(0.1, 0.1, 0.1), local_ceils=(0.9, 0.9, 0.9), lock_bounds=True)
+    ctl.state.config = replace(ctl.state.config, process=process)
+    with patch("negpy.desktop.controller.QTimer.singleShot") as later:
+        _freeze(ctl, LOOSE, weak=True)
+
+    later.call_args.args[1]()
+
+    assert ctl.state.config.process.local_floors == (0.1, 0.1, 0.1)
+
+
 def test_with_no_confident_frame_yet_the_loose_crop_stays_and_is_flagged(ctl):
     with patch("negpy.desktop.controller.QTimer.singleShot") as later:
         _freeze(ctl, LOOSE, weak=True)
@@ -189,6 +227,139 @@ def test_the_nearest_earlier_frame_wins_then_the_nearest_later_one():
     assert crop_donor(_frame(1), [three, two]) is two  # none earlier: the nearest later
     assert crop_donor(_frame(None), [one, two]) is two  # an unnumbered frame is the newest
     assert crop_donor(_frame(4), []) is None
+
+
+# --- A roll whose crops agree places the frame ----------------------------------------------
+
+
+def _tight_roll(ctl, count=4) -> None:
+    """Saved frames, besides the open h4, whose measured crops agree to a few thousandths."""
+    for index, file_hash in enumerate(("h1", "h2", "h3", "h5", "h6", "h7")[:count]):
+        if all(a["hash"] != file_hash for a in ctl.state.uploaded_files):
+            ctl.state.uploaded_files.append({"name": f"{file_hash}.tif", "path": f"/r/{file_hash}.tif", "hash": file_hash})
+        wobble = 0.002 * (index % 3 - 1)
+        ctl.save(file_hash, _frame(index + 1, _rect(0.84 + wobble, 0.75 + wobble, 0.50 + 0.001 * (index % 2))))
+
+
+def test_a_weak_frame_takes_the_roll_crop_once_four_frames_agree(ctl):
+    _tight_roll(ctl, 4)
+
+    with patch("negpy.desktop.controller.QTimer.singleShot") as later:
+        _freeze(ctl, LOOSE, weak=True)
+
+    geometry = ctl.state.config.geometry
+    assert _size(geometry.crop_rect) == pytest.approx((0.84, 0.75), abs=0.002)
+    assert _centre(geometry.crop_rect) == pytest.approx((0.505, 0.46), abs=0.002)  # its own x, the roll's y
+    assert _flags(ctl.state.config) == (True, None) and geometry.crop_from_roll is True
+    assert ctl.repo.load_file_settings("h4").geometry == geometry
+    later.assert_called_once()  # the stored rect is not what the render painted
+
+
+def test_with_two_frames_a_weak_frame_still_borrows_and_flags_like_today(ctl):
+    _tight_roll(ctl, 2)
+
+    with patch("negpy.desktop.controller.QTimer.singleShot"):
+        _freeze(ctl, LOOSE, weak=True)
+
+    assert ctl.state.config.geometry.crop_rect == ctl.repo.load_file_settings("h2").geometry.crop_rect
+    assert _flags(ctl.state.config) == (True, 2) and ctl.state.config.geometry.crop_from_roll is False
+
+
+def test_a_confident_frame_of_the_wrong_size_is_fixed_without_a_flag(ctl):
+    _tight_roll(ctl)
+
+    with patch("negpy.desktop.controller.QTimer.singleShot") as later:
+        _freeze(ctl, _rect(0.99, 0.88, 0.505, 0.452), weak=False)
+
+    geometry = ctl.state.config.geometry
+    assert _size(geometry.crop_rect) == pytest.approx((0.84, 0.75), abs=0.002)
+    assert _centre(geometry.crop_rect) == pytest.approx((0.505, 0.452))
+    assert _flags(ctl.state.config) == (False, None) and geometry.crop_from_roll is True
+    later.assert_called_once()
+
+
+def test_a_frame_far_from_the_roll_gets_the_roll_centre_and_a_flag(ctl):
+    _tight_roll(ctl)
+
+    with patch("negpy.desktop.controller.QTimer.singleShot"):
+        _freeze(ctl, _rect(0.38, 0.75, 0.19, 0.46), weak=False)  # half a frame
+
+    geometry = ctl.state.config.geometry
+    assert _centre(geometry.crop_rect) == pytest.approx((0.50, 0.46), abs=0.002)
+    assert _flags(ctl.state.config) == (True, None) and geometry.crop_from_roll is True
+
+
+def test_a_confident_frame_of_the_rolls_size_is_stored_as_found(ctl):
+    _tight_roll(ctl)
+    found = _rect(0.845, 0.752, 0.52, 0.47)
+
+    with patch("negpy.desktop.controller.QTimer.singleShot") as later:
+        _freeze(ctl, found, weak=False)
+
+    assert ctl.state.config.geometry.crop_rect == found
+    assert _flags(ctl.state.config) == (False, None) and ctl.state.config.geometry.crop_from_roll is False
+    later.assert_not_called()
+
+
+def test_a_frame_that_found_no_rect_takes_the_roll_crop_flagged(ctl):
+    _tight_roll(ctl)
+    squared = replace(ctl.state.config.geometry, autocrop_square=True)
+    ctl.state.config = replace(ctl.state.config, geometry=squared)
+    key = autocrop_detection_key(squared)
+
+    with patch("negpy.desktop.controller.QTimer.singleShot") as later:
+        ctl.controller._freeze_resolved_auto_crop({"autocrop_resolved": ArmedCrop(None, key, None, True, False)})
+
+    geometry = ctl.state.config.geometry
+    assert _centre(geometry.crop_rect) == pytest.approx((0.50, 0.46), abs=0.002)
+    assert _flags(ctl.state.config) == (True, None) and geometry.crop_from_roll is True
+    assert geometry.autocrop_squared is True and geometry.crop_detect_key == key
+    later.assert_called_once()
+
+
+def test_without_a_found_rect_and_without_a_roll_nothing_is_stored(ctl):
+    squared = replace(ctl.state.config.geometry, autocrop_square=True)
+    ctl.state.config = replace(ctl.state.config, geometry=squared)
+
+    ctl.controller._freeze_resolved_auto_crop({"autocrop_resolved": ArmedCrop(None, autocrop_detection_key(squared), None, True, False)})
+
+    assert ctl.state.config.geometry.crop_rect is None
+
+
+def test_the_roll_learns_from_measured_crops_not_from_its_own_placements(ctl):
+    _tight_roll(ctl, 3)
+    for file_hash, number in (("h5", 5), ("h6", 6)):
+        ctl.state.uploaded_files.append({"name": f"{file_hash}.tif", "path": f"/r/{file_hash}.tif", "hash": file_hash})
+        placed = _frame(number, _rect())
+        ctl.save(file_hash, replace(placed, geometry=replace(placed.geometry, crop_from_roll=True)))
+
+    with patch("negpy.desktop.controller.QTimer.singleShot"):
+        _freeze(ctl, LOOSE, weak=True)
+
+    assert _flags(ctl.state.config) == (True, 3)  # three measured crops: no tight roll, so the donor lends
+    assert ctl.state.config.geometry.crop_from_roll is False
+
+
+def test_a_hand_drawn_crop_of_the_roll_sets_the_size_the_others_take(ctl):
+    _tight_roll(ctl, 4)
+    ctl.state.uploaded_files.append({"name": "h8.tif", "path": "/r/h8.tif", "hash": "h8"})
+    owner = _frame(8, _rect(0.80, 0.75 * 0.80 / 0.84))
+    ctl.save("h8", replace(owner, geometry=replace(owner.geometry, crop_from_auto=False, crop_detect_key="")))
+
+    with patch("negpy.desktop.controller.QTimer.singleShot"):
+        _freeze(ctl, _rect(0.84, 0.75, 0.50, 0.46), weak=False)
+
+    assert _size(ctl.state.config.geometry.crop_rect) == pytest.approx(_size(owner.geometry.crop_rect))
+    assert _flags(ctl.state.config) == (False, None) and ctl.state.config.geometry.crop_from_roll is True
+
+
+def test_a_re_detection_outside_a_tight_roll_clears_the_roll_mark(ctl):
+    geometry = replace(ctl.state.config.geometry, crop_rect=RECT_2, crop_from_roll=True, crop_detect_key="stale")
+    ctl.state.config = replace(ctl.state.config, geometry=geometry)
+
+    _freeze(ctl, RECT_1, weak=False)
+
+    assert ctl.state.config.geometry.crop_rect == RECT_1 and ctl.state.config.geometry.crop_from_roll is False
 
 
 # --- The flag clears when the crop changes -------------------------------------------------
@@ -260,6 +431,39 @@ def test_looks_right_clears_the_flag_without_a_render(ctl):
     assert _flags(ctl.repo.load_file_settings("h4")) == (False, None)
     assert ctl.session.update_config.call_args.kwargs["render"] is False
     ctl.controller.request_render.assert_not_called()
+
+
+def test_looks_right_keeps_the_rect_marked_as_the_rolls(ctl):
+    _flagged(ctl, source=None)
+    ctl.state.config = replace(ctl.state.config, geometry=replace(ctl.state.config.geometry, crop_from_roll=True))
+
+    ctl.controller.crop_looks_right()
+
+    assert _flags(ctl.state.config) == (False, None) and ctl.state.config.geometry.crop_from_roll is True
+    assert ctl.repo.load_file_settings("h4").geometry.crop_from_roll is True
+
+
+def test_drawing_a_crop_or_re_arming_auto_crop_drops_the_roll_mark(ctl):
+    _flagged(ctl, source=None)
+    ctl.state.config = replace(ctl.state.config, geometry=replace(ctl.state.config.geometry, crop_from_roll=True))
+    ctl.state.active_tool = ToolMode.CROP_MANUAL
+
+    ctl.controller.handle_crop_rect_changed(0.2, 0.2, 0.8, 0.8, persist=True)
+
+    assert ctl.state.config.geometry.crop_from_roll is False
+    assert ctl.repo.load_file_settings("h4").geometry.crop_from_roll is False
+    for on in (True, False):
+        marked = replace(ctl.state.config, geometry=replace(ctl.state.config.geometry, crop_from_roll=True))
+        assert with_auto_crop(marked, on).geometry.crop_from_roll is False
+
+
+def test_moving_crop_offset_leaves_the_roll_mark(ctl):
+    _flagged(ctl, source=None)
+    ctl.state.config = replace(ctl.state.config, geometry=replace(ctl.state.config.geometry, crop_from_roll=True))
+
+    ctl.controller.set_crop_settings(persist=False, autocrop_offset=6)
+
+    assert _flags(ctl.state.config) == (False, None) and ctl.state.config.geometry.crop_from_roll is True
 
 
 def test_looks_right_leaves_an_unflagged_frame_alone(ctl):

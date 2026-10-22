@@ -172,6 +172,8 @@ class AutocropSidebar(BaseSidebar):
         self.looks_right_btn.setVisible(conf.crop_uncertain)
         if conf.crop_source_frame is not None:
             self.crop_hint.setText(tr("Edges unclear here, so this crop came from frame {n}. Check it.", n=conf.crop_source_frame))
+        elif conf.crop_from_roll:
+            self.crop_hint.setText(tr("This frame did not match the rest of the roll, so its crop follows the roll. Check it."))
         else:
             self.crop_hint.setText(tr("Edges unclear here, so the crop is loose. Check it."))
 

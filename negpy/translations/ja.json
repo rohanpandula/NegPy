@@ -2796,6 +2796,7 @@
   "This file carries no embedded preview": "このファイルには埋め込みプレビューがありません",
   "This film shows the picture in infrared too (B&W, Kodachrome), so IR Removal is off.": "このフィルムは赤外線でも画像が写るため（白黒、コダクローム）、IR 除去はオフです。",
   "This forgets every roll in it. Nothing on disk changes.": "その中のすべてのロールの登録情報を削除します。ディスク上のファイルは変更しません。",
+  "This frame did not match the rest of the roll, so its crop follows the roll. Check it.": "このフレームはロールの他のフレームと合わなかったため、トリミングはロールに合わせています。確認してください。",
   "This frame is a single exposure.": "このフレームは単一露光です。",
   "This frame is not a Bayer or X-Trans RAW, so it arrives already de-mosaiced.": "このフレームは Bayer または X-Trans RAW ではないため、すでにモザイクが解除された状態で届きます。",
   "This frame is not a triplet or a stitch": "このフレームはトリプレットでもステッチでもありません",

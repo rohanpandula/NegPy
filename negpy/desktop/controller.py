@@ -173,12 +173,17 @@ from negpy.features.geometry.logic import (
     detect_closest_aspect_ratio,
     enforce_roi_aspect_ratio,
     has_manual_crop,
+    place_on_roll,
+    roll_crop_for,
     solve_keystone_from_edges,
+    target_aspect,
 )
 from negpy.features.geometry.models import (
     CROP_UNFLAGGED,
+    CROP_UNPLACED,
     FINE_ROTATION_LIMIT,
     AutocropMode,
+    GeometryConfig,
     crops_frame,
     squares_on_arm,
     with_auto_crop,
@@ -4103,7 +4108,7 @@ class AppController(QObject):
                 max(ny1, ny2),
             ),
             crop_from_auto=False,
-            **CROP_UNFLAGGED,
+            **CROP_UNPLACED,
         )
         # Defer the bounds recompute to crop-tool close. Clearing here re-normalizes on
         # every drag step.
@@ -8920,8 +8925,9 @@ class AppController(QObject):
 
         No render is requested: the rect is what was just painted. The key guards the gap
         between the render starting and this landing, so a ratio change mid-flight drops
-        the result, which a queued render then re-detects. A weak rect is flagged, or replaced
-        by the rect of a confident frame in the capture roll. The replacement was not painted, so it renders.
+        the result, which a queued render then re-detects. In a capture roll whose crops agree, the roll places the frame
+        (place_on_roll); otherwise a weak rect is flagged and swapped for a confident frame's (crop_donor). A rect swapped
+        in was not painted, so it renders.
         """
         resolved = metrics.get("autocrop_resolved")
         if resolved is None:
@@ -8942,14 +8948,24 @@ class AppController(QObject):
         # The key was taken on the squared geometry, so it is checked against that.
         if autocrop_detection_key(geom) != key:
             return
-        donor = None
-        if rect is not None:
-            donor = self._crop_donor() if weak else None
+        painted = rect
+        frames = self._capture_roll_frames()
+        roll = roll_crop_for(self.state.config, frames, self._roll_aspect(geom)) if frames else None
+        flagged, source, from_roll = weak, None, False
+        if roll is not None:
+            rect, from_roll, flagged = place_on_roll(rect, weak, roll)
+        elif rect is not None and weak:
+            donor = crop_donor(self.state.config, frames)
             if donor is not None:
-                rect = donor.geometry.crop_rect
-            source = donor.metadata.capture_frame if donor is not None else None
+                rect, source = donor.geometry.crop_rect, donor.metadata.capture_frame
+        if rect is not None:
             geom = replace(
-                geom, crop_rect=tuple(float(v) for v in rect), crop_detect_key=key, crop_uncertain=weak, crop_source_frame=source
+                geom,
+                crop_rect=tuple(float(v) for v in rect),
+                crop_detect_key=key,
+                crop_uncertain=flagged,
+                crop_source_frame=source,
+                crop_from_roll=from_roll,
             )
         if geom == self.state.config.geometry:
             return
@@ -8957,23 +8973,39 @@ class AppController(QObject):
         # record_history=False: tail of the Auto press, not a second edit to undo past.
         before = self.state.config
         self.session.update_config(replace(self.state.config, geometry=new_geo), persist=True, render=False, record_history=False)
-        if donor is None:
+        if rect == painted:
             self._carry_render_identity(before)
         else:
-            QTimer.singleShot(0, lambda file_hash=self.state.current_file_hash: self._render_borrowed_crop(file_hash))
+            QTimer.singleShot(0, lambda file_hash=self.state.current_file_hash: self._render_replaced_crop(file_hash))
         self.config_updated.emit()
 
-    def _crop_donor(self) -> Optional[WorkspaceConfig]:
-        """The confident frame of this frame's capture roll whose crop a weak one borrows (crop_donor)."""
+    def _capture_roll_frames(self) -> List[WorkspaceConfig]:
+        """The saved edits of the other frames in this frame's capture roll: what a weak crop borrows from
+        (crop_donor) and what the roll's crop is learnt from (roll_crop_for). Empty outside a capture roll."""
         if not self.state.config.metadata.capture_roll:
-            return None
+            return []
         others = [a["hash"] for a in self.state.uploaded_files if a.get("hash") != self.state.current_file_hash]
-        return crop_donor(self.state.config, self.session.repo.load_file_settings_many(others).values())
+        return list(self.session.repo.load_file_settings_many(others).values())
 
-    def _render_borrowed_crop(self, file_hash: Optional[str]) -> None:
-        """Render a borrowed rect. Runs after the render that stored it, whose thumbnail pass took the loose crop."""
+    def _roll_aspect(self, geometry: GeometryConfig) -> Optional[float]:
+        """The shape a hand-drawn crop must have to teach the roll when no auto crop is there to show it."""
+        img = self.state.preview_raw
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        if geometry.rotation in (1, 3):
+            h, w = w, h
+        return target_aspect(geometry.autocrop_ratio, (w, h))
+
+    def _render_replaced_crop(self, file_hash: Optional[str]) -> None:
+        """Render a rect the roll or a donor put in place of the painted one. Runs after the render that stored it,
+        whose thumbnail pass took the painted crop and whose bounds were metered inside it."""
         if file_hash == self.state.current_file_hash:
             self._thumb_config = None
+            process = self.state.config.process
+            metered = replace(process, **invalidate_local_bounds(process))
+            if metered != process:
+                self.session.update_config(replace(self.state.config, process=metered), persist=True, render=False, record_history=False)
             self.request_render()
 
     def _freeze_resolved_meter(self, metrics: Dict[str, Any]) -> None:

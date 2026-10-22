@@ -2796,6 +2796,7 @@
   "This file carries no embedded preview": "此文件没有嵌入预览",
   "This film shows the picture in infrared too (B&W, Kodachrome), so IR Removal is off.": "此胶片在红外下也显示画面（黑白、柯达克罗姆），因此红外除尘已关闭。",
   "This forgets every roll in it. Nothing on disk changes.": "清除此位置的所有胶卷记录，不影响磁盘文件。",
+  "This frame did not match the rest of the roll, so its crop follows the roll. Check it.": "此画面与胶卷中的其他画面不一致，因此裁切沿用胶卷的设置。请检查。",
   "This frame is a single exposure.": "此画面是单次曝光。",
   "This frame is not a Bayer or X-Trans RAW, so it arrives already de-mosaiced.": "此文件不是 Bayer 或 X-Trans RAW，载入时已完成去马赛克。",
   "This frame is not a triplet or a stitch": "此画面不是三色组或拼接",
