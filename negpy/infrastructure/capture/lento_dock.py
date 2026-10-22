@@ -502,14 +502,17 @@ class LentoDock:
             self._format = value
             self._pitch = self.PITCH_MM[value]
 
-    def _move_frames(self, frames: int) -> None:
+    def _move_frames(self, frames: int, distance_mm: Optional[float] = None) -> None:
         if not frames:
             return
-        self.move_mm(frames * self._pitch)
+        self.move_mm(frames * self._pitch if distance_mm is None else distance_mm)
         self._frame_index = max(0, self._frame_index + frames)
 
-    def advance(self) -> None:
-        self._move_frames(1)
+    def advance(self, distance_mm: Optional[float] = None) -> None:
+        """One frame on. `distance_mm` replaces the format's pitch for this move."""
+        if distance_mm is not None and not 4 <= distance_mm <= 120:
+            raise ValueError("Advance distance is 4-120 mm")
+        self._move_frames(1, distance_mm)
 
     def prev(self) -> None:
         self._move_frames(-1)
@@ -522,7 +525,10 @@ class LentoDock:
         return self._pitch
 
     def position_mm(self) -> float:
-        """Carriage offset from the current frame baseline, in millimetres."""
+        """Carriage offset from the current frame baseline, in millimetres.
+
+        The baseline moves with a new strip, so compare readings within one strip only.
+        """
         with self._lock:
             if self._closed:
                 raise RuntimeError("Lento Dock disconnected")
