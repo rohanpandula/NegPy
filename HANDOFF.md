@@ -6,9 +6,9 @@
 - Head `6fa1d317`; merge `9da21b28` brings `origin/main` through `7d683daa`.
 - Working tree clean at handoff. App running as PID 82355, log
   `/tmp/negpy_dock_autoroll34.log`.
-- Full suite running as job `bash-9b52a5536e6047ca` at handoff. Targeted runs
-  all pass: capture worker 46, Scanlight sidebar 192, Dock 7, i18n/help 139;
-  `ruff check .` clean. **Collect that job before merging.**
+- Full suite: **9787 passed, 51 skipped, 14 deselected, 99 subtests passed**
+  (job `bash-9b52a5536e6047ca`, 7m25s). `ruff check .` clean. Targeted runs also
+  all pass.
 
 ## What is done and physically verified
 
