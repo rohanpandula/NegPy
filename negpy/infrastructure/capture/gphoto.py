@@ -773,6 +773,13 @@ class GphotoCamera:
             if kind == self._gp.GP_EVENT_TIMEOUT:
                 return
 
+    def prepare_shutter(self, shutter: str) -> None:
+        """Restore the calibrated exposure before live alignment as well as the still."""
+        with self._lock:
+            name = self._property("shutter")
+            if name is None or not self._set_verified(name, shutter):
+                raise GphotoError(f"could not set shutter to {shutter!r}: camera rejected it or it did not settle")
+
     def capture(self, out_path: str, shutter: Optional[str] = None, iso: Optional[str] = None, aperture: Optional[str] = None) -> str:
         """Take one still, write the RAW next to `out_path`, and return where it landed.
 
@@ -796,10 +803,7 @@ class GphotoCamera:
         if should_resume:
             self.stop()
             self._preview_wanted = True
-            # Dropping the preview thread is not enough: the body stays in its live-view
-            # mode and refuses stills. A fresh PTP session takes it out.
-            self.close()
-            self.open()
+            # The camera driver leaves live view for the still; keep our USB claim.
             self._preview_broken = False
         self._busy.set()
         drained_async = False
@@ -808,9 +812,7 @@ class GphotoCamera:
                 camera = self._require()
                 t0 = time.perf_counter()
                 if shutter:
-                    name = self._property("shutter")
-                    if name is None or not self._set_verified(name, shutter):
-                        raise GphotoError(f"could not set shutter to {shutter!r}: camera rejected it or it did not settle")
+                    self.prepare_shutter(shutter)
                 for prop, value in (("iso", iso), ("aperture", aperture)):
                     # Not fatal like the shutter: a warning plus the current setting beats
                     # aborting a scan, and the preset's value was settable at calibration.

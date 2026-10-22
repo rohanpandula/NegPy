@@ -1303,6 +1303,10 @@ def _paired_rebate_depths(box: np.ndarray) -> dict[str, float]:
     for first, second in (("left", "right"), ("top", "bottom")):
         if first in found and second in found and abs(found[first][1] - found[second][1]) <= 0.10:
             paired[first], paired[second] = found[first][0], found[second][0]
+    if paired:
+        # A clipped opposite edge still has the same film base as the verified pair.
+        base = float(np.mean([found[side][1] for side in paired]))
+        paired.update({side: depth for side, (depth, level) in found.items() if abs(level - base) <= 0.10})
     return paired
 
 
@@ -2294,7 +2298,7 @@ def get_autocrop_coords(
 
     if mode == AutocropMode.IMAGE:
         # Detection is approximate: retain a little rebate rather than lose picture.
-        margin = offset_px * scale_factor - 0.015 * min(roi[1] - roi[0], roi[3] - roi[2])
+        margin = offset_px * scale_factor - 0.0075 * min(roi[1] - roi[0], roi[3] - roi[2])
         roi = apply_margin_to_roi(roi, h, w, margin)
         return enforce_roi_aspect_ratio(roi, h, w, ratio_str, contain=True)
 

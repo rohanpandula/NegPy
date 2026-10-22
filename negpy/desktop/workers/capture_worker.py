@@ -30,7 +30,7 @@ from negpy.infrastructure.capture.protocol import describe_hardware, has_ir_chan
 from negpy.infrastructure.capture.factory import open_light
 from negpy.infrastructure.capture.settings import WhiteCaptureMode
 from negpy.kernel.system.logging import get_logger
-from negpy.services.capture.align import measure_frame_shift
+from negpy.services.capture.align import is_clear_film, measure_frame_shift
 from negpy.services.capture.calibration import (
     REFERENCE_LEVELS,
     REFERENCE_SHUTTER,
@@ -532,7 +532,7 @@ class CaptureWorker(QObject):
                 return
             if verb == "rollarm":
                 if argument == "on":
-                    light.update_filmcfg(endroll=1, followborders=1)
+                    light.update_filmcfg(rollpresence=1, endroll=1, followborders=1)
                     self.status.emit(tr("Auto Roll armed at the Dock."))
                 else:
                     light.update_filmcfg(endroll=0, followborders=0)
@@ -615,9 +615,12 @@ class CaptureWorker(QObject):
             frame, seq = camera.wait_preview_frame(seq, timeout=1.5)
             if frame is None:
                 return None
+            self.dock_event.emit("alignment_preview", {"frame": frame})
             return measure_frame_shift(frame)
 
         first = _measure()
+        if first is not None:
+            logger.info("auto align measured %.3f mm, confidence %.3f", first.error_mm, first.confidence)
         if first is None or first.confidence < 0.35:
             self.status.emit(tr("Align: could not find the frame edge."))
             return False
@@ -635,24 +638,31 @@ class CaptureWorker(QObject):
             self.status.emit(tr("Align: frame edge lost while measuring."))
             return False
         slope = (second.error_mm - first.error_mm) / 0.8
+        logger.info("auto align response %.3f measured mm per motor mm", slope)
         if abs(slope) < 0.2:
+            light.nudge_mm(-0.8)
             self.status.emit(tr("Align: edge did not respond to the transport."))
             return False
 
         delta = max(-5.0, min(5.0, -second.error_mm / slope))
-        if abs(delta) >= 0.08:
+        final = second
+        for _ in range(5):
+            if abs(final.error_mm) < 0.12 or abs(delta) < 0.04:
+                break
             light.nudge_mm(delta)
             time.sleep(0.4)
-            final = _measure()
-            if final is not None and abs(final.error_mm) > 0.18:
-                trim = max(-0.8, min(0.8, -final.error_mm / slope))
-                light.nudge_mm(trim)
-                time.sleep(0.35)
-                final = _measure()
-            remaining = abs(final.error_mm) if final is not None else abs(second.error_mm + slope * delta)
-        else:
-            remaining = abs(second.error_mm)
+            measured = _measure()
+            if measured is None or measured.confidence < 0.25:
+                self.status.emit(tr("Align: frame edge lost while measuring."))
+                return False
+            response = (measured.error_mm - final.error_mm) / delta
+            if abs(response) >= 0.2 and response * slope > 0:
+                slope = response
+            final = measured
+            delta = max(-0.8, min(0.8, -final.error_mm / slope))
+        remaining = abs(final.error_mm)
         self.status.emit(tr("Aligned frame ({error:.2f} mm out).", error=remaining))
+        logger.info("auto align residual %.3f mm", remaining)
         return remaining < 0.3
 
     @pyqtSlot(int, int, int, int, str)
@@ -696,13 +706,10 @@ class CaptureWorker(QObject):
                     light.find_next_border()
                 if self._roll_ended.is_set() or self._cancel.is_set():
                     return
-                need = light.window_fill_mm()
-                logger.info("auto roll window fill: %r mm", need)
-                # WINFILL is the remaining travel inside the window, so at a frame
-                # centre it is roughly half a pitch.
-                # An unreadable WINFILL is common right after a move; only a real
-                # empty-window reading ends the roll.
-                if need is not None and need <= 2:
+                # Film-presence telemetry stays usable without WINFILL's home reference.
+                present = light.film_present() if hasattr(light, "film_present") else None
+                logger.info("auto roll film present: %r", present)
+                if present is False:
                     self._end_roll()
                     self.dock_event.emit("roll_end", {})
                     return
@@ -750,6 +757,17 @@ class CaptureWorker(QObject):
             light = self._ensure_light(req.port)
             if hasattr(light, "ready_for_capture"):
                 light.ready_for_capture()
+
+            def _finish_empty_roll() -> bool:
+                if not req.autoroll or not hasattr(light, "film_present") or light.film_present():
+                    return False
+                self._end_roll()
+                self.dock_event.emit("roll_end", {})
+                self.finished.emit([])
+                return True
+
+            if _finish_empty_roll():
+                return
             service = CaptureService(light, camera)
             # Only the frame's last exposure leaves the light lit; an earlier one hands straight to the next.
             visible_end = None if req.infrared else req.end_light
@@ -798,11 +816,48 @@ class CaptureWorker(QObject):
             self._wait_while_paused()
             if self._cancel.is_set():
                 raise CaptureError("Dock capture stopped")
+            if req.shutters[0] and hasattr(camera, "prepare_shutter"):
+                camera.prepare_shutter(req.shutters[0])
+            if req.autoroll and not req.is_retake and hasattr(camera, "wait_preview_frame") and hasattr(light, "advance"):
+                # Clear leader can still cover the presence sensor. Skip it without
+                # exposing, and let the sensor (or the next picture) decide where to stop.
+                for _ in range(8):
+                    self._wait_while_paused()
+                    if self._cancel.is_set():
+                        raise CaptureError("Dock capture stopped")
+                    if not camera.is_running():
+                        try:
+                            camera.start()
+                        except LiveViewUnsupported:
+                            break
+                    light.set_color(r=req.levels[0], g=req.levels[1], b=req.levels[2])
+                    time.sleep(0.35)
+                    # The first JPEG can still show the light/motion transition.
+                    _, seq = camera.wait_preview_frame(camera.preview_sequence(), timeout=1.5)
+                    frame, _ = camera.wait_preview_frame(seq, timeout=1.5)
+                    clear = frame is not None and is_clear_film(frame)
+                    logger.info("auto roll clear-film check: %s (preview %s)", clear, "ready" if frame is not None else "unavailable")
+                    if not clear:
+                        break
+                    if self._cancel.is_set():
+                        raise CaptureError("Dock capture stopped")
+                    logger.info("auto roll skipping clear film without an exposure")
+                    self.dock_event.emit("transport_busy", {})
+                    try:
+                        light.advance()
+                    finally:
+                        self.dock_event.emit("transport_idle", {})
+                    if _finish_empty_roll():
+                        return
+                else:
+                    raise CaptureError("No picture found after eight clear-film advances; check the film and exposure.")
             if req.autoalign and hasattr(light, "nudge_mm"):
                 try:
                     self._align_frame(light, req.levels)
                 except Exception as exc:  # noqa: BLE001 — alignment must not lose the scan
                     logger.warning("frame auto-align failed: %s", exc)
+            if _finish_empty_roll():
+                return
             if req.white_mode:  # one broadband white exposure (slide / B&W), no RGB triplet
                 self.status.emit(tr("Capturing white frame…"))
                 path = service.capture_white(

@@ -2,13 +2,13 @@
 
 The Lento Dock moves the film HORIZONTALLY.  The frame's two VERTICAL borders locate it:
 the gate may clip either one, and whichever is visible is enough.  The preview shows a
-bright (or coloured) frame surrounded by dark rebate/gate.  This module only *measures* —
+picture inside a film rebate and holder. This module only *measures* —
 it drives no hardware; the caller turns the result into `correction_steps` and sends those
 nudges to the dock.
 
-Both edges are searched independently, in vertical bands near the left and right of the
-picture.  The frame centre is then estimated as `left_edge + expected_half_width`,
-`right_edge - expected_half_width`, or a confidence-weighted average of the two.  The
+Both edge polarities are searched in vertical bands near the left and right of the
+picture. The frame centre is the midpoint of a corroborated pair, or is estimated as
+`left_edge + expected_half_width` or `right_edge - expected_half_width`. The
 frame's expected extent comes from `target_margin`: the frame should run from that share of
 the width to its mirror.
 
@@ -37,7 +37,7 @@ SEARCH_BAND = 0.28
 BORDER = 0.01
 #: Share of the frame's physical width in the gate (36 mm frame / 36 mm gate).
 FRAME_TO_GATE = 1.0
-#: Central share of rows averaged into the main profile.
+#: Central share of rows supporting the main profile.
 CENTRAL_BAND = 0.60
 #: The two independent row bands, as `(start, end)` shares of the height, for the agreement check.
 TOP_BAND = (0.22, 0.34)
@@ -52,11 +52,25 @@ MIN_PEAK = 2.0
 #: Denominate the contrast score with at least this many gray levels of profile floor.
 CONTRAST_FLOOR = 1.5
 #: Sobel x response treated as fully strong when scoring.
-STRONG_PEAK = 30.0
+STRONG_PEAK = 64.0
 #: Longest acceptable half-maximum ridge, as a share of the width.
 BROAD_EDGE = 0.04
 #: Hard limit on the reported shift.
 MAX_ERROR_MM = 8.0
+
+
+def is_clear_film(preview_bgr: np.ndarray) -> bool:
+    """Recognize transmissive, featureless film without mistaking a dark preview for it."""
+    if not isinstance(preview_bgr, np.ndarray) or preview_bgr.ndim != 3 or preview_bgr.shape[2] != 3 or preview_bgr.dtype != np.uint8:
+        return False
+    height, width = preview_bgr.shape[:2]
+    if min(height, width) < MIN_SIDE:
+        return False
+    gray = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2GRAY)
+    # Stay inside the picture area, away from the holder and perforations.
+    interior = gray[int(height * 0.2) : int(height * 0.7), int(width * 0.2) : int(width * 0.8)]
+    low, median, high = np.percentile(interior, (2, 50, 98))
+    return bool(96 < median < 235 and high - low < 12)
 
 
 @dataclass(frozen=True)
@@ -93,8 +107,8 @@ def _smooth(profile: np.ndarray) -> np.ndarray:
 
 
 def _profile(response: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
-    """Mean absolute Sobel response over rows `y0:y1`, for columns `x0:x1`, smoothed."""
-    return _smooth(response[y0:y1, x0:x1].mean(axis=0))
+    """Keep edges supported across most rows, instead of a strong feature in the scene."""
+    return _smooth(np.percentile(response[y0:y1, x0:x1], 25, axis=0))
 
 
 def _peak(profile: np.ndarray) -> tuple[int, float] | None:
@@ -177,7 +191,7 @@ def measure_frame_shift(
     spans, used to turn pixels into millimetres.  The frame should run from `target_margin`
     to `1 - target_margin` of the width, so either visible border places its centre.  The
     returned error is positive when the frame is too far right (and must move left), clamped
-    to ±5 mm; confidence is 0 when neither border is usable.
+    to ±8 mm; confidence is 0 when neither border is usable.
     """
     if not isinstance(preview_bgr, np.ndarray) or preview_bgr.ndim != 3 or preview_bgr.shape[2] != 3 or preview_bgr.dtype != np.uint8:
         return _blank(0)
@@ -202,26 +216,49 @@ def measure_frame_shift(
 
     gray = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     gray = cv2.GaussianBlur(gray, (5, 5), 1.2)
-    response = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-
-    left = _measure_edge(response, y0, y1, x0, x1, width)
-    right = _measure_edge(response, y0, y1, rx0, rx1, width)
-    if left is None and right is None:
-        return _blank(target_x)
-
     # The frame should span from target_margin to its mirror, but never more than the
     # physical frame's share of the gate.  Half of that is the centre-to-border distance.
     expected_px = min(width * (1.0 - 2.0 * target_margin), width * FRAME_TO_GATE)
     expected_half = expected_px / 2.0
     centre_target = width / 2.0
 
+    response = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    candidates = []
+    for polarity in (1, -1):
+        left = _measure_edge(polarity * response, y0, y1, x0, x1, width)
+        right = _measure_edge(-polarity * response, y0, y1, rx0, rx1, width)
+        if left is not None and right is not None and right.x - left.x < 0.65 * expected_px:
+            # A clipped picture can leave a vertical scene feature in the opposite band.
+            if left.confidence < right.confidence:
+                left = None
+            else:
+                right = None
+        if right is None and left is not None and left.x < 0.03 * width:
+            left = None
+        if left is None and right is not None and right.x > 0.97 * width:
+            right = None
+        if left is not None or right is not None:
+            edges = [edge for edge in (left, right) if edge is not None]
+            score = sum(edge.confidence for edge in edges)
+            candidates.append((score, left, right))
+    if not candidates:
+        return _blank(target_x)
+    if len(candidates) == 2:
+        for candidate, other in ((candidates[0], candidates[1]), (candidates[1], candidates[0])):
+            _, inner_left, inner_right = candidate
+            _, outer_left, outer_right = other
+            if all(edge is not None for edge in (inner_left, inner_right, outer_left, outer_right)):
+                if inner_left.x > outer_left.x and inner_right.x < outer_right.x:
+                    # Opposite-polarity enclosing edges belong to the holder, not the picture.
+                    candidates = [candidate]
+                    break
+    _, left, right = max(candidates, key=lambda candidate: candidate[0])
+
     if left is not None and right is not None:
-        # Trust a better edge more strongly when the two disagree about where the centre is.
-        left_centre = left.x + expected_half
-        right_centre = right.x - expected_half
+        # The midpoint stays centered even when the two borders have different contrast.
         left_weight = max(left.confidence, 1e-3) ** 2
         right_weight = max(right.confidence, 1e-3) ** 2
-        centre = (left_centre * left_weight + right_centre * right_weight) / (left_weight + right_weight)
+        centre = (left.x + right.x) / 2.0
         edge_confidence = (left.confidence * left_weight + right.confidence * right_weight) / (left_weight + right_weight)
         # Seeing both borders corroborates the measurement, especially at a sane frame width.
         frame_width = float(right.x - left.x)

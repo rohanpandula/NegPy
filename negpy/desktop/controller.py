@@ -274,6 +274,49 @@ class _PendingCaptureImport:
     paper_profile: Optional[str] = None  # the light's print stock, applied under the Setup card's guard
 
 
+def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport) -> WorkspaceConfig:
+    if pending.process_mode is not None:
+        config = with_process_mode(config, pending.process_mode)
+    if pending.crop_ratio:
+        config = with_auto_crop(
+            replace(
+                config,
+                geometry=replace(config.geometry, autocrop_ratio=pending.crop_ratio, autocrop_mode=AutocropMode.IMAGE),
+            ),
+            True,
+        )
+    if pending.linear_raw is not None:
+        # The rig's decode for this capture, over the sticky default.
+        config = replace(config, process=replace(config.process, linear_raw=pending.linear_raw))
+    if pending.paper_profile is not None:
+        # The light's print stock, by the Setup card's rule: only over a stock that rule itself picks.
+        exposure = config.exposure
+        if config.process.process_mode == ProcessMode.C41 and exposure.paper_profile in SCAN_SETUP_PAPERS:
+            config = replace(config, exposure=replace(exposure, paper_profile=pending.paper_profile))
+    if pending.sensor_matrix is not None:
+        # The roll default covers a frame in a roll; this covers one scanned outside any.
+        config = replace(
+            config,
+            process=replace(
+                config.process,
+                linear_raw=True,
+                sensor_profile=pending.sensor_profile,
+                sensor_matrix=pending.sensor_matrix,
+            ),
+        )
+    if pending.capture_roll or pending.capture_frame is not None:
+        meta = config.metadata
+        config = replace(
+            config,
+            metadata=replace(
+                meta,
+                capture_roll=pending.capture_roll or meta.capture_roll,
+                capture_frame=(pending.capture_frame if pending.capture_frame is not None else meta.capture_frame),
+            ),
+        )
+    return config
+
+
 def _rig_fields(light: str) -> dict:
     """The decode and print stock the scanning-setup rule gives a camera under `light`."""
     linear_raw, paper = scan_setup_values("camera", light)
@@ -688,6 +731,7 @@ class AppController(QObject):
         self._pending_asset_discoveries: List[_DiscoveryRequest] = []
         self._active_discovery_keys: frozenset[str] = frozenset()
         self._pending_scanned_file: Optional[str] = None
+        self._follow_capture_selection = True
         self._scan_as_roll = False
         self._batch_frame_selected = False
         self._gpu_fallback_notified = False
@@ -2470,6 +2514,20 @@ class AppController(QObject):
         for h in set(self.state.source_exif) - hashes:
             del self.state.source_exif[h]
 
+    def _seed_capture_imports(self, assets: List[Dict]) -> list[str]:
+        seeded = []
+        for asset in assets:
+            pending = self._pending_capture_imports.get(_capture_import_key(asset["path"]))
+            if isinstance(pending, _PendingCaptureImport):
+                config = _with_capture_import(self.session.config_for_asset(asset), pending)
+                self.session.repo.save_file_settings(asset["hash"], config, file_path=asset["path"])
+                key = _capture_import_key(asset["path"])
+                self._pending_capture_imports.pop(key, None)
+                if pending.detect_mode:
+                    self._pending_capture_imports[key] = _PendingCaptureImport(detect_mode=True)
+                seeded.append(asset["hash"])
+        return seeded
+
     def _on_discovery_finished(self, valid_assets: List[Dict]) -> None:
         """
         Adds discovered assets to the session and starts thumbnail generation.
@@ -2478,6 +2536,7 @@ class AppController(QObject):
         self._mark_diptychs(valid_assets)
         self._apply_roll_forks(valid_assets)
         promote_sidecars(self.session.repo, valid_assets)
+        captured_hashes = self._seed_capture_imports(valid_assets)
         self._active_diptych_memo = ("", None)
         ended_batch = self._end_batch("discovery")
         self._hot_folder_sequence_active = False
@@ -2505,7 +2564,7 @@ class AppController(QObject):
                 [a["path"] for a in valid_assets if a.get("path")],
                 parts=[p for a in valid_assets for p in source_files(a)],
             )
-        pending_scan = getattr(self, "_pending_scanned_file", None)
+        pending_scan = getattr(self, "_pending_scanned_file", None) if self._follow_capture_selection else None
 
         if replace_existing and valid_assets:
             # Re-run over already-loaded files (e.g. RGB-scan toggle): rebuild the list
@@ -2539,6 +2598,7 @@ class AppController(QObject):
                 ordered = self.session.asset_model.visible_actual_indices_ordered()
                 idx = ordered[0] if ordered else 0
             self.session.select_file(idx)
+            self.refresh_thumbnails_for(captured_hashes)
             self._start_next_asset_discovery()
             return
 
@@ -2579,6 +2639,7 @@ class AppController(QObject):
                 # metadata; a later capture may already be waiting in the FIFO queue.
                 self._pending_capture_imports.pop(pending_key, None)
                 self._pending_scanned_file = None
+        self.refresh_thumbnails_for(captured_hashes)
         self._start_next_asset_discovery()
 
     def _file_hash_for_path(self, file_path: str) -> Optional[str]:
@@ -2873,54 +2934,11 @@ class AppController(QObject):
             self.flatfield_peek_changed.emit(False)
 
         pending_import = self._pending_capture_imports.pop(_capture_import_key(file_path), None)
-        if pending_import is not None and pending_import.process_mode is not None:
-            self.state.config = with_process_mode(self.state.config, pending_import.process_mode)
+        if pending_import is not None:
+            self.state.config = _with_capture_import(self.state.config, pending_import)
             self.state.is_dirty = True
-        if pending_import is not None and pending_import.crop_ratio:
-            self.state.config = with_auto_crop(
-                replace(
-                    self.state.config,
-                    geometry=replace(
-                        self.state.config.geometry, autocrop_ratio=pending_import.crop_ratio, autocrop_mode=AutocropMode.IMAGE
-                    ),
-                ),
-                True,
-            )
-            self.state.is_dirty = True
-        if pending_import is not None and pending_import.linear_raw is not None:
-            # The rig's decode for this capture, over the sticky default.
-            self.state.config = replace(self.state.config, process=replace(self.state.config.process, linear_raw=pending_import.linear_raw))
-            self.state.is_dirty = True
-            self.session.relock_diverged_cards()  # a roll's Raw Decode default must not take it back on the next open
-        if pending_import is not None and pending_import.paper_profile is not None:
-            # The light's print stock, by the Setup card's rule: only over a stock that rule itself picks.
-            exposure = self.state.config.exposure
-            if self.state.config.process.process_mode == ProcessMode.C41 and exposure.paper_profile in SCAN_SETUP_PAPERS:
-                self.state.config = replace(self.state.config, exposure=replace(exposure, paper_profile=pending_import.paper_profile))
-                self.state.is_dirty = True
-        if pending_import is not None and pending_import.sensor_matrix is not None:
-            # The roll default covers a frame in a roll; this covers one scanned outside any.
-            self.state.config = replace(
-                self.state.config,
-                process=replace(
-                    self.state.config.process,
-                    linear_raw=True,
-                    sensor_profile=pending_import.sensor_profile,
-                    sensor_matrix=pending_import.sensor_matrix,
-                ),
-            )
-            self.state.is_dirty = True
-        if pending_import is not None and (pending_import.capture_roll or pending_import.capture_frame is not None):
-            meta = self.state.config.metadata
-            self.state.config = replace(
-                self.state.config,
-                metadata=replace(
-                    meta,
-                    capture_roll=pending_import.capture_roll or meta.capture_roll,
-                    capture_frame=(pending_import.capture_frame if pending_import.capture_frame is not None else meta.capture_frame),
-                ),
-            )
-            self.state.is_dirty = True
+            if pending_import.linear_raw is not None:
+                self.session.relock_diverged_cards()
 
         rgbscan = self.state.config.rgbscan
         stitch = self.state.config.stitch
@@ -6964,10 +6982,10 @@ class AppController(QObject):
         # re-derive one it already knows. Deriving it can only refuse a frame it should
         # have kept: a blank or untextured frame gives the content test nothing to match.
         triplet = {main[0]: [main[1], main[2]]} if rgb and not white and len(main) == 3 else None
-        self._discover_scanned(list(paths), main[0], as_roll, triplet)
+        self._discover_scanned(list(paths), main[0], as_roll, triplet, select=self._follow_capture_selection)
         # Crop to the film frame after the scan has loaded; uncovered rebate looks like a
         # bad photo and pollutes the histogram.
-        if not crop_ratio:
+        if not crop_ratio and self._follow_capture_selection:
             QTimer.singleShot(1500, self.apply_auto_crop)
 
     def effective_output_icc(self) -> Optional[str]:

@@ -28,6 +28,7 @@ def _run(paths, **req_kw):
     controller = MagicMock()
     controller.state = AppState()
     controller._pending_capture_imports = {}
+    controller._follow_capture_selection = fields.pop("follow_capture", True)
     controller._last_capture_req = req
     controller._discover_scanned = MethodType(AppController._discover_scanned, controller)
     controller._save_rgb_scan_mode = MethodType(AppController._save_rgb_scan_mode, controller)
@@ -292,3 +293,27 @@ def test_dock_capture_arms_its_own_35mm_crop_after_import():
     assert c.state.config.geometry.autocrop_ratio == "3:2"
     assert c.state.config.geometry.crop_from_auto
     assert c.state.config.geometry.crop_rect is None
+
+
+def test_background_capture_keeps_current_selection_and_defers_own_crop():
+    c = _run(["r.ARW", "g.ARW", "b.ARW"], follow_capture=False, crop_ratio="3:2")
+    assert "_pending_scanned_file" not in c.__dict__
+    assert c._pending_capture_imports
+    c.apply_auto_crop.assert_not_called()
+    c.request_asset_discovery.assert_called_once_with(["r.ARW", "g.ARW", "b.ARW"], restore_triplets={"r.ARW": ["g.ARW", "b.ARW"]})
+
+
+def test_background_capture_seeds_own_crop_before_thumbnail_without_touching_edit():
+    from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+
+    c = _run(["r.ARW", "g.ARW", "b.ARW"], follow_capture=False, crop_ratio="3:2", roll_name="Roll", frame_number=7)
+    active = c.state.config
+    c.session.config_for_asset.return_value = DEFAULT_WORKSPACE_CONFIG
+    asset = {"path": "r.ARW", "hash": "new-frame"}
+    assert AppController._seed_capture_imports(c, [asset]) == ["new-frame"]
+    saved = c.session.repo.save_file_settings.call_args.args[1]
+    assert saved.geometry.crop_from_auto and saved.geometry.autocrop_ratio == "3:2"
+    assert saved.process.process_mode == ProcessMode.C41
+    assert saved.metadata.capture_roll == "Roll" and saved.metadata.capture_frame == 7
+    assert c.state.config == active
+    assert not c._pending_capture_imports

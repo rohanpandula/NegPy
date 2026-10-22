@@ -5,6 +5,7 @@ import numpy as np
 from negpy.services.capture.align import (
     AlignmentMeasurement,
     correction_steps,
+    is_clear_film,
     measure_frame_shift,
 )
 
@@ -126,3 +127,43 @@ def test_correction_steps_clamp_total_and_keep_two_steps_at_most():
 def test_target_column_follows_the_margin():
     measurement = measure_frame_shift(make_frame(), target_margin=0.1)
     assert measurement.target_x == round(W * 0.1)
+
+
+def _dock_preview(name):
+    from pathlib import Path
+    import cv2
+
+    return cv2.imread(str(Path(__file__).parent / "fixtures" / "crop" / name))
+
+
+def test_real_negative_alignment_uses_picture_edges_not_holder():
+    measurement = measure_frame_shift(_dock_preview("dock-bright-frame.png"))
+    # Inner picture edges are x=61 and x=596; the holder edge is x=38.
+    assert measurement.edge_x is not None
+    assert 58 <= measurement.edge_x <= 65
+    assert 0.25 < measurement.error_mm < 0.75
+    assert measurement.confidence > 0.5
+
+
+def test_clipped_negative_aligns_from_the_remaining_picture_edge():
+    measurement = measure_frame_shift(_dock_preview("dock-clipped-frame.jpg"))
+    # The picture continues beyond the left side; its right edge is x=529.
+    assert measurement.edge_x is not None and 525 <= measurement.edge_x <= 533
+    assert measurement.error_mm < -2.5
+    assert measurement.confidence > 0.35
+
+
+def test_blank_tail_does_not_align_to_the_fixed_holder():
+    measurement = measure_frame_shift(_dock_preview("dock-blank-tail.jpg"))
+    assert measurement.confidence == 0.0
+    assert measurement.edge_x is None
+
+
+def test_clear_film_is_distinct_from_pictures_dark_preview_and_clipping():
+    assert is_clear_film(_dock_preview("dock-blank-tail.jpg"))
+    assert is_clear_film(_dock_preview("dock-cut-tail.jpg"))
+    for name in ("dock-bright-frame.png", "dock-clipped-frame.jpg", "dock-clipped-bottom.jpg"):
+        assert not is_clear_film(_dock_preview(name))
+    assert not is_clear_film(np.zeros((480, 640, 3), np.uint8))
+    assert not is_clear_film(np.full((480, 640, 3), 255, np.uint8))
+    assert not is_clear_film(None)

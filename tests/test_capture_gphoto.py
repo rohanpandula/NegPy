@@ -1150,3 +1150,30 @@ def test_wait_preview_frame_returns_immediately_when_preview_is_stopped(tmp_path
 
     assert (frame, seq) == (None, 0)
     assert time.monotonic() - started < 0.5
+
+
+def test_live_view_captures_keep_the_usb_claim(fake, tmp_path):
+    import time
+
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "live.jpg"), settings_path=str(tmp_path / "live.json"))
+    camera.start()
+    opened = fake.init_attempts
+    # macOS takes a released camera before the application can open it again.
+    fake.init_codes = [-53]
+    try:
+        for frame in range(3):
+            camera.capture(str(tmp_path / f"frame{frame}.ARW"))
+            deadline = time.monotonic() + 3
+            while not camera.is_running() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert camera.is_running()
+        assert fake.init_attempts == opened
+        assert fake.captures == 3
+    finally:
+        camera.close()
+
+
+def test_prepare_shutter_controls_preview_without_taking_a_photo(cam, fake):
+    cam.prepare_shutter("1/10")
+    assert ("shutterspeed", "1/10") in fake.writes
+    assert fake.captures == 0

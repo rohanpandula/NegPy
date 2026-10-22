@@ -45,13 +45,22 @@ def lab(qapp):
 def test_stages_reuse_live_view_and_canvas_and_restore_parent(lab):
     assert lab.window.central_stack.currentWidget() is lab.scan_page
     assert lab.live.parentWidget() is lab.scan_page
+    lab.camera.lv_btn.blockSignals(True)
+    lab.camera.lv_btn.setChecked(True)
     lab.camera._scanning = True
     lab.set_stage(1)
-    assert lab.stage == 0
-    lab.camera._scanning = False
-    lab.set_stage(1)
+    assert lab.stage == 1
+    assert lab.camera._scanning
+    assert lab.camera.lv_btn.isChecked()
+    assert lab.controller._follow_capture_selection is False
     assert lab.window.central_stack.currentWidget() is lab.window.canvas
-    assert not lab.camera.lv_btn.isChecked()
+    lab.adjust("wb_cyan", 1)
+    assert lab.controller.state.config.exposure.wb_cyan == 0.01
+    lab.sync()
+    assert not lab.stop_scan.isHidden()
+    lab.set_stage(0)
+    assert lab.controller._follow_capture_selection is True
+    lab.camera._scanning = False
     parent = lab._live_parent
     lab.leave()
     assert lab.live.parentWidget() is parent

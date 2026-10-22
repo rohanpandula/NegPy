@@ -152,6 +152,38 @@ def test_tail_limit_is_not_reported_as_cleared(replay):
         driver.clear_window()
 
 
+@pytest.mark.parametrize("film", ["0", "1"])
+def test_unhomed_tail_uses_eject_only_after_gate_is_empty(replay, film):
+    driver, serial = replay
+    serial.replies["WINCLEAR"] = ["OK", "WINCLEAR LIMIT steps=0 (no home)"]
+    serial.replies["PING"] = [f"STATE seq=1 busy=0 film={film} home=0"]
+    if film == "1":
+        with pytest.raises(RuntimeError, match="travel limit"):
+            driver.clear_window()
+        assert "EJECT" not in serial.writes
+    else:
+        driver.clear_window()
+        assert "EJECT" in serial.writes
+        assert "WINCLEAR" not in serial.writes
+
+
+def test_legacy_unhomed_reply_falls_back_to_eject_with_empty_gate(replay):
+    driver, serial = replay
+    serial.replies["WINCLEAR"] = ["OK", "WINCLEAR LIMIT steps=0 (no home)"]
+    serial.replies["PING"] = ["STATE seq=1 busy=0 film=0"]
+    driver.clear_window()
+    assert "WINCLEAR" in serial.writes and "EJECT" in serial.writes
+
+
+def test_unhomed_tail_rejects_failed_eject(replay):
+    driver, serial = replay
+    serial.replies["WINCLEAR"] = ["OK", "WINCLEAR LIMIT steps=0 (no home)"]
+    serial.replies["PING"] = ["STATE seq=1 busy=0 film=0 home=0"]
+    serial.replies["EJECT"] = ["ERR"]
+    with pytest.raises(RuntimeError, match="rejected EJECT"):
+        driver.clear_window()
+
+
 def test_cancel_before_tail_write_never_moves(replay):
     driver, serial = replay
     cancel = threading.Event()
@@ -276,3 +308,29 @@ def test_dock_discovery_precedes_scanlight_probe_that_raises(monkeypatch):
 
     monkeypatch.setattr(factory, "discover_scanlight", missing_scanlight)
     assert factory.discover_light() == "/dev/cu.usbserial-310"
+
+
+@pytest.mark.parametrize("reply,expected", [("FILMIN raw=1702 film=YES", True), ("FILMIN raw=42 film=NO", False)])
+def test_film_presence_reads_explicit_sensor_value(replay, reply, expected):
+    driver, serial = replay
+    serial.replies["PING"] = ["STATE seq=1 busy=0"]
+    serial.replies["FILMIN"] = [reply]
+    assert driver.film_present() is expected
+
+
+@pytest.mark.parametrize("reply", ["OK", "FILMIN raw=42", "FILMIN film=?"])
+def test_unknown_presence_never_means_an_empty_roll(replay, reply):
+    driver, serial = replay
+    serial.replies["PING"] = ["STATE seq=1 busy=0"]
+    serial.replies["FILMIN"] = [reply]
+    with pytest.raises(RuntimeError, match="presence"):
+        driver.film_present()
+
+
+@pytest.mark.parametrize("film,expected", [(0, False), (1, True)])
+def test_modern_presence_overrides_uncalibrated_legacy_sensor(replay, film, expected):
+    driver, serial = replay
+    serial.replies["PING"] = [f"STATE seq=1 busy=0 film={film} home=0"]
+    serial.replies["FILMIN"] = ["FILMIN raw=3142 film=YES mode=legacy air=0 delta=50"]
+    assert driver.film_present() is expected
+    assert "FILMIN" not in serial.writes

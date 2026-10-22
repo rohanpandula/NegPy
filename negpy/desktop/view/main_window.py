@@ -767,7 +767,9 @@ class MainWindow(QMainWindow):
         (`hot_folder_sequence_active`), not whether the toggle happens to be
         checked — a manual Add Files/Add Folder/drop while Hot Folder is on must
         still show progress."""
-        if not abortable and self.controller.hot_folder_sequence_active:
+        lab = getattr(self, "_lab_scan_view", None)
+        correcting = lab is not None and lab.active and lab.stage == 1
+        if not abortable and (self.controller.hot_folder_sequence_active or correcting):
             return
         self.progress_dialog.start(title, abortable)
 

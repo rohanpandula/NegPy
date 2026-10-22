@@ -973,9 +973,12 @@ def test_auto_align_moves_a_low_frame_up(qapp):
     camera.light = light
     worker._acquire_camera = lambda: camera  # type: ignore[method-assign]
     messages: list[str] = []
+    previews = []
     worker.status.connect(messages.append)
+    worker.dock_event.connect(lambda kind, fields: previews.append(fields["frame"]) if kind == "alignment_preview" else None)
 
     assert worker._align_frame(light, (255, 255, 255)) is True
+    assert len(previews) >= 2 and previews[-1].shape == (480, 640, 3)
     assert abs(light.position_mm) < 0.35
     assert len(light.moves) >= 2
     assert any("Aligned frame" in message for message in messages)
@@ -1098,12 +1101,11 @@ def test_cancel_stops_the_dock_carriage(qapp):
     assert calls == ["stop"]
 
 
-@pytest.mark.parametrize("capacity", [0])
-def test_autoroll_ends_only_on_an_empty_window(qapp, capacity):
+def test_autoroll_ends_when_film_sensor_is_empty(qapp):
     worker = CaptureWorker()
     light = SimpleNamespace(position_mm=lambda: light.position, pitch_mm=38.0, position=0.0)
     light.advance = lambda: setattr(light, "position", 38.0)
-    light.window_fill_mm = lambda: capacity
+    light.film_present = lambda: False
     worker._clear_on_roll_end = False
     events: list[str] = []
     scans: list[bool] = []
@@ -1228,3 +1230,177 @@ def test_dock_settings_result_uses_readback_instead_of_requested_value(qapp):
     worker.dock_admin_result.connect(lambda action, payload: results.append((action, payload)))
     worker.dock_admin("speeds", {"jog": 120, "move": 600})
     assert results == [("speeds", {"jog": 100, "move": 700, "eject": 900})]
+
+
+@pytest.mark.parametrize("present,need", [(False, None), (False, 76), (True, 0), (True, None)])
+def test_autoroll_uses_film_sensor_even_without_home(qapp, present, need):
+    worker = CaptureWorker()
+    light = SimpleNamespace(position=0.0, pitch_mm=38.0)
+    light.position_mm = lambda: light.position
+    light.advance = lambda: setattr(light, "position", 38.0)
+    light.window_fill_mm = lambda: need
+    light.film_present = lambda: present
+    worker._clear_on_roll_end = False
+    scans = []
+    worker.scan_requested.connect(lambda: scans.append(True))
+    worker._advance_transport(CaptureRequest("Roll", 1, "", (255, 255, 255), autoroll=True), light)
+    assert worker._roll_ended.is_set() is (not present)
+    assert scans == ([True] if present else [])
+
+
+@pytest.mark.parametrize("position", [-4.0, 4.0, 6.0])
+def test_alignment_converges_when_a_clipped_border_enters_view(qapp, monkeypatch, position):
+    import cv2
+    import numpy as np
+    from negpy.desktop.workers import capture_worker
+
+    image = cv2.imread(str(Path(__file__).parent / "fixtures/crop/dock-bright-frame.png"))
+    light = _AlignLight()
+    light.position_mm = position
+    camera = _AlignCamera()
+    camera.light = light
+
+    def preview(after_seq=-1, timeout=1.5):
+        camera.seq += 1
+        transform = np.float32([[1, 0, -8.5 - light.position_mm * 15], [0, 1, 0]])
+        return cv2.warpAffine(image, transform, (640, 480)), camera.seq
+
+    camera.wait_preview_frame = preview
+    worker = CaptureWorker()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(capture_worker.time, "sleep", lambda _: None)
+    assert worker._align_frame(light, (116, 205, 70))
+    assert abs(light.position_mm) < 0.35
+
+
+def test_alignment_restores_probe_when_the_edge_does_not_move(qapp, monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    light = _AlignLight()
+    camera = _AlignCamera()
+    camera.light = light
+    fixed, _ = camera.wait_preview_frame()
+    camera.wait_preview_frame = lambda *args, **kwargs: (fixed, 1)
+    worker = CaptureWorker()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(capture_worker.time, "sleep", lambda _: None)
+    assert not worker._align_frame(light, (116, 205, 70))
+    assert light.position_mm == pytest.approx(-2.0)
+    assert light.moves == [0.8, -0.8]
+
+
+@pytest.mark.parametrize("presence", [(False,), (True, False)])
+def test_roll_end_after_alignment_never_starts_the_shutter(qapp, monkeypatch, presence):
+    worker = CaptureWorker()
+    camera = object()
+    readings = iter(presence)
+    light = SimpleNamespace(ready_for_capture=lambda: None, nudge_mm=lambda _: None, film_present=lambda: next(readings))
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(worker, "_align_frame", lambda *_: True)
+    finished, events, errors = [], [], []
+    worker.finished.connect(finished.append)
+    worker.dock_event.connect(lambda kind, _: events.append(kind))
+    worker.error.connect(errors.append)
+    worker.run_capture(CaptureRequest("Roll", 1, "", (255, 255, 255), autoroll=True, clear_on_roll_end=False))
+    assert worker._roll_ended.is_set()
+    assert finished == [[]]
+    assert events == ["roll_end"]
+    assert errors == []
+
+
+def test_calibrated_shutter_is_required_before_auto_alignment(qapp, monkeypatch):
+    worker = CaptureWorker()
+    order = []
+
+    def reject_shutter(value):
+        order.append(("shutter", value))
+        raise RuntimeError("camera refused calibrated shutter")
+
+    camera = SimpleNamespace(prepare_shutter=reject_shutter, close=lambda: None)
+    light = SimpleNamespace(ready_for_capture=lambda: None, nudge_mm=lambda _: None)
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(worker, "_align_frame", lambda *_: order.append("align"))
+    errors = []
+    worker.error.connect(errors.append)
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), shutters=("1/6",) * 3, autoalign=True))
+    assert order == [("shutter", "1/6")]
+    assert errors == ["camera refused calibrated shutter"]
+
+
+@pytest.mark.parametrize("clear_steps", [1, 3, 8])
+def test_clear_leader_advances_without_exposure_until_sensor_reports_empty(qapp, monkeypatch, clear_steps):
+    import cv2
+    from negpy.desktop.workers import capture_worker
+
+    blank = cv2.imread(str(Path(__file__).parent / "fixtures/crop/dock-blank-tail.jpg"))
+    previews = iter([blank * 0, blank] * clear_steps)
+    worker = CaptureWorker()
+    camera = SimpleNamespace(
+        is_running=lambda: True,
+        preview_sequence=lambda: 0,
+        wait_preview_frame=lambda *args, **kwargs: (next(previews), 1),
+        capture=MagicMock(side_effect=AssertionError("clear film must not be exposed")),
+    )
+    advance = MagicMock()
+    presence = iter([True] * clear_steps + [False])
+    light = SimpleNamespace(advance=advance, film_present=lambda: next(presence), set_color=lambda **_: None)
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(capture_worker.time, "sleep", lambda _: None)
+    finished, errors = [], []
+    worker.finished.connect(finished.append)
+    worker.error.connect(errors.append)
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), autoroll=True, clear_on_roll_end=False))
+    assert advance.call_count == clear_steps
+    assert finished == [[]]
+    assert worker._roll_ended.is_set()
+    assert not errors
+    camera.capture.assert_not_called()
+
+
+def test_clear_leader_stops_if_presence_never_clears(qapp, monkeypatch):
+    import cv2
+    from negpy.desktop.workers import capture_worker
+
+    blank = cv2.imread(str(Path(__file__).parent / "fixtures/crop/dock-blank-tail.jpg"))
+    worker = CaptureWorker()
+    camera = SimpleNamespace(is_running=lambda: True, preview_sequence=lambda: 0, wait_preview_frame=lambda *a, **kw: (blank, 1))
+    advance = MagicMock()
+    light = SimpleNamespace(advance=advance, film_present=lambda: True, set_color=lambda **_: None)
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(capture_worker.time, "sleep", lambda _: None)
+    errors = []
+    worker.error.connect(errors.append)
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), autoroll=True, clear_on_roll_end=False))
+    assert advance.call_count == 8
+    assert len(errors) == 1 and "eight clear-film advances" in errors[0]
+
+
+def test_clear_gap_resumes_capture_when_the_next_picture_returns(qapp, monkeypatch):
+    import cv2
+    from negpy.desktop.workers import capture_worker
+
+    fixtures = Path(__file__).parent / "fixtures/crop"
+    blank = cv2.imread(str(fixtures / "dock-blank-tail.jpg"))
+    picture = cv2.imread(str(fixtures / "dock-bright-frame.png"))
+    previews = iter((blank, blank, picture, picture))
+    worker = CaptureWorker()
+    camera = SimpleNamespace(is_running=lambda: True, preview_sequence=lambda: 0, wait_preview_frame=lambda *a, **kw: (next(previews), 1))
+    advance = MagicMock()
+    light = SimpleNamespace(advance=advance, film_present=lambda: True, set_color=lambda **_: None)
+    service = SimpleNamespace(capture_triplet=MagicMock(return_value=SimpleNamespace(paths=["r", "g", "b"])))
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(worker, "_advance_transport", lambda *a: None)
+    monkeypatch.setattr(capture_worker, "CaptureService", lambda *a: service)
+    monkeypatch.setattr(capture_worker.time, "sleep", lambda _: None)
+    finished, errors = [], []
+    worker.finished.connect(finished.append)
+    worker.error.connect(errors.append)
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), autoroll=True, autoalign=False, clear_on_roll_end=False))
+    assert advance.call_count == 1
+    service.capture_triplet.assert_called_once()
+    assert finished == [["r", "g", "b"]] and not errors

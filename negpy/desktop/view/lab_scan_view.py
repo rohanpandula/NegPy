@@ -49,6 +49,9 @@ class LabScanView(QObject):
             row.addWidget(button)
         self.scope_label = hint_label("")
         row.addWidget(self.scope_label, 1)
+        self.stop_scan = labeled_action("fa5s.stop", tr("Stop"), tr("Stop film movement and cancel queued scans"))
+        self.stop_scan.clicked.connect(self.camera.stop_btn.click)
+        row.addWidget(self.stop_scan)
         self.contact_sheet = labeled_action(
             "fa5s.th",
             tr("Contact sheet…"),
@@ -160,6 +163,7 @@ class LabScanView(QObject):
         self._correction_context = self.session.carried_corrections_kept()
         self._correction_context.__enter__()
         self._previous_group = self.window.right_panel._active_group
+        self._previous_follow_capture = self.controller._follow_capture_selection
         self._drawer_visible = self.window.drawer.isVisible()
         self._previous_page = self.window.central_stack.currentWidget()
         self._live_parent, self._live_flags = self.live.parentWidget(), self.live.windowFlags()
@@ -174,9 +178,10 @@ class LabScanView(QObject):
     def set_stage(self, stage):
         if not self.active:
             return
-        if stage == 1 and (self.camera._scanning or self.camera._dock_busy):
-            return
         self.stage = stage
+        self.controller._follow_capture_selection = stage == 0
+        if stage == 1:
+            self.controller._pending_scanned_file = None
         self.scan_stage.setChecked(stage == 0)
         self.correct_stage.setChecked(stage == 1)
         self.corrections.setVisible(stage == 1)
@@ -190,8 +195,6 @@ class LabScanView(QObject):
                 self.camera.lv_btn.setChecked(True)
             self.live.show()
         else:
-            self.camera._stop_dock_queue()
-            self.camera.lv_btn.setChecked(False)
             self.window.central_stack.setCurrentWidget(self.window.canvas)
             self.window.drawer.hide()
         self.sync()
@@ -214,6 +217,7 @@ class LabScanView(QObject):
         if self.camera._scanning or self.camera._dock_busy:
             self.camera._on_transport("stop")
         self.active = False
+        self.controller._follow_capture_selection = self._previous_follow_capture
         QApplication.instance().removeEventFilter(self)
         self._gate_main_shortcuts()
         self._correction_context.__exit__(None, None, None)
@@ -236,7 +240,7 @@ class LabScanView(QObject):
         self.contact_sheet.setEnabled(bool(indices))
         self.export_button.setEnabled(bool(indices))
         self.scope_label.setText(tr("Current roll / session · {count} frames", count=len(indices)))
-        self.correct_stage.setEnabled(not self.camera._scanning and not self.camera._dock_busy)
+        self.stop_scan.setVisible(self.camera._scanning or self.camera._dock_busy)
         for button, original in self.transport_buttons:
             button.setEnabled(original.isEnabled())
         self.transport.setVisible(bool(self.camera._dock_model))

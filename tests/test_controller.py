@@ -4517,15 +4517,15 @@ class TestDiscoveryProgressPopup(unittest.TestCase):
         tasks = []
         self.controller.asset_discovery_requested.connect(tasks.append)
         self.controller.generate_missing_thumbnails = MagicMock()
+        self.controller.refresh_thumbnails_for = MagicMock()
         state = self.mock_session_manager.state
         self.mock_session_manager.add_files.side_effect = lambda _paths, validated_info=None: state.uploaded_files.extend(
             validated_info or []
         )
-        req = MagicMock()
-        req.white_mode = False
-        req.rgb_mode = True
-        req.as_roll = False
-        req.channels = ("R", "G", "B")
+        from negpy.desktop.workers.capture_worker import CaptureRequest
+
+        self.mock_session_manager.config_for_asset.return_value = state.config
+        req = CaptureRequest("Roll", 1, "/roll", (116, 205, 70), crop_ratio="3:2")
         self.controller._last_capture_req = req
 
         first_paths = ["/roll/frame1_R.dng", "/roll/frame1_G.dng", "/roll/frame1_B.dng"]
@@ -4537,14 +4537,19 @@ class TestDiscoveryProgressPopup(unittest.TestCase):
 
         self.controller._on_discovery_finished([{"name": "frame1", "path": first_paths[0], "hash": "h1"}])
         self.assertEqual([task.paths for task in tasks], [first_paths, second_paths])
-        self.assertIn(os.path.normcase(os.path.abspath(first_paths[0])), self.controller._pending_capture_imports)
+        self.assertNotIn(os.path.normcase(os.path.abspath(first_paths[0])), self.controller._pending_capture_imports)
         self.assertIn(os.path.normcase(os.path.abspath(second_paths[0])), self.controller._pending_capture_imports)
 
         self.controller._on_discovery_finished([{"name": "frame2", "path": second_paths[0], "hash": "h2"}])
         self.assertEqual([f["path"] for f in state.uploaded_files], [first_paths[0], second_paths[0]])
         self.mock_session_manager.select_file.assert_called_with(1)
-        self.assertIn(os.path.normcase(os.path.abspath(first_paths[0])), self.controller._pending_capture_imports)
+        self.assertNotIn(os.path.normcase(os.path.abspath(first_paths[0])), self.controller._pending_capture_imports)
         self.assertNotIn(os.path.normcase(os.path.abspath(second_paths[0])), self.controller._pending_capture_imports)
+
+        saved = self.mock_session_manager.repo.save_file_settings.call_args_list
+        self.assertEqual([call.args[0] for call in saved], ["h1", "h2"])
+        self.assertTrue(all(call.args[1].geometry.crop_from_auto for call in saved))
+        self.assertEqual([call.args[0] for call in self.controller.refresh_thumbnails_for.call_args_list], [["h1"], ["h2"]])
 
 
 class TestHotFolderSequenceState(unittest.TestCase):

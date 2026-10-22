@@ -796,6 +796,8 @@ class ScanlightSidebar(QWidget):
         if action == "stop":
             self._stop_dock_queue()
         else:
+            if action == "align":
+                self._apply_active_preset_camera_settings()
             self._dock_busy = True
             if action.startswith("format "):
                 self.format_combo.setCurrentIndex(self.format_combo.findText(self._dock_settings.get("format", "")))
@@ -1487,6 +1489,9 @@ class ScanlightSidebar(QWidget):
                 self._lv_target.set_loading(False)  # stop the spinner; the hint explains why
             return
         self._lv_last_mtime = mtime
+        self._display_live_frame(pixmap)
+
+    def _display_live_frame(self, pixmap: QPixmap) -> None:
         self._lv_frames_seen += 1
         self._lv_target.set_frame(pixmap)  # scan pop-up or the calibration window
         if self._lv_target is self.lv_image:
@@ -2396,7 +2401,14 @@ class ScanlightSidebar(QWidget):
 
     @pyqtSlot(str, object)
     def _on_dock_event(self, kind: str, fields: dict) -> None:
-        if kind in ("state_lost", "reader_stalled", "scan_stop"):
+        if kind == "alignment_preview":
+            if self.lv_btn.isChecked() and self._lv_target is self.lv_image:
+                frame = fields["frame"]
+                height, width = frame.shape[:2]
+                image = QImage(frame.data, width, height, frame.strides[0], QImage.Format.Format_BGR888).copy()
+                self._crop_guide_dirty = True
+                self._display_live_frame(QPixmap.fromImage(image))
+        elif kind in ("state_lost", "reader_stalled", "scan_stop"):
             self._invalidate_crop_guide()
             self._stop_dock_queue()
             if kind != "scan_stop":
@@ -2477,6 +2489,9 @@ class ScanlightSidebar(QWidget):
     def _on_finished(self, paths: list) -> None:
         shot = self._capturing
         self.set_scanning(False)
+        if self._at_roll_end or not paths:
+            self.lv_window.clear_progress()
+            return
         if self._autoroll_pending and self.autoroll_btn.isChecked():
             self._autoroll_pending = False
             self._autoroll_timer.start(450)

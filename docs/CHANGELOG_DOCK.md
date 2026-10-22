@@ -1,7 +1,7 @@
 # Lento Dock integration — 2026-10-21
 
-Status: integration branch `lento-dock`, through `9b0a6510` plus the change set
-released with this note. All entries below are implemented.
+Status: integration branch `lento-dock`. The latest worktree fixes cover alignment,
+clear-film handling, live crop previews, and concurrent correction while scanning.
 
 ## Integration cleanup
 
@@ -45,13 +45,23 @@ released with this note. All entries below are implemented.
 - The live guide uses the picture-crop pipeline without reversing the camera
   JPEG's polarity. Matching clear-base strips remove neighboring-frame slivers
   that confused the previous edge walk.
-- Image auto-crop retains a 1.5% short-side margin at each edge and fits the chosen
+- Image auto-crop retains a 0.75% short-side margin at each edge and fits the chosen
   aspect ratio outward to preserve the picture. Preview and new saved auto-crops
   share this rule; existing manual/saved crop rectangles remain unchanged.
 - Automatic light discovery checks for the Dock before the Scanlight-only probe,
   which raises when no Pico Scanlight is attached.
 - Hardware readback accepts the observed 2700-step/s move/eject speed and converts
   fixed-feed pitch from hundredths of a millimetre.
+- Alignment compares opposite-polarity edges supported across most rows, chooses
+  the picture inside the holder, and remeasures each bounded correction. A probe
+  that finds no motion response returns to its starting position.
+- Auto Roll uses fresh `STATE.film` telemetry, with `FILMIN` only for older
+  consoles. It checks before alignment and exposure as well as after advancing,
+  so an unhomed `WINFILL` or an uncalibrated legacy threshold cannot keep scanning
+  past the film end. Finishing without an exposure preserves the end-of-roll UI.
+- Live-view captures retain the camera's PTP session while its driver exits
+  preview mode. This prevents macOS from taking the released USB device between
+  trichrome exposures.
 
 ## Added
 
@@ -144,11 +154,9 @@ released with this note. All entries below are implemented.
 - **Dock-timed RGB is experimental.** It removes host jitter but is slower per
   frame on current firmware, and a mid-sequence Dock reset loses the whole
   triplet. Use host-timed RGB for production work until it has more mileage.
-- **Unhomed roll-end detection remains unverified.** This Dock reports
-  `WINFILL need=? (no home)` and did not report a confirmed roll end during the
-  current hardware check. Do not rely on unattended tail clearing yet.
-- Auto-align can mistake the holder for a picture edge when the picture is
-  partly outside the camera view; check the live guide and nudge manually.
+- Tail detection and empty-gate ejection were physically verified on Dock35.
+  This unhomed unit cannot use WINCLEAR; an empty gate uses EJECT instead, with
+  completion and film-presence readback. Ambiguous images can require manual positioning.
 - **Firmware autoalign must stay off** when using the Dock; the two alignment
   paths otherwise fight over the carriage.
 - The diagnostics panel is imported lazily; an older checkout fails only when
@@ -163,7 +171,8 @@ released with this note. All entries below are implemented.
   the roll continues even when the Scanlight sidebar is swapped out of the
   panel. A roll now only ends on a readable empty-window reading.
 - **Automatic scan crop** — every captured frame is cropped to the detected
-  gate after it loads, removing the rebate from the preview and histogram.
+  picture using its own import settings. Background arrivals queue rendered
+  thumbnails without taking selection from the frame being corrected.
 - **Crop guide in live view** — a toolbar toggle outlines the gate Auto Crop
   would keep and shades what it would discard, recomputed from a 320 px copy
   every two frames during a roll and every sixth otherwise. Auto Roll turns the
@@ -201,3 +210,29 @@ released with this note. All entries below are implemented.
   clear is exercised separately), a real window-planner move beyond the tested
   single gap.
 
+
+- Correct can run alongside Auto Roll: completed scans append without replacing
+  the frame being edited, background imports do not raise a progress dialog, and
+  Stop remains available in the Lab header.
+- The crop guide consumes the fresh alignment preview before capture, so it
+  returns without waiting for a paused camera stream. Matching side rebates also
+  validate the top picture edge when the bottom border is outside the view.
+
+- Calibrated shutter is verified before alignment and each exposure; a refused
+  setting stops scanning instead of capturing at the camera's current speed.
+- Clear leader is advanced without exposures until an image returns or fresh
+  film-presence telemetry reports the end. A bounded eight-step limit stops a
+  persistent ambiguous/clear run for inspection. Dark and clipped previews do
+  not qualify as clear leader. Intentionally featureless images can be captured
+  with Auto Roll off.
+- An unhomed, already-empty gate uses the Dock's normal EJECT command for the
+  tail, because WINCLEAR requires a home reference. Occupied gates and actual
+  travel-limit failures never count as a successful clear.
+
+## Final continuation verification
+
+- Full suite: **9808 passed, 51 skipped, 14 deselected, 99 subtests** (313.76 s). Ruff and whitespace checks pass.
+- Physical alignment recovered from both directions and stayed within 0.113 mm over consecutive later frames. The live guide returned during capture.
+- Correct retained selection while new frames arrived. The real background renderer produced a 3:2 crop for an unopened capture.
+- Clear leader advanced without an exposure, then fresh telemetry ended the roll. The unhomed empty-gate recovery physically returned EJECTED and idle with film=0; WINCLEAR itself requires a home reference and was not reported as successful.
+- Physical Scan/Pause and experimental Dock-timed RGB were not rechecked in this continuation.

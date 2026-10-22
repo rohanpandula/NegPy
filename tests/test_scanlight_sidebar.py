@@ -2922,3 +2922,37 @@ def test_dock_capture_ratio_defaults_to_35mm_and_follows_half_frame():
     assert w._capture_crop_ratio() == "4:3"
     w._dock_model = "120"
     assert w._capture_crop_ratio() == ""
+
+
+@pytest.mark.parametrize("paths", [[], ["/roll/Roll_Frame004_R.cr3"]])
+def test_roll_end_completion_keeps_the_end_message_and_stops_queue(paths):
+    w = _sidebar()
+    w.clear_tail_btn.setChecked(False)
+    w.set_scanning(True)
+    w._autoroll_pending = True
+    w._on_dock_event("roll_end", {})
+    w._on_finished(paths)
+    assert not w._scanning
+    assert not w._autoroll_timer.isActive()
+    assert w.status_strip.message() == "End of roll."
+
+
+def test_alignment_preview_restores_crop_without_waiting_for_another_jpeg(monkeypatch):
+    import numpy as np
+    from PyQt6.QtCore import QRectF
+    import negpy.desktop.view.sidebar.scanlight as module
+    from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+
+    w = _sidebar()
+    w.lv_btn.blockSignals(True)
+    w.lv_btn.setChecked(True)
+    w.lv_window.crop_btn.setChecked(True)
+    w.controller.state.config = DEFAULT_WORKSPACE_CONFIG
+    monkeypatch.setattr(w, "_update_exposure_readouts", lambda _: None)
+    monkeypatch.setattr(module, "get_autocrop_coords", lambda *a, **kw: (32, 224, 16, 304))
+    w._on_dock_event("transport_busy", {})
+    w._on_dock_event("transport_idle", {})
+    assert w.lv_image._crop_guide is None
+    w._on_dock_event("alignment_preview", {"frame": np.full((240, 320, 3), 128, np.uint8)})
+    assert w.lv_image._crop_guide == QRectF(0.05, 32 / 240, 0.9, 192 / 240)
+    assert not w._crop_guide_dirty

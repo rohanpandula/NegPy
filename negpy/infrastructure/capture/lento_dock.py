@@ -589,8 +589,18 @@ class LentoDock:
         return parse_winfill(self.window_fill_reply())
 
     def film_present(self) -> bool:
+        self._wait_ready(timeout=2.0)
+        film = str(self.state.get("film", "")).upper()
+        if film in ("0", "NO", "FALSE"):
+            return False
+        if film in ("1", "YES", "TRUE"):
+            return True
+        # Older consoles lack STATE.film; modern telemetry supersedes their raw threshold.
         reply = self._request("FILMIN", 1.5)
-        return "film=YES" in reply
+        match = re.search(r"\bfilm=(YES|NO)\b", reply, re.IGNORECASE)
+        if match is None:
+            raise RuntimeError("Dock film presence is unavailable")
+        return match.group(1).upper() == "YES"
 
     def stats(self) -> dict[str, str | int | float]:
         from negpy.services.capture.dock_admin import parse_stats
@@ -700,14 +710,25 @@ class LentoDock:
             self._pitch = self.PITCH_MM.get(self._format, self._pitch)
 
     def clear_window(self, cancel=None) -> None:
-        """Run the film tail out of the gate; leaves the roll on the Dock."""
+        """Clear the window, using eject for an empty gate without a home reference."""
         with self._moving(cancel):
-            self.drain_events("window_cleared")
-            self._request("WINCLEAR", 3.0)
-            event = self._wait_event(("window_cleared",), 120.0)
             self._wait_ready()
-            if event.fields.get("result") != "OK":
-                raise RuntimeError("Dock reached its travel limit before clearing the window")
+            if self.state.get("home") != "0" or self.film_present():
+                self.drain_events("window_cleared")
+                self._request("WINCLEAR", 3.0)
+                event = self._wait_event(("window_cleared",), 120.0)
+                self._wait_ready()
+                if event.fields.get("result") == "OK":
+                    return
+                if "(no home)" not in event.raw or self.film_present():
+                    raise RuntimeError("Dock reached its travel limit before clearing the window")
+            # An unhomed Dock cannot use WINCLEAR's window coordinates. Once
+            # the image gate is empty, its normal eject can release the tail.
+            self._request("EJECT", 3.0)
+            time.sleep(0.2)
+            self._wait_ready(45.0)
+            if self.film_present():
+                raise RuntimeError("Dock still reports film after ejecting the tail")
 
     def restore_window(self) -> None:
         with self._moving():

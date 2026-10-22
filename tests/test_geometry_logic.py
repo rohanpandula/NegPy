@@ -886,7 +886,7 @@ def test_autocrop_resolution_stability():
     # Pairwise agreement is not sufficient: platform-specific floating-point ties
     # can move both results to the same wrong side of a smoothed edge.  The exposed
     # frame spans 5/8 of the width. A surrounding 3:2 crop keeps that width
-    # plus a 1.5% short-side margin on each side, instead of narrowing to 9/16.
+    # plus a 0.75% short-side margin on each side, instead of narrowing to 9/16.
     expected = (0.18, 0.82, 0.18, 0.82)
     for normalized in (norm_a, norm_b):
         np.testing.assert_allclose(normalized, expected, rtol=0.0, atol=0.01)
@@ -1796,7 +1796,7 @@ def test_image_autocrop_adds_margin_before_fitting_ratio(monkeypatch):
     monkeypatch.setattr(logic, "_refine_roi_to_image", lambda image, roi: ((90, 390, 135, 585), None, None))
     image = np.full((480, 720, 3), 0.5, np.float32)
     y1, y2, x1, x2 = logic.get_autocrop_coords(image)
-    assert y1 <= 87 and y2 >= 393 and x1 < 135 and x2 > 585
+    assert 87 <= y1 < 90 and 390 < y2 <= 393 and 129 <= x1 < 135 and 585 < x2 <= 590
     assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.01)
 
 
@@ -1811,8 +1811,24 @@ def test_bright_dock_picture_uses_inner_frame_not_holder(width):
     y1, y2, x1, x2 = get_autocrop_coords(image.astype(np.float32) / 255.0, detect_res=width)
     scale = width / 640
     # Picture edges measured from this real scan, with a small surrounding buffer.
-    assert 25 * scale <= y1 <= 32 * scale
-    assert 390 * scale <= y2 <= 398 * scale
-    assert 54 * scale <= x1 <= 61 * scale
-    assert 596 * scale <= x2 <= 606 * scale
+    assert 27 * scale <= y1 <= 33 * scale
+    assert 388 * scale <= y2 <= 393 * scale
+    assert 56 * scale <= x1 <= 61 * scale
+    assert 596 * scale <= x2 <= 601 * scale
+    assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.015)
+
+
+@pytest.mark.parametrize("width", [320, 640])
+def test_dock_crop_excludes_sprockets_when_bottom_rebate_is_clipped(width):
+    from pathlib import Path
+
+    image = cv2.imread(str(Path(__file__).parent / "fixtures/crop/dock-clipped-bottom.jpg"))
+    image = cv2.resize(image, (width, width * 3 // 4), interpolation=cv2.INTER_AREA)
+    y1, y2, x1, x2 = get_autocrop_coords(image.astype(np.float32) / 255.0, detect_res=width)
+    scale = width / 640
+    # The picture starts at row 47; the sprockets end near 38. Keep a small rebate.
+    assert 42 * scale <= y1 <= 46 * scale
+    assert 402 * scale <= y2 <= 406 * scale
+    assert 44 * scale <= x1 <= 49 * scale
+    assert 585 * scale <= x2 <= 589 * scale
     assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.015)
