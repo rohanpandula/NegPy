@@ -2009,6 +2009,11 @@ def test_the_samples_must_agree_within_a_quarter_millimetre(gaps, learned):
     assert _chain(gaps)[-1] == learned
 
 
+def test_samples_far_off_the_rest_do_not_veto_the_ones_that_agree():
+    # Like a real strip's two 36.4 mm gaps: counted, they put the spread at 0.4 mm and the advance back to the pitch.
+    assert _chain([37.5, 37.5, 37.9, 37.9, 36.3, 36.3])[-1] == 37.7
+
+
 @pytest.mark.parametrize(("gap", "learned"), [(36.5, 36.5), (36.49, 38.0), (39.5, 39.5), (39.51, 38.0)])
 def test_the_median_must_lie_within_1_5_mm_of_the_pitch(gap, learned):
     assert _chain([gap] * 3)[-1] == learned

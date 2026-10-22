@@ -163,7 +163,7 @@ class RollSpacing:
     MIN_SAMPLES = 3
     MAX_SPREAD_MM = 0.25  # largest median absolute deviation that still counts as agreement
     MAX_OFFSET_MM = 1.5  # the learned spacing stays this close to the pitch
-    OUTLIER_MM = 1.0  # a sample this far from the median is logged
+    OUTLIER_MM = 1.0  # a sample this far from the median is logged, and left out of the learned spacing
     MAX_TRIM_MM = 3.0  # a gap further than this from the advance sent is no advance plus a trim (a rebased position, say)
 
     def __init__(self) -> None:
@@ -222,6 +222,11 @@ class RollSpacing:
 
     def _distance(self, pitch: float) -> float:
         values = list(self._samples)
+        if values:
+            # A sample that far off is a frame Align may have misread. Counted, two of them put a real
+            # strip's spread over the gate and sent ten of its frames back to the pitch.
+            rough = statistics.median(values)
+            values = [v for v in values if abs(v - rough) <= self.OUTLIER_MM]
         median = round(statistics.median(values), 2) if values else 0.0
         spread = statistics.median(abs(v - median) for v in values) if values else 0.0
         usable = len(values) >= self.MIN_SAMPLES and spread <= self.MAX_SPREAD_MM and abs(median - pitch) <= self.MAX_OFFSET_MM
