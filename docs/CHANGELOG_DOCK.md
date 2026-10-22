@@ -116,6 +116,26 @@ released with this note. All entries below are implemented.
 - Clearing the tail runs the film out under the work light; with the light
   disabled in preferences the tail is advanced dark.
 
+- **Auto Roll completion** — each frame advances exactly one configured pitch,
+  checks the reported position against it (±3 mm) and only runs a border search
+  on a mismatch; the next scan is requested by the worker rather than inferred
+  from a firmware border event. A request that lands mid-capture is retried, and
+  the roll continues even when the Scanlight sidebar is swapped out of the
+  panel. A roll now only ends on a readable empty-window reading.
+- **Automatic scan crop** — every captured frame is cropped to the detected
+  gate after it loads, removing the rebate from the preview and histogram.
+- **Crop guide in live view** — a toolbar toggle outlines the gate Auto Crop
+  would keep and shades what it would discard, recomputed every sixth preview
+  frame from a 320 px copy.
+- **Capture claim recovery** — the Scanlight live-view claim is always released
+  before a capture opens the body, the open retries claims for eight seconds,
+  clears a stale handle and one `ptpcamerad` instance, and gphoto gets a 5 s USB
+  timeout so a wedged body retries instead of blocking forever.
+- **Upstream merge** — `origin/main` merged through `7d683daa` (Light On
+  toggle, Dock-timed end light, GPU readback timing, retry lease and translation
+  updates), with the Dock Auto Roll, physical Scan/Pause and manual-align paths
+  kept on top.
+
 ## Verification
 
 - Full suite: **9697 passed, 51 skipped, 14 deselected, 99 subtests passed**
@@ -138,6 +158,10 @@ released with this note. All entries below are implemented.
   calibration fallback, dark frame in `finally`) and its controller signal was
   fixed after a live smoke test. A full live meter run was blocked by macOS
   `ptpcamerad` reclaiming the GFX; the same claim affected no other feature.
-- Not covered: a complete Auto Roll across a whole physical roll, a real
-  window-planner move beyond the tested single gap, and a power-loss mid-flash.
+- Real Auto Roll on the GFX100 II: consecutive frames 045 -> 046 -> 047
+  captured and advanced automatically with a verified 38.00 mm pitch, CN
+  auto-align active and the scan crop applied to each frame.
+- Not covered: a complete Auto Roll to the physical tail in one run (the tail
+  clear is exercised separately), a real window-planner move beyond the tested
+  single gap, and a power-loss mid-flash.
 

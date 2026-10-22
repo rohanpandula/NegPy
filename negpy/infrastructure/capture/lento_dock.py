@@ -197,10 +197,6 @@ class LentoDock:
 
     def _readline(self, timeout: float) -> str:
         deadline = time.monotonic() + timeout
-        # A stale busy=0 from the previous move makes this return before the new move
-        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
-        started = time.monotonic()
-        saw_busy = False
         while time.monotonic() < deadline:
             # pyserial's readline() blocks forever when the port timeout is None; the
             # deadline above then never runs, and the event poller holds _lock until
@@ -281,10 +277,6 @@ class LentoDock:
 
     def _wait_for(self, prefixes: tuple[str, ...], timeout: float) -> str:
         deadline = time.monotonic() + timeout
-        # A stale busy=0 from the previous move makes this return before the new move
-        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
-        started = time.monotonic()
-        saw_busy = False
         while time.monotonic() < deadline:
             line = self._take_reply(prefixes)
             if line:
@@ -555,10 +547,6 @@ class LentoDock:
     def next_dock_event(self, kind: str, timeout: float) -> Optional[DockEvent]:
         """Pop the next event of `kind`, leaving other queued events in order."""
         deadline = time.monotonic() + timeout
-        # A stale busy=0 from the previous move makes this return before the new move
-        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
-        started = time.monotonic()
-        saw_busy = False
         while time.monotonic() < deadline:
             with self._events_lock:
                 for event in self._events:
