@@ -2,6 +2,8 @@
 
 import time
 
+import pytest
+
 from negpy.infrastructure.capture.lento_dock import LentoDock
 
 
@@ -79,6 +81,27 @@ def test_off_is_idempotent_and_advance_waits_for_settle():
     dock.off()
     dock.off()
     assert serial.commands.count("CONTRGB 0 0 0") == 1
+
+
+def test_advance_takes_the_rolls_own_distance_and_still_counts_the_frame():
+    dock, serial = make_dock()
+    dock.insert()
+    serial.commands.clear()
+    dock.advance(37.56)
+    dock.advance()
+    assert [c for c in serial.commands if c.startswith("MOVEBL")] == ["MOVEBL 37.56 600", "MOVEBL 38.00 600"]
+    assert dock.frame_position() == (2, 3)
+
+
+@pytest.mark.parametrize("distance", [0, -38.0, 3.9, 120.1, float("nan"), float("inf")])
+def test_advance_refuses_a_distance_the_dock_cannot_use(distance):
+    dock, serial = make_dock()
+    dock.insert()
+    serial.commands.clear()
+    with pytest.raises(ValueError):
+        dock.advance(distance)
+    assert not [c for c in serial.commands if c.startswith("MOVEBL")]
+    assert dock.frame_position() == (0, 1)
 
 
 def test_white_overrides_channels():
