@@ -1754,6 +1754,7 @@
   "Original size (100%): one scan pixel per screen pixel, with exact fine detail only in HQ": "원본 크기(100%): 스캔 픽셀 하나를 화면 픽셀 하나로 보여주며, 정확한 세부는 HQ에서만 보입니다",
   "Other": "기타",
   "Other format": "다른 형식",
+  "Outline what Auto Crop would keep; the shaded rebate is discarded": "자동 자르기가 유지할 영역을 표시하고 버려질 여백을 어둡게 표시합니다",
   "Output": "출력",
   "Output & Records": "출력 및 기록",
   "Output Intent": "출력 의도",

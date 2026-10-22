@@ -85,15 +85,21 @@ class RoiImageLabel(QLabel):
         self._hover = False
         # Video-player-style buffering spinner drawn on the black frame while a stream spins up.
         self._crop_guide: QRectF | None = None
+        self._crop_soft = False
         self._loading = False
         self._spin_angle = 0
         self._spin_timer = QTimer(self)
         self._spin_timer.setInterval(70)
         self._spin_timer.timeout.connect(self._advance_spinner)
 
-    def set_crop_guide(self, rect: QRectF | None) -> None:
-        """Normalised (0-1) rectangle of the frame's picture gate, or None to hide it."""
+    def set_crop_guide(self, rect: QRectF | None, soft: bool = False) -> None:
+        """Normalised (0-1) rectangle of the frame's picture gate, or None to hide it.
+
+        Soft draws the outline only, for a roll that must stay readable; the full
+        treatment also shades the rebate.
+        """
         self._crop_guide = rect
+        self._crop_soft = soft
         self.update()
 
     def set_frame(self, pixmap: QPixmap) -> None:
@@ -257,11 +263,12 @@ class RoiImageLabel(QLabel):
             w, h = self.width(), self.height()
             g = self._crop_guide
             gate = QRectF(g.x() * w, g.y() * h, g.width() * w, g.height() * h)
-            shade = QColor(0, 0, 0, 120)
-            painter.fillRect(QRectF(0, 0, w, gate.top()), shade)
-            painter.fillRect(QRectF(0, gate.bottom(), w, h - gate.bottom()), shade)
-            painter.fillRect(QRectF(0, gate.top(), gate.left(), gate.height()), shade)
-            painter.fillRect(QRectF(gate.right(), gate.top(), w - gate.right(), gate.height()), shade)
+            if not self._crop_soft:
+                shade = QColor(0, 0, 0, 120)
+                painter.fillRect(QRectF(0, 0, w, gate.top()), shade)
+                painter.fillRect(QRectF(0, gate.bottom(), w, h - gate.bottom()), shade)
+                painter.fillRect(QRectF(0, gate.top(), gate.left(), gate.height()), shade)
+                painter.fillRect(QRectF(gate.right(), gate.top(), w - gate.right(), gate.height()), shade)
             pen = QPen(QColor(255, 210, 90), 1.5, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)

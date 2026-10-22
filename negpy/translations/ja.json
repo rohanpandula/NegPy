@@ -1754,6 +1754,7 @@
   "Original size (100%): one scan pixel per screen pixel, with exact fine detail only in HQ": "原寸（100%）: スキャンの 1 画素を画面の 1 画素で表示します。細部が正確になるのは HQ だけです",
   "Other": "その他",
   "Other format": "その他の形式",
+  "Outline what Auto Crop would keep; the shaded rebate is discarded": "自動切り抜きで残る範囲を枠線で表示し、切り捨てる余白を暗くします",
   "Output": "出力",
   "Output & Records": "出力と記録",
   "Output Intent": "出力意図",

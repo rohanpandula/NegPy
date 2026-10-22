@@ -1369,14 +1369,17 @@ class ScanlightSidebar(QWidget):
         if self._lv_target is self.lv_image:
             self.lv_window.set_focus(self._focus_meter.update(_gray_array(pixmap)))
             self._update_exposure_readouts(pixmap)
-            if self._lv_frames_seen % 6 == 0 and self.lv_window.crop_btn.isChecked():
+            if self._lv_frames_seen % (2 if self.autoroll_btn.isChecked() else 6) == 0 and self.lv_window.crop_btn.isChecked():
                 # Coarse copy only: the guide needs the gate, not detail, and this runs on
                 # the UI thread. Film is inverted in the live JPEG, hence 1 - grey.
                 small = pixmap.scaled(320, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
                 grey = _gray_array(small)
                 _, (x1, y1, x2, y2) = film_and_picture(1.0 - grey.astype(np.float32) / 255.0)
                 w, h = grey.shape[1], grey.shape[0]
-                self.lv_window.set_crop_guide(QRectF(x1 / w, y1 / h, (x2 - x1) / w, (y2 - y1) / h))
+                self.lv_window.set_crop_guide(
+                    QRectF(x1 / w, y1 / h, (x2 - x1) / w, (y2 - y1) / h),
+                    soft=self.autoroll_btn.isChecked(),
+                )
         if self._lv_frames_seen % 12 == 0:
             # About once a second: keep the ISO/shutter/aperture dropdowns fresh in whichever
             # pop-up is streaming. Gated to the scan window, this left the calibration pop-up's
@@ -1644,6 +1647,9 @@ class ScanlightSidebar(QWidget):
         self._save_settings()
         if on:
             self._at_roll_end = False
+            # A roll is exactly when the automatic crop needs to be visible.
+            if self.lv_window is not None and not self.lv_window.crop_btn.isChecked():
+                self.lv_window.crop_btn.setChecked(True)
         else:
             self._autoroll_pending = False
             self._autoroll_timer.stop()

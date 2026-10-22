@@ -359,9 +359,9 @@ class LiveViewWindow(QDialog):
             self.progress.setStyleSheet(f"QProgressBar::chunk {{ background-color: {color}; }}")
             self.progress.setFormat(tr("Capturing {letter}… %p%", letter=letter))
 
-    def set_crop_guide(self, rect: QRectF | None) -> None:
+    def set_crop_guide(self, rect: QRectF | None, soft: bool = False) -> None:
         if self.crop_btn.isChecked():
-            self.image.set_crop_guide(rect)
+            self.image.set_crop_guide(rect, soft=soft)
 
     def flash_captured(self, frame: str) -> None:
         """Fill the bar green with a checkmark for a beat, then hide it — the 'frame is

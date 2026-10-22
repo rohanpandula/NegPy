@@ -125,8 +125,9 @@ released with this note. All entries below are implemented.
 - **Automatic scan crop** — every captured frame is cropped to the detected
   gate after it loads, removing the rebate from the preview and histogram.
 - **Crop guide in live view** — a toolbar toggle outlines the gate Auto Crop
-  would keep and shades what it would discard, recomputed every sixth preview
-  frame from a 320 px copy.
+  would keep and shades what it would discard, recomputed from a 320 px copy
+  every two frames during a roll and every sixth otherwise. Auto Roll turns the
+  guide on and uses an outline-only form so the moving frame stays readable.
 - **Capture claim recovery** — the Scanlight live-view claim is always released
   before a capture opens the body, the open retries claims for eight seconds,
   clears a stale handle and one `ptpcamerad` instance, and gphoto gets a 5 s USB
@@ -159,7 +160,7 @@ released with this note. All entries below are implemented.
   fixed after a live smoke test. A full live meter run was blocked by macOS
   `ptpcamerad` reclaiming the GFX; the same claim affected no other feature.
 - Real Auto Roll on the GFX100 II: consecutive frames 045 -> 046 -> 047
-  captured and advanced automatically with a verified 38.00 mm pitch, CN
+  captured and advanced automatically with a verified 38.00 mm pitch, CV
   auto-align active and the scan crop applied to each frame.
 - Not covered: a complete Auto Roll to the physical tail in one run (the tail
   clear is exercised separately), a real window-planner move beyond the tested
