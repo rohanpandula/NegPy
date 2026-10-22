@@ -66,7 +66,12 @@ def test_a_cpu_render_reports_its_stages():
         assert stage in names
 
 
-def test_an_export_logs_its_render_steps(tmp_path, caplog):
+def test_an_export_logs_its_render_steps(tmp_path, caplog, monkeypatch):
+    from itertools import count
+
+    # A real fast decode can round below the logger's half-millisecond cutoff.
+    ticks = count(step=0.01)
+    monkeypatch.setattr(timing, "perf_counter", lambda: next(ticks))
     import numpy as np
     import tifffile
 

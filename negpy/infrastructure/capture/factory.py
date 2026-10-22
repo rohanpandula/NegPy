@@ -28,7 +28,7 @@ def _looks_like_dock(port: str) -> bool:
 
 
 def discover_light() -> str:
-    return discover_scanlight() or discover_dock()
+    return discover_dock() or discover_scanlight()
 
 
 def open_light(port: Optional[str] = None):

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QMessageBox, QWidget
+from PyQt6.QtWidgets import QWidget
 
 from negpy.desktop.view.dock_diagnostics import DockDiagnosticsDialog, _uptime
 
@@ -75,8 +75,9 @@ def test_stats_requests_only_while_visible(dialog, controller, qapp):
     qapp.processEvents()
     assert dialog._refresh_timer.isActive()
     assert dialog._refresh_timer.interval() == 2000
-    assert controller.requests == [("stats", {})]
+    assert controller.requests == [("stats", {}), ("settings", {})]
 
+    controller.dock_admin_result.emit("settings", {})
     controller.requests.clear()
     dialog._refresh_stats()
     assert controller.requests == [("stats", {})]
@@ -98,6 +99,12 @@ def test_speed_sliders_apply(dialog, controller):
     assert controller.requests == [("speeds", {"jog": 120, "move": 600, "eject": 900})]
 
 
+def test_observed_speed_is_not_clamped_in_the_form(dialog, controller):
+    controller.dock_admin_result.emit("speeds", {"jog": 250, "move": 2700, "eject": 2700})
+    assert dialog.move_speed.value() == 2700
+    assert dialog.eject_speed.value() == 2700
+
+
 def test_idle_apply_carries_color_and_off(dialog, controller):
     dialog.sleep_spin.setValue(75)
     dialog.idle_off.setChecked(True)
@@ -112,7 +119,7 @@ def test_idle_result_updates_controls(dialog, controller):
 
     assert dialog.sleep_spin.value() == 45
     assert dialog.idle_off.isChecked() is False
-    assert dialog._idle_rgb == (10, 20, 30)
+    assert dialog._idle_rgb == (26, 51, 76)
 
 
 def test_pitch_apply(dialog, controller):
@@ -122,6 +129,8 @@ def test_pitch_apply(dialog, controller):
     dialog.pitch_apply_btn.click()
 
     assert controller.requests == [("pitch", {"on": True, "pitch_mm": 80.0})]
+    assert not dialog.pitch_slider.isEnabled()
+    controller.dock_admin_result.emit("pitch", {"on": True, "pitch_mm": 80})
     assert dialog.pitch_slider.isEnabled()
 
 
@@ -137,49 +146,10 @@ def test_plan_warns_and_emits(dialog, controller):
     dialog.plan_apply_btn.click()
     assert controller.requests == [("plan", {"frames": 10, "pitch_mm": 60.0, "direction": 1})]
 
+    assert not dialog.plan_back_btn.isEnabled()
+    controller.dock_admin_result.emit("plan", {})
     dialog.plan_back_btn.click()
     assert controller.requests[-1] == ("plan", {"frames": 10, "pitch_mm": 60.0, "direction": -1})
-
-
-def test_firmware_check_and_update(dialog, controller, monkeypatch):
-    dialog.fw_check_btn.click()
-    assert controller.requests[-1] == ("fw_check", {})
-    assert dialog.fw_progress.isVisible() is False
-
-    controller.dock_admin_result.emit(
-        "fw_status",
-        {"current": "1.0.0", "latest": "1.1.0", "notes": "Fixes jams", "state": "idle"},
-    )
-    assert dialog.current_fw_label.text() == "1.0.0"
-    assert dialog.latest_fw_label.text() == "1.1.0"
-    assert dialog.fw_notes.text() == "Fixes jams"
-    assert dialog.fw_update_btn.isEnabled()
-
-    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
-    dialog.fw_update_btn.click()
-    assert controller.requests[-1] == ("fw_start", {"version": "1.1.0"})
-
-    controller.dock_admin_result.emit("fw_status", {"state": "updating", "progress": 0.4})
-    assert dialog.fw_progress.value() == 40
-    assert dialog.fw_update_btn.isEnabled() is False
-
-
-def test_stats_refresh_keeps_latest_firmware_disabled(dialog, controller):
-    controller.dock_admin_result.emit("fw_status", {"current": "2.0", "latest": "2.0", "state": "idle"})
-    assert dialog.fw_update_btn.isEnabled() is False
-
-    controller.dock_admin_result.emit("stats", {"link": "up"})
-
-    assert dialog.fw_update_btn.isEnabled() is False
-
-
-def test_update_cancelled_does_not_emit(dialog, controller, monkeypatch):
-    controller.dock_admin_result.emit("fw_status", {"current": "1.0", "latest": "2.0", "state": "idle"})
-    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.No)
-
-    dialog.fw_update_btn.click()
-
-    assert ("fw_start", {"version": "2.0"}) not in controller.requests
 
 
 def test_error_disables_actions_and_shows_message(dialog, controller, qapp):
@@ -190,7 +160,6 @@ def test_error_disables_actions_and_shows_message(dialog, controller, qapp):
     assert dialog.error_label.text() == "No dock"
     assert dialog.error_label.isVisible()
     assert dialog.speeds_apply_btn.isEnabled() is False
-    assert dialog.fw_check_btn.isEnabled() is False
     assert dialog.plan_apply_btn.isEnabled() is False
 
     controller.dock_admin_result.emit("stats", {"link": "up", "model": "Lento"})
@@ -201,7 +170,6 @@ def test_missing_hardware_disables_actions_and_request_is_safe(qapp):
     dlg = DockDiagnosticsDialog(NoSignalsController())
     try:
         assert dlg.speeds_apply_btn.isEnabled() is False
-        assert dlg.fw_check_btn.isEnabled() is False
         dlg.show()
         qapp.processEvents()
         dlg.speeds_apply_btn.click()
@@ -218,7 +186,7 @@ def test_missing_worker_link_hint_disables_actions(qapp, controller):
         assert dlg.speeds_apply_btn.isEnabled() is False
         dlg.show()
         qapp.processEvents()
-        assert controller.requests == [("stats", {})]
+        assert controller.requests == [("stats", {}), ("settings", {})]
     finally:
         dlg.close()
 
@@ -257,3 +225,7 @@ def test_constructor_accepts_parent(qapp, controller):
     finally:
         dlg.close()
         parent.close()
+
+
+def test_diagnostics_only_offers_stats_controls_and_planner(dialog):
+    assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == ["Stats", "Controls", "Window planner"]

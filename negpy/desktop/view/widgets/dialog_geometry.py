@@ -31,7 +31,7 @@ class _GeometryKeeper(QObject):
     def eventFilter(self, obj, event) -> bool:
         try:
             # A window-system minimize is a spontaneous hide; the widget still counts as visible.
-            if event.type() == QEvent.Type.Hide and not event.spontaneous() and not obj.isMinimized():
+            if event.type() == QEvent.Type.Hide and not event.spontaneous() and obj.isWindow() and not obj.isMinimized():
                 self._repo.save_global_setting(self._key, bytes(obj.saveGeometry().toBase64()).decode("ascii"))
         except Exception:
             # An exception inside a Qt virtual aborts the process.

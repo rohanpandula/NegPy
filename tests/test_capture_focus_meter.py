@@ -45,3 +45,17 @@ def test_a_dark_frame_gives_no_reading_and_keeps_the_peak():
     meter.update(_scene(0))
     assert meter.update(np.zeros((120, 160))) is None
     assert meter.update(_scene(0)) == 1.0
+
+
+def test_software_peaking_fades_with_blur_and_ignores_flat_noise():
+    import cv2
+    from negpy.services.capture.focus_meter import focus_peaking
+
+    sharp = np.full((100, 160), 30, np.float32)
+    sharp[:, 80:] = 220
+    blurred = cv2.GaussianBlur(sharp, (0, 0), 8)
+    assert focus_peaking(sharp).sum() > 0
+    assert focus_peaking(blurred).sum() < focus_peaking(sharp).sum()
+    noise = np.random.default_rng(5).normal(100, 2, sharp.shape)
+    assert not focus_peaking(noise).any()
+    assert not focus_peaking(np.zeros_like(sharp)).any()

@@ -8,6 +8,7 @@ whole flow is unit-testable with fakes.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import tempfile
@@ -196,7 +197,19 @@ class CaptureService:
         sequenced = settings.firmware_sync and bool(getattr(self._light, "supports_sequence", False))
         try:
             if sequenced:
-                hold = max(6.5, settings.settle_s + 5.0)
+                from negpy.services.capture.calibration import shutter_seconds
+
+                if not settings.shutters:
+                    raise CaptureError("Dock-timed RGB needs explicit shutter speeds")
+                try:
+                    exposures = [shutter_seconds(label) for label in settings.shutters]
+                except (ValueError, TypeError):
+                    raise CaptureError("Dock-timed RGB needs numeric shutter speeds") from None
+                if any(not math.isfinite(value) or value <= 0 for value in exposures):
+                    raise CaptureError("Dock-timed RGB needs positive finite shutter speeds")
+                exposure = max(exposures)
+                # shortcut: USB overhead uses a conservative margin until per-camera timing is calibrated.
+                hold = exposure + settings.settle_s + settings.inter_exposure_delay_s + 6.5
                 self._light.prepare_sequence(settings.levels, hold_s=hold)  # type: ignore[attr-defined]
             for i, ch in enumerate(CAPTURE_ORDER):
                 if cancel is not None and cancel.is_set():
@@ -223,6 +236,8 @@ class CaptureService:
                 if on_channel is not None:
                     on_channel(ch.letter)
 
+                if cancel is not None and cancel.is_set():
+                    raise CaptureError("capture cancelled")
                 stem = os.path.join(
                     staging_dir,
                     f"{frame_name}_{ch.letter}",
@@ -239,6 +254,8 @@ class CaptureService:
                     iso=settings.iso if first else None,
                     aperture=settings.aperture if first else None,
                 )
+                if sequenced and time.perf_counter() - _t1 + settings.inter_exposure_delay_s >= hold:
+                    raise CaptureError("Camera exceeded the Dock exposure window; turn off Dock-timed RGB and retry")
                 self._verify_size(out_path, settings)
                 staged_paths[ch] = out_path
                 # Per-channel timing, so the scan-speed bottleneck is visible in the log: settle is a

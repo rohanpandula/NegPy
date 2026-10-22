@@ -71,6 +71,7 @@ class CaptureRequest:
     infrared: bool = False  # end the frame with an infrared exposure at shutter_ir
     capture_delay_s: float = 0.0  # seconds to hold the first exposure; Stop ends the wait
     end_light: tuple[int, int, int, int] = (0, 0, 0, 0)  # r, g, b, w left lit after a successful frame; zeros = off
+    crop_ratio: str = ""  # new Dock frame geometry; empty keeps the normal import defaults
     autoalign: bool = True  # CV-centre the frame before the first exposure
     autoroll: bool = False  # scan each frame after one verified pitch
     firmware_sync: bool = False  # let the Dock clock RGB exposures (experimental)
@@ -321,20 +322,25 @@ class CaptureWorker(QObject):
         self._align_unsupported = False
         self._light = open_light(port or None)
         self._light_port = port
+        if hasattr(self._light, "cancel_event"):
+            self._light.cancel_event = self._cancel
         if hasattr(self._light, "set_event_callback"):
             self._light.set_event_callback(self._on_dock_event)
         return self._light
 
     def _on_dock_event(self, event) -> None:
         """Serial-thread callback: marshal buttons to Qt and keep auto-roll state."""
-        if event.kind == "pause":
+        if event.kind in ("scan_stop", "state_lost", "reader_stalled"):
+            self.cancel()
+            self._paused.clear()
+        elif event.kind == "pause":
             paused = event.fields.get("value") == "1"
             if paused:
                 self._paused.set()
             else:
                 self._paused.clear()
             self.paused.emit(paused)
-        elif event.kind == "scan":
+        elif event.kind == "scan" and not self._cancel.is_set():
             self._paused.clear()
             self.scan_requested.emit()
         elif event.kind == "roll_end":
@@ -357,12 +363,17 @@ class CaptureWorker(QObject):
         try:
             while self._busy.is_set() and not self._cancel.is_set():
                 time.sleep(0.1)
+            if self._cancel.is_set():
+                return
+            self.dock_event.emit("transport_busy", {})
             self.status.emit(tr("End of roll: clearing the tail."))
-            self._light.clear_window()  # type: ignore[union-attr]
+            self._light.clear_window(cancel=self._cancel)  # type: ignore[union-attr]
             self.status.emit(tr("Tail cleared. Insert the next strip."))
         except Exception as e:
             logger.warning("clear window failed: %s", e)
             self.error.emit(tr("Could not clear the film tail: {e}", e=e))
+        finally:
+            self.dock_event.emit("transport_idle", {})
 
     def _wait_while_paused(self) -> None:
         """Block between channels while the physical pause control is held."""
@@ -383,7 +394,9 @@ class CaptureWorker(QObject):
             self.dock_admin_result.emit("error", {"action": action, "error": str(e)})
             return
         try:
-            if action == "stats":
+            if action == "settings":
+                self.dock_admin_result.emit(action, light.read_settings())
+            elif action == "stats":
                 state = getattr(light, "state", {})
                 data = light.stats()
                 data.update(
@@ -397,22 +410,24 @@ class CaptureWorker(QObject):
                 self.dock_admin_result.emit(action, data)
             elif action == "speeds":
                 light.set_speeds(int(payload["jog"]), int(payload["move"]), payload.get("eject"))  # type: ignore[index]
-                self.dock_admin_result.emit(action, dict(payload))  # type: ignore[arg-type]
+                self.dock_admin_result.emit(action, light.read_settings())
             elif action == "sleep":
                 light.set_sleep(int(payload["seconds"]))  # type: ignore[index]
-                self.dock_admin_result.emit(action, dict(payload))  # type: ignore[arg-type]
+                self.dock_admin_result.emit(action, light.read_settings())
             elif action == "idle":
                 data = payload if isinstance(payload, dict) else {}
                 if "seconds" in data:
                     light.set_sleep(int(data["seconds"]))
                 rgb = data.get("rgb")
                 light.set_idle_light(tuple(rgb) if rgb else None)
-                self.dock_admin_result.emit(action, data)
+                self.dock_admin_result.emit(action, light.read_settings())
             elif action == "pitch":
                 data = payload if isinstance(payload, dict) else {}
                 light.set_fixed_feed(bool(data["on"]), data.get("pitch_mm"))
-                self.dock_admin_result.emit(action, data)
+                self.dock_admin_result.emit(action, light.read_settings())
             elif action == "plan":
+                if self._cancel.is_set():
+                    raise RuntimeError("Dock stopped. Reconnect before planning another move.")
                 from negpy.services.capture.dock_admin import parse_winfill, planned_frames
 
                 data = payload if isinstance(payload, dict) else {}
@@ -450,11 +465,6 @@ class CaptureWorker(QObject):
                         "warning": f"Short by {plan.short_by} frames" if plan.short_by else "",
                     },
                 )
-            elif action == "fw_check":
-                self._fw_progress("check")
-                self.dock_admin_result.emit(action, self._fw_check(light))
-            elif action == "fw_start":
-                self.dock_admin_result.emit(action, self._fw_start(light))
             else:
                 self.dock_admin_result.emit("error", {"action": action, "error": "Unknown action"})
         except Exception as e:
@@ -503,60 +513,18 @@ class CaptureWorker(QObject):
             logger.exception("base meter failed")
             self.error.emit(tr("Base meter: {e}", e=e))
 
-    def _fw_progress(self, stage: str, done: int = 0, total: int = 0) -> None:
-        payload = {"stage": stage, "done": done, "total": total, "state": "updating"}
-        if total:
-            payload["progress"] = done / total
-        self.dock_admin_result.emit("fw_status", payload)
-
-    def _fw_updater(self, light, factory=None):
-        from negpy.infrastructure.capture.dock_update import LENTO_UPDATE_PUBLIC_KEY, DockUpdater
-
-        return DockUpdater(
-            factory or (lambda: None),
-            model=light.model,
-            current_version=getattr(light, "fw", "0.0.0"),
-            public_key=LENTO_UPDATE_PUBLIC_KEY,
-            require_signature=False,
-            progress=self._fw_progress,
-        )
-
-    def _fw_check(self, light) -> dict:
-        plan = self._fw_updater(light).check()
-        return {
-            "current": plan.current_version,
-            "latest": plan.image.version,
-            "notes": plan.image.notes,
-            "available": plan.update_available,
-            "url": plan.image.url,
-            "version": plan.image.version,
-            "state": "idle",
-        }
-
-    def _fw_start(self, light) -> dict:
-        import serial
-
-        self._fw_progress("prepare")
-        model, port = light.model, self._light_port
-        self._close_light()
-        time.sleep(0.5)
-        updater = self._fw_updater(light, lambda: serial.Serial(port, 115200, timeout=1.0, parity=serial.PARITY_EVEN))
-        try:
-            result = updater.update()
-        finally:
-            time.sleep(0.5)
-            try:
-                self._light = None
-                self._ensure_light(port)
-            except Exception:
-                logger.warning("Dock did not reconnect after firmware update", exc_info=True)
-        return {"state": "done", "status": result.status, "version": result.plan.image.version, "model": model}
-
     def transport(self, action: str, port: str) -> None:
         """Film transport for a Dock: insert, eject, stop, advance."""
         try:
+            if self._cancel.is_set():
+                return
             light = self._ensure_light(port)
             verb, _, argument = action.partition(" ")
+            if verb == "resync":
+                light.resync()
+                self.transport_done.emit(action)
+                return
+            self.dock_event.emit("transport_busy", {})
             if verb == "align":
                 levels = self._idle_light[:3] if any(self._idle_light) else (255, 255, 255)
                 self._align_frame(light, levels)
@@ -603,10 +571,14 @@ class CaptureWorker(QObject):
             if hasattr(light, "frame_position"):
                 index, count = light.frame_position()
                 self.frame_status.emit(f"{index + 1} / {count}")
+            if verb == "format":
+                self.dock_admin_result.emit("settings", light.read_settings())
             self.transport_done.emit(action)
         except Exception as e:
             logger.warning("transport %s failed: %s", action, e)
             self.error.emit(tr("Film transport: {e}", e=e))
+        finally:
+            self.dock_event.emit("transport_idle", {})
 
     def _align_frame(self, light, levels: tuple[int, int, int]) -> bool:
         """Centre the frame horizontally from live-view edges, self-calibrating the nudge sign."""
@@ -710,6 +682,7 @@ class CaptureWorker(QObject):
         if advance is None:
             return
         self.status.emit(tr("Advancing film…"))
+        self.dock_event.emit("transport_busy", {})
         try:
             if req.autoroll:
                 before = light.position_mm()
@@ -726,8 +699,7 @@ class CaptureWorker(QObject):
                 need = light.window_fill_mm()
                 logger.info("auto roll window fill: %r mm", need)
                 # WINFILL is the remaining travel inside the window, so at a frame
-                # centre it is roughly half a pitch. Only a genuinely empty window
-                # (or an unreadable one) ends the roll.
+                # centre it is roughly half a pitch.
                 # An unreadable WINFILL is common right after a move; only a real
                 # empty-window reading ends the roll.
                 if need is not None and need <= 2:
@@ -739,6 +711,8 @@ class CaptureWorker(QObject):
         except Exception as e:
             # A failed advance must not discard RAW files that already landed.
             self.status.emit(tr("Film advance failed: {error}", error=str(e)))
+        finally:
+            self.dock_event.emit("transport_idle", {})
 
     @pyqtSlot(CaptureRequest)
     def run_capture(self, req: CaptureRequest) -> None:
@@ -774,6 +748,8 @@ class CaptureWorker(QObject):
 
             # RGB / white-preset captures drive the Scanlight, so it must be connected.
             light = self._ensure_light(req.port)
+            if hasattr(light, "ready_for_capture"):
+                light.ready_for_capture()
             service = CaptureService(light, camera)
             # Only the frame's last exposure leaves the light lit; an earlier one hands straight to the next.
             visible_end = None if req.infrared else req.end_light
@@ -819,6 +795,9 @@ class CaptureWorker(QObject):
                 return paths
 
             self._wait_before_capture(req.capture_delay_s)  # after the light check, so a dead light fails at once
+            self._wait_while_paused()
+            if self._cancel.is_set():
+                raise CaptureError("Dock capture stopped")
             if req.autoalign and hasattr(light, "nudge_mm"):
                 try:
                     self._align_frame(light, req.levels)
@@ -850,6 +829,7 @@ class CaptureWorker(QObject):
                 shutters=_shutters_or_none(req.shutters),
                 iso=req.iso or None,  # force the preset's exposure on the body before each shot
                 aperture=req.aperture or None,
+                firmware_sync=req.firmware_sync,
             )
             if req.single_capture:  # one narrowband exposure, imported as an ordinary single RAW
                 self.status.emit(tr("Capturing…"))
@@ -1076,6 +1056,10 @@ class CaptureWorker(QObject):
                 status["light_detail"] = f"Lento Dock {light.model}mm (fw {light.fw})"
                 status["light_has_white"] = True
                 status["light_has_ir"] = False
+                status["dock_model"] = light.model
+                status["dock_state"] = dict(light.state)
+                status["dock_settings"] = dict(light.settings)
+                status["dock_needs_sync"] = light.needs_sync
             else:
                 status["light_ok"], status["light_detail"] = True, f"{describe_hardware(hw)} (fw{fw})"
                 status["light_has_white"] = has_white_channel(hw)

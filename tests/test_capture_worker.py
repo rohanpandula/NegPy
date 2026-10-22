@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from unittest.mock import MagicMock
 from types import SimpleNamespace
 
 import pytest
@@ -1001,7 +1002,7 @@ def test_dock_buttons_drive_pause_and_scan(qapp):
 def test_roll_end_clears_the_tail_once_not_busy(qapp):
     worker = CaptureWorker()
     light = SimpleNamespace(clears=0)
-    light.clear_window = lambda: setattr(light, "clears", light.clears + 1)
+    light.clear_window = lambda **kw: setattr(light, "clears", light.clears + 1)
     worker._light = light
     worker._clear_on_roll_end = True
     worker._busy.set()
@@ -1020,12 +1021,44 @@ def test_roll_end_clears_the_tail_once_not_busy(qapp):
 def test_roll_end_does_not_clear_when_disabled(qapp):
     worker = CaptureWorker()
     light = SimpleNamespace(clears=0)
-    light.clear_window = lambda: setattr(light, "clears", light.clears + 1)
+    light.clear_window = lambda **kw: setattr(light, "clears", light.clears + 1)
     worker._light = light
     worker._clear_on_roll_end = False
     worker._on_dock_event(DockEvent("roll_end", "ROLLEND", {}))
     time.sleep(0.15)
     assert light.clears == 0
+
+
+def test_cancel_abandons_tail_clear_waiting_for_capture(qapp, monkeypatch):
+    worker = CaptureWorker()
+    calls = []
+    worker._light = SimpleNamespace(
+        stop_motion=lambda: calls.append("stop"),
+        clear_window=lambda **kw: calls.append("clear"),
+    )
+    worker._busy.set()
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker.time", SimpleNamespace(sleep=lambda _seconds: worker.cancel()))
+
+    worker._clear_tail()
+
+    assert calls == ["stop"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_worker_passes_firmware_sync_to_capture_service(qapp, monkeypatch, enabled):
+    from unittest.mock import Mock
+
+    worker = CaptureWorker()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: object())
+    monkeypatch.setattr(worker, "_ensure_light", lambda _port: object())
+    service = Mock()
+    service.capture_triplet.return_value = SimpleNamespace(paths=[])
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker.CaptureService", lambda *_args: service)
+
+    worker.run_capture(CaptureRequest("Roll", 1, "", (255, 255, 255), firmware_sync=enabled))
+
+    settings = service.capture_triplet.call_args.args[0]
+    assert settings.firmware_sync is enabled
 
 
 def test_autoroll_requests_next_scan_without_border_event(qapp, caplog):
@@ -1078,7 +1111,7 @@ def test_autoroll_ends_only_on_an_empty_window(qapp, capacity):
     worker.scan_requested.connect(lambda: scans.append(True))
     worker._advance_transport(CaptureRequest("Roll", 1, "", (255, 255, 255), autoroll=True), light)
     assert worker._roll_ended.is_set()
-    assert events == ["roll_end"]
+    assert events == ["transport_busy", "roll_end", "transport_idle"]
     assert scans == []
 
 
@@ -1089,6 +1122,7 @@ def test_dock_admin_applies_speeds_and_plans(qapp):
     fake = SimpleNamespace(
         state={},
         set_speeds=lambda *a: calls.append(("speeds", a)),
+        read_settings=lambda: {"jog": 120, "move": 600},
         set_sleep=lambda v: calls.append(("sleep", v)),
         set_idle_light=lambda v: calls.append(("idle", v)),
         set_fixed_feed=lambda *a: calls.append(("pitch", a)),
@@ -1125,6 +1159,8 @@ def test_meter_base_returns_levels(qapp, monkeypatch):
     worker.base_metered.connect(lambda *a: out.append(a))
     worker.meter_base("/dev/fake", {"levels": (100, 100, 100), "shutter": "1/60"})
     assert out == [(120, 130, 140, "1/125")]
+
+
 class RecordingLight:
     def __init__(self) -> None:
         self.colors: list[tuple] = []
@@ -1167,3 +1203,28 @@ def test_only_the_frames_last_exposure_leaves_the_end_light_lit(tmp_path, monkey
     assert light.colors.count((25, 12, 11, 0, 0)) == 1
     # The visible exposures hand to the infrared one through off; with no infrared, nothing turns it off.
     assert ((0, 0, 0, 0, 0) in light.colors) is infrared
+
+
+def test_dock_scan_stop_cancels_before_late_scan_event(qapp):
+    from negpy.infrastructure.capture.lento_dock import DockEvent
+
+    worker = CaptureWorker()
+    worker._light = MagicMock()
+    scans = []
+    worker.scan_requested.connect(lambda: scans.append(True))
+    worker._on_dock_event(DockEvent("scan_stop", "SCANSTOP"))
+    worker._on_dock_event(DockEvent("scan", "SCANACK"))
+    assert worker._cancel.is_set()
+    worker._light.stop_motion.assert_called_once()
+    assert scans == []
+
+
+def test_dock_settings_result_uses_readback_instead_of_requested_value(qapp):
+    worker = CaptureWorker()
+    light = MagicMock()
+    light.read_settings.return_value = {"jog": 100, "move": 700, "eject": 900}
+    worker._ensure_light = lambda port: light
+    results = []
+    worker.dock_admin_result.connect(lambda action, payload: results.append((action, payload)))
+    worker.dock_admin("speeds", {"jog": 120, "move": 600})
+    assert results == [("speeds", {"jog": 100, "move": 700, "eject": 900})]

@@ -22,6 +22,8 @@ class FakeSerial:
             self.lines = ["FILMCFG rollpresence=1 autoalign=0 startcal=0"]
         elif command.startswith("VER"):
             self.lines = ["VER fw=1.0.224 model=35 mcu=STM32"]
+        elif command == "MOVESPD":
+            self.lines = ["MOVESPD=600 eject=900"]
         elif command.startswith("PING"):
             if self.ping_busy:
                 self.ping_busy -= 1
@@ -71,7 +73,7 @@ def test_off_is_idempotent_and_advance_waits_for_settle():
     dock, serial = make_dock()
     dock.set_color(0, 0, 255)
     dock.advance()
-    assert "MOVEBL 38.00 2000" in serial.commands
+    assert "MOVEBL 38.00 600" in serial.commands
     # advance polls until busy clears
     assert any(c == "PING" for c in serial.commands)
     dock.off()
@@ -89,7 +91,7 @@ def test_frame_position_tracks_goto():
     dock, serial = make_dock()
     dock.insert()
     dock.goto_frame(3)
-    assert "MOVEBL 76.00 2000" in serial.commands
+    assert "MOVEBL 76.00 600" in serial.commands
     assert dock.frame_position() == (2, 3)
 
 
@@ -98,7 +100,7 @@ def test_format_and_stop_commands():
     dock.format("HALF")
     dock.stop()
     assert "FORMAT HALF" in serial.commands
-    assert "STOP" in serial.commands
+    assert "MOTORSTOP" in serial.commands
 
 
 def test_nudge_is_a_relative_move():
@@ -116,7 +118,7 @@ def test_nudge_is_a_relative_move():
             serial.lines = ["OK"]
 
     dock.nudge_mm(0.1)
-    assert "MOVEBL 0.10 2000" in serial.commands
+    assert "MOVEBL 0.10 600" in serial.commands
 
 
 def test_frame_position_detects_loaded_film_without_moving():

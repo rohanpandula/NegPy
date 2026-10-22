@@ -22,7 +22,7 @@ from negpy.desktop.view.sidebar.history import HistoryPanel
 from negpy.desktop.view.sidebar.library_tree import LibraryTree
 from negpy.desktop.view.sidebar.metadata import MetadataSidebar
 from negpy.desktop.view.styles.color_vision import palette_for
-from negpy.desktop.view.styles.templates import clipping_sweep, gradient_icon, tool_toggle
+from negpy.desktop.view.styles.templates import clipping_sweep, gradient_icon, labeled_action, tool_toggle
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.segmented_choice import SegmentedChoice
 from negpy.desktop.view.widgets.charts import (
@@ -505,6 +505,10 @@ class RightPanel(QWidget):
         page_layout = QVBoxLayout(page)
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(0)
+        self.lab_scan_btn = labeled_action(
+            "fa5s.keyboard", tr("Lab Scan View"), tr("Scan the roll, then correct it with keyboard controls")
+        )
+        page_layout.addWidget(self.lab_scan_btn)
         page_layout.addWidget(scroll, 1)
         for footer in (scan.footer, cam.footer):
             # Outside any card, so it takes the inset a card would give it.

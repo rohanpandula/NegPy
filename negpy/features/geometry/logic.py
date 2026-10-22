@@ -1271,6 +1271,41 @@ def _edge_border_depth(box: np.ndarray, side: str, limit: int, deep_limit: int =
     return far
 
 
+def _paired_rebate_depths(box: np.ndarray) -> dict[str, float]:
+    """Find matching clear-base strips when a neighboring picture precedes the rebate."""
+    found = {}
+    for side in BORDER_SIDES:
+        lines = _EDGE_ORIENT[side](box)
+        depth, width = lines.shape
+        lines = lines[:, round(0.15 * width) : round(0.85 * width)]
+        span = max(2, round(0.008 * depth))
+        cap = round(0.15 * depth)
+        if cap <= 2 * span or lines.shape[1] < 8:
+            continue
+        spread = np.percentile(lines, 90, axis=1) - np.percentile(lines, 10, axis=1)
+        picture = float(np.median(lines[cap:]))
+        candidates = []
+        for index in range(2 * span, cap):
+            # Leave a gap for a soft boundary or camera peaking painted over the edge.
+            band = lines[index - 2 * span : index - span]
+            inside = lines[index : index + span]
+            level = float(np.median(band))
+            if np.max(spread[index - 2 * span : index - span]) > 0.10 or level < picture + 0.02:
+                continue
+            drop = np.median(band, axis=0) - np.median(inside, axis=0)
+            if float(np.mean(drop > 0.02)) >= 0.70:
+                candidates.append((float(np.median(drop)), index, level))
+        if candidates:
+            peak = max(candidate[0] for candidate in candidates)
+            _, index, level = next(candidate for candidate in candidates if candidate[0] >= 0.95 * peak)
+            found[side] = (index / depth, level)
+    paired = {}
+    for first, second in (("left", "right"), ("top", "bottom")):
+        if first in found and second in found and abs(found[first][1] - found[second][1]) <= 0.10:
+            paired[first], paired[second] = found[first][0], found[second][0]
+    return paired
+
+
 def measure_film_edges(lum: np.ndarray, film_roi: ROI) -> dict[str, float]:
     """
     Per-side holder-mask + film-base thickness inside a film box, as a fraction of that
@@ -1291,12 +1326,18 @@ def measure_film_edges(lum: np.ndarray, film_roi: ROI) -> dict[str, float]:
     lx = int(round(_EDGE_TRIM_CAP * bw))
     dy = int(round(_EDGE_DEEP_CAP * bh))
     dx = int(round(_EDGE_DEEP_CAP * bw))
-    return {
+    measured = {
         "top": _edge_border_depth(box, "top", ly, dy) / bh,
         "bottom": _edge_border_depth(box, "bottom", ly, dy) / bh,
         "left": _edge_border_depth(box, "left", lx, dx) / bw,
         "right": _edge_border_depth(box, "right", lx, dx) / bw,
     }
+    for side, depth in _paired_rebate_depths(box).items():
+        length = bh if side in ("top", "bottom") else bw
+        # Keep the existing edge when both methods locate the same transition.
+        if (depth - measured[side]) * length > 2 * max(2, round(0.008 * length)):
+            measured[side] = depth
+    return measured
 
 
 def _trim_film_edges(lum: np.ndarray, film_roi: ROI) -> ROI:
@@ -2063,6 +2104,8 @@ def enforce_roi_aspect_ratio(
     h: int,
     w: int,
     target_ratio_str: str = "3:2",
+    *,
+    contain: bool = False,
 ) -> ROI:
     """
     Centers ROI within aspect ratio.
@@ -2077,6 +2120,15 @@ def enforce_roi_aspect_ratio(
         return int(max(0, y1)), int(min(h, y2)), int(max(0, x1)), int(min(w, x2))
 
     target_w, target_h = _resolve_ratio_dims(cw, ch, target_ratio_str)
+    if contain:
+        # Fit outside the detected picture; a ratio constraint must not eat its edges.
+        expansion = max(cw / target_w, ch / target_h)
+        target_w, target_h = target_w * expansion, target_h * expansion
+        fit = min(1.0, w / target_w, h / target_h)
+        target_w, target_h = target_w * fit, target_h * fit
+        x1 = min(max(0.0, (x1 + x2 - target_w) / 2), w - target_w)
+        y1 = min(max(0.0, (y1 + y2 - target_h) / 2), h - target_h)
+        return math.floor(y1), math.ceil(y1 + target_h), math.floor(x1), math.ceil(x1 + target_w)
     if target_w < cw:
         nx1 = x1 + (cw - target_w) / 2
         nx2 = nx1 + target_w
@@ -2239,6 +2291,12 @@ def get_autocrop_coords(
     ratio_str = target_ratio_str
     if ratio_str == AspectRatio.FREE:
         ratio_str = _closest_standard_ratio(roi, (h, w), fallback="3:2").value
+
+    if mode == AutocropMode.IMAGE:
+        # Detection is approximate: retain a little rebate rather than lose picture.
+        margin = offset_px * scale_factor - 0.015 * min(roi[1] - roi[0], roi[3] - roi[2])
+        roi = apply_margin_to_roi(roi, h, w, margin)
+        return enforce_roi_aspect_ratio(roi, h, w, ratio_str, contain=True)
 
     margin = (2 + offset_px) * scale_factor
     roi = apply_margin_to_roi(roi, h, w, margin)

@@ -13,7 +13,7 @@ from typing import Optional
 
 import numpy as np
 from PyQt6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import QLabel, QSizePolicy
 from negpy.desktop.view.styles.templates import with_alpha
 from negpy.desktop.view.styles.theme import THEME
@@ -59,6 +59,13 @@ def zebra_image(highlights: np.ndarray, blacks: np.ndarray, pair: tuple[str, str
     return QImage(buf.data, w, h, 4 * w, QImage.Format.Format_ARGB32).copy()
 
 
+def peaking_image(mask: np.ndarray) -> QImage:
+    h, w = mask.shape
+    buf = np.zeros((h, w, 4), np.uint8)
+    buf[mask] = (210, 85, 255, 220)  # magenta, distinct from the crop guide's yellow
+    return QImage(buf.data, w, h, 4 * w, QImage.Format.Format_ARGB32).copy()
+
+
 class RoiImageLabel(QLabel):
     """Live frame; click to drop a small base-sampling crosshair (calib) or aim the magnifier (scan)."""
 
@@ -79,6 +86,7 @@ class RoiImageLabel(QLabel):
         self._roi_locked = False  # true while a calibration runs → clicks must not move the patch
         self._pixmap: Optional[QPixmap] = None
         self._zebra: Optional[QImage] = None  # clipping overlay for the current frame, scan pop-up only
+        self._peaking: Optional[QImage] = None
         self._roi: Optional[tuple[float, float, float, float]] = None
         self._drag_start: Optional[QPoint] = None
         self.hover_ring = False  # when True a cursor hover draws the gray hover ring (Pick Better)
@@ -86,6 +94,8 @@ class RoiImageLabel(QLabel):
         # Video-player-style buffering spinner drawn on the black frame while a stream spins up.
         self._crop_guide: QRectF | None = None
         self._crop_soft = False
+        self._view_turns = 0
+        self._view_mirror = False
         self._loading = False
         self._spin_angle = 0
         self._spin_timer = QTimer(self)
@@ -112,11 +122,49 @@ class RoiImageLabel(QLabel):
         """Drop the current frame → the widget goes black (e.g. while a new stream starts)."""
         self._pixmap = None
         self._zebra = None
+        self._peaking = None
+        self._crop_guide = None
         self.update()
+
+    def set_view_transform(self, turns: int, mirror: bool) -> None:
+        """Orient only the preview; clicks and crop coordinates stay in camera space."""
+        self._view_turns = turns % 4
+        self._view_mirror = mirror
+        self.update()
+
+    def _oriented(self, image):
+        if self._view_turns:
+            image = image.transformed(QTransform().rotate(90 * self._view_turns))
+        if self._view_mirror:
+            image = image.transformed(QTransform().scale(-1, 1))
+        return image
+
+    def _view_point(self, x: float, y: float, inverse: bool = False) -> tuple[float, float]:
+        if inverse and self._view_mirror:
+            x = 1 - x
+        for _ in range(self._view_turns):
+            x, y = (y, 1 - x) if inverse else (1 - y, x)
+        if not inverse and self._view_mirror:
+            x = 1 - x
+        return x, y
+
+    def _view_rect(self, rect: QRectF, draw_rect: QRect) -> QRectF:
+        points = [self._view_point(x, y) for x in (rect.left(), rect.right()) for y in (rect.top(), rect.bottom())]
+        xs, ys = zip(*points)
+        return QRectF(
+            draw_rect.x() + min(xs) * draw_rect.width(),
+            draw_rect.y() + min(ys) * draw_rect.height(),
+            (max(xs) - min(xs)) * draw_rect.width(),
+            (max(ys) - min(ys)) * draw_rect.height(),
+        )
 
     def set_zebra(self, image: Optional[QImage]) -> None:
         """Hatch the frame's clipped pixels with `image` (see `zebra_image`), or clear with None."""
         self._zebra = image
+        self.update()
+
+    def set_peaking(self, image: Optional[QImage]) -> None:
+        self._peaking = image
         self.update()
 
     def set_loading(self, on: bool) -> None:
@@ -169,6 +217,8 @@ class RoiImageLabel(QLabel):
         if self._pixmap is None or self._pixmap.isNull():
             return None
         pw, ph = self._pixmap.width(), self._pixmap.height()
+        if self._view_turns % 2:
+            pw, ph = ph, pw
         if pw <= 0 or ph <= 0:
             return None
         # Pick Better's hover ring is drawn outside the photo, so when it is on the frame is inset
@@ -200,6 +250,7 @@ class RoiImageLabel(QLabel):
         draw_rect = self._display()
         if self._drag_start is not None and draw_rect is not None:
             cx, cy = self._to_fraction(ev.pos(), draw_rect)
+            cx, cy = self._view_point(cx, cy, inverse=True)
             if self.roi_mode:
                 if not self._roi_locked:  # locked while a calibration meters the patch
                     self._set_crosshair(cx, cy)  # calibration: drop the small base-sampling patch (no drag-box)
@@ -231,9 +282,11 @@ class RoiImageLabel(QLabel):
         painter = QPainter(self)
         draw_rect = self._display()
         if draw_rect is not None and self._pixmap is not None:
-            painter.drawPixmap(draw_rect, self._pixmap)
+            painter.drawPixmap(draw_rect, self._oriented(self._pixmap))
             if self._zebra is not None:
-                painter.drawImage(draw_rect, self._zebra)
+                painter.drawImage(draw_rect, self._oriented(self._zebra))
+            if self._peaking is not None:
+                painter.drawImage(draw_rect, self._oriented(self._peaking))
             painter.setPen(QPen(QColor(THEME.border_indicator), _FRAME_BORDER))
             painter.drawRect(draw_rect.adjusted(-_FRAME_BORDER, -_FRAME_BORDER, 0, 0))
             if self.hover_ring and self._hover:
@@ -246,7 +299,7 @@ class RoiImageLabel(QLabel):
                     _RING_RADIUS,
                 )
             if self._roi is not None:  # just the box outline — no centre cross (cleaner)
-                roi = self._roi_in_widget(self._roi, draw_rect)
+                roi = self._view_rect(QRectF(*self._roi), draw_rect)
                 # White over a dark edge, so the box reads on any film.
                 for color, width in ((with_alpha(THEME.mark_shadow, 160), 4), (QColor(THEME.mark_photo), 2)):
                     painter.setPen(QPen(color, width))
@@ -258,17 +311,16 @@ class RoiImageLabel(QLabel):
             elif self.roi_mode:  # calibration window: guide the user to pick the film base
                 painter.setPen(QColor(THEME.text_hint))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, tr("Live View → click the clear film base"))
-        if self._crop_guide is not None and self._pixmap is not None:
+        if self._crop_guide is not None and draw_rect is not None:
             # Dim everything outside the gate, then outline it: cheap enough per frame.
-            w, h = self.width(), self.height()
-            g = self._crop_guide
-            gate = QRectF(g.x() * w, g.y() * h, g.width() * w, g.height() * h)
+            gate = self._view_rect(self._crop_guide, draw_rect)
             if not self._crop_soft:
                 shade = QColor(0, 0, 0, 120)
-                painter.fillRect(QRectF(0, 0, w, gate.top()), shade)
-                painter.fillRect(QRectF(0, gate.bottom(), w, h - gate.bottom()), shade)
-                painter.fillRect(QRectF(0, gate.top(), gate.left(), gate.height()), shade)
-                painter.fillRect(QRectF(gate.right(), gate.top(), w - gate.right(), gate.height()), shade)
+                bounds = QRectF(draw_rect)
+                painter.fillRect(QRectF(bounds.left(), bounds.top(), bounds.width(), gate.top() - bounds.top()), shade)
+                painter.fillRect(QRectF(bounds.left(), gate.bottom(), bounds.width(), bounds.bottom() - gate.bottom()), shade)
+                painter.fillRect(QRectF(bounds.left(), gate.top(), gate.left() - bounds.left(), gate.height()), shade)
+                painter.fillRect(QRectF(gate.right(), gate.top(), bounds.right() - gate.right(), gate.height()), shade)
             pen = QPen(QColor(255, 210, 90), 1.5, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)

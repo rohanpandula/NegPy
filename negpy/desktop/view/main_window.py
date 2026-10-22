@@ -349,6 +349,8 @@ class MainWindow(QMainWindow):
         self.drawer.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
 
         self.right_panel = RightPanel(self.controller, library_tree=self.file_browser.library_tree)
+        self._lab_scan_view = None
+        self.right_panel.lab_scan_btn.clicked.connect(self.show_lab_scan_view)
         # Back-compat alias: tutorial, keyboard shortcuts, and _sync_tool_buttons reach feature sidebars here.
         self.controls_panel = self.right_panel.controls_panel
         geo = self.controls_panel.geometry_sidebar
@@ -410,6 +412,13 @@ class MainWindow(QMainWindow):
         if not self.drawer.isVisible():
             self.toggle_controls_dock()
         self.right_panel.show_tab_by_key("scan")
+
+    def show_lab_scan_view(self) -> None:
+        if self._lab_scan_view is None:
+            from negpy.desktop.view.lab_scan_view import LabScanView
+
+            self._lab_scan_view = LabScanView(self)
+        self._lab_scan_view.enter()
 
     def show_library(self, ask_if_unset: bool = True) -> None:
         """Open the Library tab, offering an import when there is no roll yet."""

@@ -42,6 +42,8 @@ class FakeSerial:
             self.pending.append("STAT length=2 drops=0 busy=0")
         elif command.startswith("FILMCFG"):
             self.pending.append("FILMCFG ok")
+        elif command == "MOVESPD":
+            self.pending.append("MOVESPD=600 eject=900")
         elif command.startswith("PING"):
             self.pending.append("STATE link=1 busy=0")
         else:
@@ -114,6 +116,19 @@ def test_parse_event_classifies(line: str, kind: str, fields: dict[str, str]) ->
 @pytest.mark.parametrize("line", ["", "OK", "STATE link=1 busy=0", "SOMETHING NEW"])
 def test_parse_event_ignores_replies_and_unknown_lines(line: str) -> None:
     assert parse_event(line) is None
+
+
+@pytest.mark.parametrize(("model", "format_name", "pitch"), [("35", "HALF", 19.0), ("120", "6X7", 70.0)])
+def test_insert_preserves_selected_pitch(dock, model, format_name, pitch):
+    driver, serial = dock
+    driver.model = model
+    driver.format(format_name)
+
+    driver.insert()
+    driver.advance()
+
+    assert driver.pitch_mm == pitch
+    assert f"MOVEBL {pitch:.2f} 600" in serial.writes
 
 
 def test_dispatch_parses_events_fires_callback_and_next_event_pops(dock) -> None:

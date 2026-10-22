@@ -124,3 +124,51 @@ def test_set_loading_false_stops_spinner():
     lbl.set_loading(True)
     lbl.set_loading(False)
     assert not lbl._loading and not lbl._spin_timer.isActive()
+
+
+def test_crop_shading_tracks_letterboxed_photo_and_outline_mode():
+    from PyQt6.QtCore import QRectF
+
+    label = RoiImageLabel()
+    label.resize(400, 200)
+    frame = QPixmap(100, 100)
+    frame.fill(QColor("white"))
+    label.set_frame(frame)
+    label.set_crop_guide(QRectF(0.25, 0.25, 0.5, 0.5))
+    shaded = label.grab().toImage()
+    assert shaded.pixelColor(125, 100).red() < 180  # inside the photo, outside its crop
+    assert shaded.pixelColor(200, 100).red() == 255
+    label.set_crop_guide(QRectF(0.25, 0.25, 0.5, 0.5), soft=True)
+    assert label.grab().toImage().pixelColor(125, 100).red() == 255
+    label.clear_frame()
+    assert label._crop_guide is None
+
+
+def test_all_preview_orientations_keep_pixels_crop_and_focus_clicks_together():
+    from PyQt6.QtCore import QRectF, Qt
+    from PyQt6.QtTest import QTest
+
+    label = RoiImageLabel()
+    label.roi_mode = False
+    label.resize(400, 300)
+    frame = QImage(200, 100, QImage.Format.Format_RGB32)
+    frame.fill(QColor("white"))
+    for y in range(50):
+        for x in range(100):
+            frame.setPixelColor(x, y, QColor("red"))
+    label.set_frame(QPixmap.fromImage(frame))
+    label.set_crop_guide(QRectF(0, 0, 0.5, 0.5), soft=True)
+    clicks = []
+    label.clicked.connect(lambda x, y: clicks.append((x, y)))
+    for turns, (x, y) in enumerate(((0.25, 0.25), (0.75, 0.25), (0.75, 0.75), (0.25, 0.75))):
+        for mirror in (False, True):
+            label.set_view_transform(turns, mirror)
+            box = label.frame_rect()
+            vx = 1 - x if mirror else x
+            point = QPoint(round(box.x() + vx * box.width()), round(box.y() + y * box.height()))
+            assert label.grab().toImage().pixelColor(point) == QColor("red")
+            assert label._view_rect(QRectF(0, 0, 0.5, 0.5), box).contains(point.x(), point.y())
+            QTest.mouseClick(label, Qt.MouseButton.LeftButton, pos=point)
+            assert abs(clicks[-1][0] - 0.25) < 0.01
+            assert abs(clicks[-1][1] - 0.25) < 0.01
+    assert label._pixmap.toImage() == frame  # source pixels are unchanged

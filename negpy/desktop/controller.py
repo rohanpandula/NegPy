@@ -269,6 +269,7 @@ class _PendingCaptureImport:
     capture_frame: Optional[int] = None
     sensor_profile: str = ""
     sensor_matrix: Optional[tuple] = None
+    crop_ratio: str = ""
     linear_raw: Optional[bool] = None  # the rig's decode for this frame; None leaves the sticky default
     paper_profile: Optional[str] = None  # the light's print stock, applied under the Setup card's guard
 
@@ -2874,6 +2875,17 @@ class AppController(QObject):
         pending_import = self._pending_capture_imports.pop(_capture_import_key(file_path), None)
         if pending_import is not None and pending_import.process_mode is not None:
             self.state.config = with_process_mode(self.state.config, pending_import.process_mode)
+            self.state.is_dirty = True
+        if pending_import is not None and pending_import.crop_ratio:
+            self.state.config = with_auto_crop(
+                replace(
+                    self.state.config,
+                    geometry=replace(
+                        self.state.config.geometry, autocrop_ratio=pending_import.crop_ratio, autocrop_mode=AutocropMode.IMAGE
+                    ),
+                ),
+                True,
+            )
             self.state.is_dirty = True
         if pending_import is not None and pending_import.linear_raw is not None:
             # The rig's decode for this capture, over the sticky default.
@@ -6794,6 +6806,10 @@ class AppController(QObject):
     def capture_transport(self, action: str, port: str = "") -> None:
         """Insert/eject/stop film on a Lento Dock."""
         self._ensure_capture_thread()
+        if action == "stop":
+            self.capture_worker.cancel()
+            return
+        self.capture_worker.arm()
         self.capture_transport_requested.emit(action, port)
 
     def start_capture(self, req: CaptureRequest) -> None:
@@ -6910,6 +6926,7 @@ class AppController(QObject):
             self._set_roll_sensor_profile(target_roll, sensor_profile, sensor_matrix)
         capture_roll = getattr(req, "roll_name", "") if req is not None else ""
         capture_frame = getattr(req, "frame_number", None) if req is not None else None
+        crop_ratio = getattr(req, "crop_ratio", "") if req is not None else ""
         if white:  # slides / B&W negatives force a positive process
             mode = WhiteCaptureMode(req.white_process_mode)
             target = {WhiteCaptureMode.E6: ProcessMode.E6, WhiteCaptureMode.BW: ProcessMode.BW, WhiteCaptureMode.C41: ProcessMode.C41}.get(
@@ -6920,6 +6937,7 @@ class AppController(QObject):
                 detect_mode=target is None,
                 capture_roll=capture_roll,
                 capture_frame=capture_frame,
+                crop_ratio=crop_ratio,
                 **_rig_fields("white"),
             )
         elif rgb:
@@ -6929,6 +6947,7 @@ class AppController(QObject):
                 process_mode=ProcessMode.C41,
                 capture_roll=capture_roll,
                 capture_frame=capture_frame,
+                crop_ratio=crop_ratio,
                 sensor_profile=sensor_profile if sensor_matrix is not None else "",
                 sensor_matrix=sensor_matrix,
                 **_rig_fields("narrowband"),
@@ -6937,6 +6956,7 @@ class AppController(QObject):
             self._pending_capture_imports[_capture_import_key(main[0])] = _PendingCaptureImport(
                 capture_roll=capture_roll,
                 capture_frame=capture_frame,
+                crop_ratio=crop_ratio,
                 **_rig_fields("white"),
             )
         # The capture shot these three exposures for one frame, in red/green/blue order
@@ -6947,7 +6967,8 @@ class AppController(QObject):
         self._discover_scanned(list(paths), main[0], as_roll, triplet)
         # Crop to the film frame after the scan has loaded; uncovered rebate looks like a
         # bad photo and pollutes the histogram.
-        QTimer.singleShot(1500, self.apply_auto_crop)
+        if not crop_ratio:
+            QTimer.singleShot(1500, self.apply_auto_crop)
 
     def effective_output_icc(self) -> Optional[str]:
         """Profile the *export* converts to and tags with: a custom override, else the

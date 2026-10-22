@@ -83,12 +83,12 @@ def test_prepare_sequence_orders_commands_and_sets_hold_microseconds(dock) -> No
         "CONTRGB 1000 501 0",
         "CONT 1 2000",
         "SHUTTER TETHER",
-        "TR 5500000 5500000 5500000",
+        "TRT 5500000 5500000 5500000",
         "EXPMODE SEQ",
     ]
-    # TR is the third logical step and must carry the hold in microseconds,
+    # TRT is the third logical step and must carry the hold in microseconds,
     # not the 5.5 seconds the caller passed.
-    tr_index = serial.writes.index("TR 5500000 5500000 5500000")
+    tr_index = serial.writes.index("TRT 5500000 5500000 5500000")
     assert serial.writes.index("CONTRGB 1000 501 0") < tr_index < serial.writes.index("EXPMODE SEQ")
 
 
@@ -126,6 +126,7 @@ def _settings(tmp_path: Path, *, firmware_sync: bool = True) -> CaptureSettings:
         settle_s=0.4,
         inter_exposure_delay_s=0.0,
         min_raw_bytes=1,
+        shutters=("1/100", "1/50", "1/25"),
         firmware_sync=firmware_sync,
     )
 
@@ -192,7 +193,7 @@ def test_sequence_branch_captures_once_per_seqshot_without_settle_calls(tmp_path
         "Roll01_Frame001_G.raw",
         "Roll01_Frame001_B.raw",
     }
-    assert light.prepared == [((255, 128, 0), 6.5)]
+    assert light.prepared == [((255, 128, 0), 6.94)]
     assert light.fired == 1
     assert light.shots == 3
     assert light.ends == 1
@@ -230,3 +231,34 @@ def test_without_firmware_sync_settle_and_set_color_still_run(tmp_path) -> None:
     assert len(light.set_color_calls) == 3
     assert sleeps.count(0.4) == 3
     assert light.ends == 0
+
+
+def test_sequence_hold_includes_longest_shutter(tmp_path):
+    from dataclasses import replace
+
+    light = FakeSequencedLight()
+    service = CaptureService(light, FakeCamera(), sleep=lambda _: None)
+    settings = replace(_settings(tmp_path), shutters=("1", "10", "2"), inter_exposure_delay_s=0.3)
+    service.capture_triplet(settings)
+    assert light.prepared[0][1] == pytest.approx(17.2)
+
+
+def test_sequence_overrun_does_not_publish_partial_triplet(tmp_path, monkeypatch):
+    from negpy.services.capture import service as service_module
+
+    light = FakeSequencedLight()
+    camera = FakeCamera()
+    original = camera.capture
+    clock = [0.0]
+
+    def slow_capture(*args, **kwargs):
+        clock[0] += 20
+        return original(*args, **kwargs)
+
+    camera.capture = slow_capture
+    monkeypatch.setattr(service_module, "time", type("Clock", (), {"perf_counter": staticmethod(lambda: clock[0])}))
+    service = CaptureService(light, camera, sleep=lambda _: None)
+    with pytest.raises(RuntimeError, match="exceeded"):
+        service.capture_triplet(_settings(tmp_path))
+    assert list(tmp_path.glob("*.raw")) == []
+    assert light.ends == 1

@@ -12,6 +12,12 @@ Numpad keys can be bound separately from the number row (for example `Num+9` and
 
 Actions with no default key are not listed; every one of them can still be bound in **Customize**.
 
+**Lab Scan View** opens from the Scan panel or the command palette. Its keys are scoped to
+the active stage: **Scan** moves physical film; **Correct** navigates saved frames and adjusts
+CMY/density in 0.01 steps. Holding a transport key does not queue repeated moves. Text inputs
+keep their normal editing keys; Stop remains available. Corrections stay on the current frame
+until **Copy to next** or **Apply to roll / session** is used.
+
 <!-- shortcuts:start -->
 ## Navigation
 | Key | Action |
@@ -154,6 +160,32 @@ Actions with no default key are not listed; every one of them can still be bound
 | `Alt + V` / `Alt + Shift + V` | Increase / decrease **Vignette burn** (default step 0.01) |
 | `Alt + S` / `Alt + Shift + S` | Increase / decrease **Vignette size** (default step 0.01) |
 | `Alt + D` / `Alt + Shift + D` | Increase / decrease **Border width** (default step 0.01) |
+
+## Lab · Scan
+| Key | Action |
+|-----|--------|
+| `Left` | Nudge film −0.1 mm |
+| `Right` | Nudge film +0.1 mm |
+| `Shift + Left` | Nudge film −1 mm |
+| `Shift + Right` | Nudge film +1 mm |
+| `Alt + Left` | Previous film frame |
+| `Alt + Right` | Next film frame |
+| `Space` | Scan, or stop the capture |
+| `Esc` | Stop film movement and cancel queued scans |
+
+## Lab · Correct
+| Key | Action |
+|-----|--------|
+| `Q` | Density up |
+| `A` | Density down |
+| `W` | Cyan up |
+| `S` | Cyan down |
+| `E` | Magenta up |
+| `D` | Magenta down |
+| `R` | Yellow up |
+| `F` | Yellow down |
+| `Left` | Previous file |
+| `Right` | Next file |
 
 ## Tabs
 | Key | Action |

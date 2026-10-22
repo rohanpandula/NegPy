@@ -606,6 +606,7 @@ class ShortcutManager:
             "show_shortcuts": lambda: _show_shortcuts(self.window),
             "show_tour": self.window.show_tutorial,
             "command_palette": self.window.show_command_palette,
+            "lab_scan_view": lambda: self.window.show_lab_scan_view(),
             "toggle_side_panels": self.window.toggle_side_panels,
             "toggle_reference": self.window.toggle_reference,
             "toggle_light_table": lambda: self.window.set_light_table(not self.window.light_table_active()),

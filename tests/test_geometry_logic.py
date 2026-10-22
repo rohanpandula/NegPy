@@ -731,18 +731,18 @@ def test_autocrop_film_mode_keeps_rebate():
     assert 590 <= x2 <= 630
 
 
-def test_autocrop_image_mode_excludes_rebate():
+def test_autocrop_image_mode_keeps_only_a_small_rebate():
     img = _three_tier_negative()
 
     roi = get_autocrop_coords(img, offset_px=0, scale_factor=1.0, target_ratio_str="Free", mode="image")
 
     y1, y2, x1, x2 = roi
-    # ROI hugs the exposed frame (105:375, 135:585); x is narrowed further by the
-    # Free→3:2 snap (frame is 1.67:1). Crucially, the rebate band stays excluded.
-    assert 88 <= y1 <= 120
-    assert 360 <= y2 <= 392
-    assert 137 <= x1 <= 170
-    assert 550 <= x2 <= 583
+    # Preserve the exposed frame (105:375, 135:585), expanding vertically
+    # for 3:2 rather than cutting off the left and right of the picture.
+    assert 80 <= y1 <= 105
+    assert 375 <= y2 <= 400
+    assert 125 <= x1 <= 135
+    assert 585 <= x2 <= 595
 
 
 def test_autocrop_modes_nest():
@@ -827,10 +827,10 @@ def test_autocrop_image_mode_survives_sprocket_holes():
     roi = get_autocrop_coords(img, offset_px=0, scale_factor=1.0, target_ratio_str="Free", mode="image")
 
     y1, y2, x1, x2 = roi
-    assert 88 <= y1 <= 120
-    assert 360 <= y2 <= 392
-    assert 137 <= x1 <= 170
-    assert 550 <= x2 <= 583
+    assert 80 <= y1 <= 105
+    assert 375 <= y2 <= 400
+    assert 125 <= x1 <= 135
+    assert 585 <= x2 <= 595
 
 
 def test_autocrop_image_mode_bright_region_touching_edge():
@@ -842,7 +842,7 @@ def test_autocrop_image_mode_bright_region_touching_edge():
     roi = get_autocrop_coords(img, offset_px=0, scale_factor=1.0, target_ratio_str="Free", mode="image")
 
     y1, _, _, _ = roi
-    assert 95 <= y1 <= 125
+    assert 80 <= y1 <= 105
 
 
 def test_tier_refinement_handles_low_contrast_dark_rebate():
@@ -885,8 +885,9 @@ def test_autocrop_resolution_stability():
 
     # Pairwise agreement is not sufficient: platform-specific floating-point ties
     # can move both results to the same wrong side of a smoothed edge.  The exposed
-    # frame and the centered 3:2 crop both occupy 9/16 of each image dimension.
-    expected = (7 / 32, 25 / 32, 7 / 32, 25 / 32)
+    # frame spans 5/8 of the width. A surrounding 3:2 crop keeps that width
+    # plus a 1.5% short-side margin on each side, instead of narrowing to 9/16.
+    expected = (0.18, 0.82, 0.18, 0.82)
     for normalized in (norm_a, norm_b):
         np.testing.assert_allclose(normalized, expected, rtol=0.0, atol=0.01)
 
@@ -1748,3 +1749,70 @@ def test_film_edges_on_a_box_too_small_for_a_border_walk_are_zero():
 
     lum = np.random.default_rng(0).random((16, 16)).astype(np.float32)
     assert measure_film_edges(lum, (0, 16, 0, 16)) == {"top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0}
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_picture_crop_excludes_neighbor_across_clear_rebate(scale):
+    # The gate includes a slice of the preceding picture before the clear frame gap.
+    # That breaks an edge-inward walk: the picture edge is beyond the outer texture.
+    h, w = 240 * scale, 320 * scale
+    rng = np.random.default_rng(12)
+    box = rng.uniform(0.24, 0.48, (h, w)).astype(np.float32)
+    left, right = 32 * scale, 300 * scale
+    box[:, 20 * scale : left] = 0.76
+    box[:, right : 312 * scale] = 0.74
+    box[30 * scale : 31 * scale, left - scale : left + scale] = 1.0  # sparse peaking overlay
+    measured = measure_film_edges(box, (0, h, 0, w))
+    assert measured["left"] * w == pytest.approx(left, abs=scale)
+    assert measured["right"] * w == pytest.approx(w - right, abs=scale)
+
+
+def test_inner_rebate_search_requires_matching_opposite_strips():
+    rng = np.random.default_rng(12)
+    box = rng.uniform(0.24, 0.48, (240, 320)).astype(np.float32)
+    box[:, 20:32] = 0.76  # a lone bright object inside the picture
+    measured = measure_film_edges(box, (0, 240, 0, 320))
+    assert measured["left"] <= 0.03
+
+
+@pytest.mark.parametrize(
+    "roi,shape", [((100, 400, 50, 650), (480, 720)), ((50, 650, 100, 400), (720, 480)), ((0, 240, 0, 300), (480, 720))]
+)
+def test_surrounding_ratio_preserves_picture_even_near_source_edge(roi, shape):
+    from negpy.features.geometry.logic import enforce_roi_aspect_ratio
+
+    h, w = shape
+    y1, y2, x1, x2 = enforce_roi_aspect_ratio(roi, h, w, "3:2", contain=True)
+    assert 0 <= y1 <= roi[0] < roi[1] <= y2 <= h
+    assert 0 <= x1 <= roi[2] < roi[3] <= x2 <= w
+    assert max(x2 - x1, y2 - y1) / min(x2 - x1, y2 - y1) == pytest.approx(1.5, abs=0.01)
+
+
+def test_image_autocrop_adds_margin_before_fitting_ratio(monkeypatch):
+    from negpy.features.geometry import logic
+
+    monkeypatch.setattr(logic, "_detect_film_bounds", lambda image: (10, 470, 10, 710))
+    monkeypatch.setattr(logic, "_trim_opaque_border", lambda lum, roi: roi)
+    monkeypatch.setattr(logic, "_refine_roi_to_image", lambda image, roi: ((90, 390, 135, 585), None, None))
+    image = np.full((480, 720, 3), 0.5, np.float32)
+    y1, y2, x1, x2 = logic.get_autocrop_coords(image)
+    assert y1 <= 87 and y2 >= 393 and x1 < 135 and x2 > 585
+    assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.01)
+
+
+@pytest.mark.parametrize("width", [320, 640])
+def test_bright_dock_picture_uses_inner_frame_not_holder(width):
+    from pathlib import Path
+
+    import cv2
+
+    image = cv2.imread(str(Path(__file__).parent / "fixtures/crop/dock-bright-frame.png"))
+    image = cv2.resize(image, (width, width * 3 // 4), interpolation=cv2.INTER_AREA)
+    y1, y2, x1, x2 = get_autocrop_coords(image.astype(np.float32) / 255.0, detect_res=width)
+    scale = width / 640
+    # Picture edges measured from this real scan, with a small surrounding buffer.
+    assert 25 * scale <= y1 <= 32 * scale
+    assert 390 * scale <= y2 <= 398 * scale
+    assert 54 * scale <= x1 <= 61 * scale
+    assert 596 * scale <= x2 <= 606 * scale
+    assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.015)

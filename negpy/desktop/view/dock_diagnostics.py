@@ -1,4 +1,4 @@
-"""Lento Dock service desk: live stats, motion setup, firmware and window planning."""
+"""Lento Dock service desk: live stats, motion setup and window planning."""
 
 from __future__ import annotations
 
@@ -11,8 +11,6 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
-    QProgressBar,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -24,11 +22,12 @@ from negpy.desktop.view.styles import templates
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.dialog_geometry import remember_dialog_geometry
 from negpy.desktop.view.widgets.sliders import CompactSlider
-from negpy.kernel.system.i18n import tr
+from negpy.infrastructure.capture.lento_dock import MAX_MOVE_SPEED
+from negpy.kernel.system.i18n import mark, tr
 
 _STATS_FIELDS = (
     ("link", "Link"),
-    ("fw", "Firmware"),
+    ("fw", mark("Firmware")),
     ("model", "Model"),
     ("uptime", "Uptime"),
     ("seq", "Sequence"),
@@ -80,12 +79,10 @@ class DockDiagnosticsDialog(QDialog):
     def __init__(self, controller, parent=None) -> None:
         super().__init__(parent)
         self.controller = controller
-        self._latest_fw = ""
-        self._current_fw = ""
-        self._fw_state = "idle"
         self._capacity_mm: float | None = None
         self._idle_rgb = (255, 176, 96)
         self._available = self._hardware_hint()
+        self._pending_action = ""
 
         self.setWindowTitle(tr("Dock diagnostics"))
         self.setMinimumWidth(560)
@@ -104,7 +101,6 @@ class DockDiagnosticsDialog(QDialog):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_stats_tab(), tr("Stats"))
         self.tabs.addTab(self._build_controls_tab(), tr("Controls"))
-        self.tabs.addTab(self._build_firmware_tab(), tr("Firmware"))
         self.tabs.addTab(self._build_planner_tab(), tr("Window planner"))
         root.addWidget(self.tabs, 1)
 
@@ -114,6 +110,10 @@ class DockDiagnosticsDialog(QDialog):
         root.addWidget(self.error_label)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.stop_btn = QPushButton(tr("Stop film"))
+        self.stop_btn.clicked.connect(lambda: self.controller.capture_transport("stop"))
+        self.stop_btn.setEnabled(callable(getattr(self.controller, "capture_transport", None)))
+        buttons.addButton(self.stop_btn, QDialogButtonBox.ButtonRole.ActionRole)
         close_btn = buttons.button(QDialogButtonBox.StandardButton.Close)
         close_btn.setText(tr("Close"))
         close_btn.clicked.connect(self.reject)
@@ -166,8 +166,11 @@ class DockDiagnosticsDialog(QDialog):
 
         layout.addWidget(templates.section_subheader(tr("Motion")))
         self.jog_speed = self._speed_slider(tr("Jog speed"), tr("Stepper jog speed."), 60, 250, 120)
-        self.move_speed = self._speed_slider(tr("Move speed"), tr("Travel speed between frames."), 300, 2000, 600)
-        self.eject_speed = self._speed_slider(tr("Eject speed"), tr("Film eject speed."), 300, 2000, 900)
+        self.move_speed = self._speed_slider(tr("Move speed"), tr("Travel speed between frames."), 300, MAX_MOVE_SPEED, 600)
+        self.eject_speed = self._speed_slider(tr("Eject speed"), tr("Film eject speed."), 300, MAX_MOVE_SPEED, 900)
+        self.settings_status = templates.hint_label(tr("Device settings have not been read yet."))
+        self.settings_status.setWordWrap(True)
+        layout.addWidget(self.settings_status)
         layout.addWidget(self.jog_speed)
         layout.addWidget(self.move_speed)
         layout.addWidget(self.eject_speed)
@@ -218,49 +221,6 @@ class DockDiagnosticsDialog(QDialog):
         self.pitch_apply_btn.setToolTip(tr("Send fixed-pitch mode and spacing."))
         self.pitch_apply_btn.clicked.connect(self._apply_pitch)
         layout.addWidget(self.pitch_apply_btn)
-        layout.addStretch(1)
-        return page
-
-    def _build_firmware_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setSpacing(THEME.space_sm)
-        layout.addWidget(templates.section_subheader(tr("Firmware")))
-
-        form = QFormLayout()
-        form.setHorizontalSpacing(THEME.space_lg)
-        form.setVerticalSpacing(THEME.space_xs)
-        self.current_fw_label = QLabel(_MISSING)
-        self.latest_fw_label = QLabel(_MISSING)
-        form.addRow(tr("Current version"), self.current_fw_label)
-        form.addRow(tr("Latest version"), self.latest_fw_label)
-        layout.addLayout(form)
-
-        self.fw_notes = QLabel(_MISSING)
-        self.fw_notes.setWordWrap(True)
-        self.fw_notes.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(templates.hint_label(tr("Release notes")))
-        layout.addWidget(self.fw_notes)
-
-        row = QHBoxLayout()
-        self.fw_check_btn = QPushButton(tr("Check for updates"))
-        self.fw_check_btn.setToolTip(tr("Ask the service host for the latest release."))
-        self.fw_check_btn.clicked.connect(self._check_firmware)
-        row.addWidget(self.fw_check_btn)
-        self.fw_update_btn = QPushButton(tr("Update firmware"))
-        self.fw_update_btn.setToolTip(tr("Flash the latest version onto the dock."))
-        self.fw_update_btn.clicked.connect(self._update_firmware)
-        self.fw_update_btn.setEnabled(False)
-        row.addWidget(self.fw_update_btn)
-        row.addStretch(1)
-        layout.addLayout(row)
-
-        self.fw_progress = QProgressBar()
-        self.fw_progress.setRange(0, 100)
-        self.fw_progress.setValue(0)
-        self.fw_progress.setTextVisible(True)
-        self.fw_progress.setVisible(False)
-        layout.addWidget(self.fw_progress)
         layout.addStretch(1)
         return page
 
@@ -346,6 +306,7 @@ class DockDiagnosticsDialog(QDialog):
         super().showEvent(event)
         self._refresh_timer.start()
         self._refresh_stats()
+        self._request("settings", force=True)
 
     def hideEvent(self, event: QHideEvent) -> None:
         self._refresh_timer.stop()
@@ -365,7 +326,13 @@ class DockDiagnosticsDialog(QDialog):
         signal = getattr(self.controller, "dock_admin_requested", None)
         if signal is None or (not self._available and not force):
             return
+        if self._pending_action:
+            return
         self.error_label.setVisible(False)
+        if kind != "stats":
+            self._pending_action = kind
+            self._set_actions_enabled(False)
+            self.connection_label.setText(tr("Reading Dock settings…") if kind == "settings" else tr("Applying… waiting for the Dock."))
         signal.emit(kind, {} if payload is None else payload)
 
     def _refresh_stats(self) -> None:
@@ -386,35 +353,11 @@ class DockDiagnosticsDialog(QDialog):
         off = self.idle_off.isChecked()
         self._request(
             "idle",
-            {"seconds": self.sleep_spin.value(), "off": off, "rgb": None if off else list(self._idle_rgb)},
+            {"seconds": self.sleep_spin.value(), "off": off, "rgb": None if off else [round(v * 100 / 255) for v in self._idle_rgb]},
         )
 
     def _apply_pitch(self) -> None:
         self._request("pitch", {"on": self.pitch_enabled.isChecked(), "pitch_mm": self.pitch_slider.value()})
-
-    def _check_firmware(self) -> None:
-        self.fw_check_btn.setEnabled(False)
-        self.fw_progress.setVisible(True)
-        self.fw_progress.setRange(0, 0)
-        self._request("fw_check")
-
-    def _update_firmware(self) -> None:
-        if not self._latest_fw:
-            return
-        if (
-            QMessageBox.question(
-                self,
-                tr("Update firmware"),
-                tr("Flash firmware {version}? Keep the dock powered.", version=self._latest_fw),
-            )
-            != QMessageBox.StandardButton.Yes
-        ):
-            return
-        self.fw_progress.setVisible(True)
-        self.fw_progress.setRange(0, 100)
-        self.fw_progress.setValue(0)
-        self.fw_update_btn.setEnabled(False)
-        self._request("fw_start", {"version": self._latest_fw})
 
     def _apply_plan(self) -> None:
         self._request(
@@ -434,18 +377,23 @@ class DockDiagnosticsDialog(QDialog):
         if action == "error":
             self._on_error(payload)
             return
+        if self._pending_action and action != self._pending_action:
+            return
+        self._pending_action = ""
         self._set_actions_enabled(True)
         data = payload if isinstance(payload, dict) else {}
+        if action in ("settings", "speeds", "idle", "pitch", "sleep"):
+            self._apply_speeds_result(data)
+            self._apply_idle_result(data)
+            self._apply_pitch_result(data)
+            required = {"jog", "move", "eject", "seconds", "on", "pitch_mm", "rgb", "off"}
+            self.settings_status.setText(
+                tr("Settings read from the Dock.")
+                if required.issubset(data)
+                else tr("Some settings could not be read. Displayed values may be unconfirmed.")
+            )
         if action == "stats":
             self._apply_stats(data)
-        elif action == "speeds":
-            self._apply_speeds_result(data)
-        elif action == "idle":
-            self._apply_idle_result(data)
-        elif action == "pitch":
-            self._apply_pitch_result(data)
-        elif action in {"fw_check", "fw_start", "fw_status"}:
-            self._apply_fw_status(data)
         elif action == "plan":
             self._apply_plan_result(data)
 
@@ -485,7 +433,7 @@ class DockDiagnosticsDialog(QDialog):
             self.idle_off.setChecked(bool(data["off"]))
         rgb = data.get("rgb")
         if isinstance(rgb, (list, tuple)) and len(rgb) == 3:
-            self._idle_rgb = tuple(max(0, min(255, round(float(v)))) for v in rgb)
+            self._idle_rgb = tuple(max(0, min(255, round(float(v) * 255 / 100))) for v in rgb)
             self._paint_idle_color()
 
     def _apply_pitch_result(self, data: dict) -> None:
@@ -493,38 +441,6 @@ class DockDiagnosticsDialog(QDialog):
             self.pitch_enabled.setChecked(bool(data["on"]))
         if isinstance(data.get("pitch_mm"), (int, float)):
             self.pitch_slider.setValue(float(data["pitch_mm"]))
-
-    def _apply_fw_status(self, data: dict) -> None:
-        state = str(data.get("state", ""))
-        current = _text(data.get("current"))
-        latest = _text(data.get("latest"))
-        self.current_fw_label.setText(current)
-        self.latest_fw_label.setText(latest)
-        if data.get("notes"):
-            self.fw_notes.setText(str(data["notes"]))
-        self._latest_fw = "" if latest == _MISSING else latest
-        self._current_fw = "" if current == _MISSING else current
-        self._fw_state = state
-        self.fw_check_btn.setEnabled(True)
-        self._sync_fw_buttons()
-        if "progress" in data:
-            self.fw_progress.setVisible(True)
-            self.fw_progress.setRange(0, 100)
-            try:
-                self.fw_progress.setValue(round(float(data["progress"]) * 100))
-            except (TypeError, ValueError):
-                self.fw_progress.setValue(0)
-        if state == "updating":
-            self.fw_progress.setVisible(True)
-            self.fw_progress.setRange(0, 100)
-            self._sync_fw_buttons()
-        if state in {"idle", "done"} and "progress" not in data:
-            self.fw_progress.setVisible(False)
-        if state == "done":
-            self.fw_progress.setVisible(True)
-            self.fw_progress.setValue(100)
-        if data.get("error"):
-            self._show_error(str(data["error"]))
 
     def _apply_plan_result(self, data: dict) -> None:
         frames = data.get("frames", data.get("capacity_frames"))
@@ -546,12 +462,12 @@ class DockDiagnosticsDialog(QDialog):
         self._update_plan_warning()
 
     def _on_error(self, payload: object) -> None:
+        self._pending_action = ""
         data = payload if isinstance(payload, dict) else {}
         message = str(data.get("error") or data.get("message") or tr("The dock did not answer."))
         self._show_error(message)
         self.connection_label.setText(tr("Dock unavailable."))
         self._set_actions_enabled(False)
-        self.fw_progress.setVisible(False)
 
     def _show_error(self, message: str) -> None:
         self.error_label.setText(message)
@@ -574,10 +490,6 @@ class DockDiagnosticsDialog(QDialog):
 
     def _toggle_pitch(self) -> None:
         self.pitch_slider.setEnabled(self.pitch_enabled.isChecked())
-
-    def _sync_fw_buttons(self) -> None:
-        has_update = bool(self._latest_fw) and self._latest_fw != self._current_fw
-        self.fw_update_btn.setEnabled(self._available and has_update and self._fw_state != "updating")
 
     def _update_plan_warning(self) -> None:
         if self._capacity_mm is None:
@@ -605,15 +517,13 @@ class DockDiagnosticsDialog(QDialog):
             self.pitch_enabled,
             self.pitch_slider,
             self.pitch_apply_btn,
-            self.fw_check_btn,
-            self.fw_update_btn,
             self.plan_frames,
             self.plan_pitch,
             self.plan_apply_btn,
+            self.plan_back_btn,
         ):
             widget.setEnabled(enabled)
         if enabled:
             self._toggle_pitch()
-        self._sync_fw_buttons()
         label = tr("Dock ready.") if enabled else tr("Dock unavailable. Actions are disabled.")
         self.connection_label.setText(label)

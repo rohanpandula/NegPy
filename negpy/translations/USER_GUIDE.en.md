@@ -774,31 +774,19 @@ NegPy keeps macOS and Windows awake while it scans. On Linux, turn off automatic
 <!-- panel:scan_camera -->
 ### Camera
 
-Scans with a USB camera in **PC Remote** mode. A NegPy Scanlight adds light control; CAMERA_SCANNING.md covers setup.
+Connect a USB camera in **PC Remote** mode. A Scanlight or Lento Dock adds light control; see CAMERA_SCANNING.md for setup.
 
-With a **Lento Dock**, press **Insert** and use the frame controls. Keep firmware autoalign off.
+**Lab Scan View** has two stages: **Scan** uses live view and keyboard transport; **Correct** uses the captured roll or session. CMY/density edits affect only the current frame. **Copy to next** and **Apply to roll / session** copy those corrections explicitly, preserving other settings.
 
-*   **Frame**, **Prev**, **Next**, **Jump** move the strip.
-*   **Nudge** moves 0.1 or 1 mm with the light on.
-*   **Format**, **Insert**, **Eject** control the gate.
-*   Each scan advances one pitch.
+With a **Lento Dock**, select the film format and **Insert** with clear sensors. Use frame steps, nudges or **Align** to centre the film. **Auto-align** centres before capture. **Auto Roll** continues after each advance; **Clear tail** clears the gate at roll end. **Stop** cancels movement and queued scans. After interrupted communication, check the film and **Reconnect**, then start Scan deliberately.
 
-#### Dock workflow
+**Live View** previews the crop automatically. Movement clears the old guide; fresh frames recalculate it. Auto Roll uses an outline; otherwise the discarded area is shaded. Saved RAWs receive a full-resolution crop calculation. **Rotate**, **Mirror** and **Reset view** affect only the preview, including overlays and focus clicks. Optional **CV peaking** marks edges in magenta. Camera peaking remains visible if included in its USB preview; disable it on the camera for comparison. Grain and noise can also peak: check the focus meter and magnified view.
 
-*   **Auto Roll**: scan at each border and clear the tail at roll end.
-*   The Dock's physical button scans; during a scan it pauses and resumes.
-*   **Dock-timed RGB** (experimental): the Dock clocks exposures; slower.
-*   **Save**/**Undo** store or restore the reference light in the Dock.
-*   **Clear tail** runs the tail out; turn it off to leave it in the gate.
-*   **Base meter** (target) sets a safe exposure from the clear film base.
-*   **Sliders** (diagnostics) covers speeds, sleep, work light, fixed pitch, frame capacity and firmware.
-*   The **planner** shows how many frames remain and warns before a run asks for more.
-*   **Firmware update** warns before flashing and reconnects the Dock afterwards.
-*   **Camera** / **Light**: the connection status. The light turns amber when it runs warm. On Linux, the Scanlight needs your user in the `dialout` group.
-*   **Live View** frames and focuses; a click aims the magnifier, a double-click re-centres.
-*   **Histogram** and **Zebras**: the frame's histogram, and stripes on parts that are about to clip, in the clipping colors that Color vision sets.
-*   **Meter**: sets the shutter so the brightest part that must not clip (a negative's clear film, a slide's highlights) lands just under clipping.
-*   **Scan** captures; **Pause** stops the transport, **Align** centres by CV, **Retake** redoes the frame.
+**Scan** captures and imports; **Retake** repeats without advancing. **Keep Light On** restores framing light after success.
+
+**More Dock controls** contains base metering, reference-light storage and experimental Dock-timed RGB. Use normal timing if sequencing fails. **Diagnostics** reads speeds, sleep, work light and fixed pitch back from the Dock and includes a window planner. NegPy does not update firmware.
+
+In **Correct**, **Contact sheet…** previews stock-based film edges using the roll’s Metadata. **Export…** offers finished photos, flat masters for grading, or linear scan data, then opens format, color-profile and scope settings. Presets and soft proof are in the same menu.
 
 <!-- panel:scan_light -->
 ### Light

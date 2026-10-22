@@ -13,7 +13,6 @@ from negpy.kernel.system.i18n import mark, tr
 import json
 import logging
 import os
-import time
 import re
 from dataclasses import asdict, dataclass, fields, replace
 from functools import partial
@@ -39,7 +38,7 @@ from PyQt6.QtWidgets import (
 
 from negpy.desktop.view.sidebar.calibration_window import CAPTURE_MODE_TOOLTIP, CAPTURE_MODES, CalibrationWindow
 from negpy.desktop.view.sidebar.live_view_window import LiveViewWindow, SettingStepper
-from negpy.desktop.view.sidebar.roi_image import zebra_image
+from negpy.desktop.view.sidebar.roi_image import peaking_image, zebra_image
 from negpy.desktop.view.sidebar.scan_output import ScanOutputPanel
 from negpy.desktop.view.styles.color_vision import palette_for
 from negpy.desktop.view.styles.templates import (
@@ -64,9 +63,9 @@ from negpy.infrastructure import simulated
 from negpy.infrastructure.capture.gphoto import default_settings_path
 from negpy.infrastructure.capture.settings import ScanlightSettings, WhiteCaptureMode
 from negpy.features.exposure.analysis import output_histogram
-from negpy.services.capture.focus_meter import FocusMeter
+from negpy.services.capture.focus_meter import FocusMeter, focus_peaking
 from negpy.services.capture.live_stats import clip_masks
-from negpy.features.geometry.logic import film_and_picture
+from negpy.features.geometry.logic import get_autocrop_coords
 from negpy.services.capture.meter import framing_mismatch, ranked_thumb, raw_clip_mask
 from negpy.services.capture.calibration import (
     CLIP_CEILING,
@@ -201,6 +200,13 @@ class ScanlightSidebar(QWidget):
         self._scanning = False
         self._camera_verified = False  # "Live View & Scan" is gated until Check confirms camera…
         self._light_verified = False  # …and light, plus a folder + a selected preset
+        self._dock_dialog_open = False
+        self._dock_model = ""
+        self._dock_needs_sync = False
+        self._dock_busy = False
+        self._dock_state = {}
+        self._dock_settings = {}
+        self._dock_stopped = False
         self._white_offered = False  # white-light presets show once a poll reports a white LED
         self._ir_offered = False  # the + IR presets show once a poll reports infrared LEDs
         self._rgb_mode = True  # Scanlight present → RGB (presets + sliders); else normal white-light scan
@@ -283,6 +289,7 @@ class ScanlightSidebar(QWidget):
         self._lv_jpeg_path = ""
         self._lv_polls = 0
         self._lv_frames_seen = 0
+        self._crop_guide_dirty = True
         self._lv_last_mtime = 0.0
         self._lv_timer = QTimer()
         self._lv_timer.setInterval(80)
@@ -525,6 +532,20 @@ class ScanlightSidebar(QWidget):
         )
         self.keep_light_btn.setChecked(self._settings.keep_light_on)
         self.keep_light_btn.setFixedWidth(ICON_BUTTON_WIDTH)
+        self.dock_panel = QWidget()
+        dock_layout = QVBoxLayout(self.dock_panel)
+        dock_layout.setContentsMargins(0, 0, 0, 0)
+        dock_layout.setSpacing(THEME.space_sm)
+        heading = QHBoxLayout()
+        self.dock_heading = section_subheader(tr("Lento Dock"))
+        heading.addWidget(self.dock_heading, 1)
+        self.dock_reconnect_btn = QPushButton(tr("Reconnect"))
+        self.dock_reconnect_btn.clicked.connect(lambda: self._on_transport("resync"))
+        heading.addWidget(self.dock_reconnect_btn)
+        dock_layout.addLayout(heading)
+        self.dock_status = hint_label(tr("Connect the Dock to move film."))
+        self.dock_status.setWordWrap(True)
+        dock_layout.addWidget(self.dock_status)
         frames = QHBoxLayout()
         self.frame_label = hint_label(tr("Frame —"), tr("Lento Dock frame position"))
         frames.addWidget(self.frame_label, 1)
@@ -538,70 +559,93 @@ class ScanlightSidebar(QWidget):
         frames.addWidget(self.next_btn)
         frames.addWidget(self.goto_spin)
         frames.addWidget(self.goto_btn)
-        foot.addLayout(frames)
+        dock_layout.addLayout(frames)
 
         fine = QHBoxLayout()
-        self.autoalign_btn = tool_toggle(
-            "fa5s.align-center",
-            tr("Auto-align"),
-            tr("Find the frame edge and center it before every scan"),
+        self.autoalign_btn = labeled_toggle(
+            "", tr("Auto-align"), self._settings.autoalign, tr("Find the frame edge and center it before every scan")
         )
-        self.autoalign_btn.setChecked(self._settings.autoalign)
         self.autoalign_btn.toggled.connect(self._on_autoalign_toggled)
-        fine.addWidget(self.autoalign_btn)
+
         self.align_btn = icon_button("fa5s.crosshairs", tr("Measure and center this frame now"))
         self.align_btn.clicked.connect(partial(self._on_transport, "align"))
-        fine.addWidget(self.align_btn)
+
         fine.addWidget(hint_label(tr("Fine position"), tr("Nudge the carriage without changing the frame")), 1)
+        self.nudge_buttons = []
         for delta in (-1.0, -0.1, 0.1, 1.0):
             button = QPushButton(tr("{delta} mm", delta=f"{delta:+g}"))
             button.setToolTip(tr("Nudge the carriage {delta} mm", delta=f"{delta:+g}"))
             button.clicked.connect(partial(self._on_transport, f"nudge {delta}"))
             fine.addWidget(button)
-        foot.addLayout(fine)
+            self.nudge_buttons.append(button)
+        dock_layout.addLayout(fine)
 
         workflow = QHBoxLayout()
-        self.autoroll_btn = tool_toggle(
-            "fa5s.fast-forward",
+        self.autoroll_btn = labeled_toggle(
+            "",
             tr("Auto Roll"),
+            self._settings.autoroll,
             tr("Scan each frame after the Dock moves one frame; stop when no full frame remains"),
         )
-        self.autoroll_btn.setChecked(self._settings.autoroll)
         self.autoroll_btn.toggled.connect(self._on_autoroll_toggled)
         workflow.addWidget(self.autoroll_btn)
-        self.clear_tail_btn = tool_toggle(
-            "fa5s.broom",
+        self.clear_tail_btn = labeled_toggle(
+            "",
             tr("Clear tail"),
+            self._settings.clear_on_roll_end,
             tr("At the roll end, run the remaining film out of the gate"),
         )
-        self.clear_tail_btn.setChecked(self._settings.clear_on_roll_end)
         self.clear_tail_btn.toggled.connect(self._on_clear_tail_toggled)
         workflow.addWidget(self.clear_tail_btn)
-        self.firmware_sync_btn = tool_toggle(
-            "fa5s.bolt",
-            tr("Dock-timed RGB"),
-            tr("Let the Dock clock the RGB exposures and trigger each frame"),
+        self.firmware_sync_btn = labeled_toggle(
+            "",
+            tr("Dock-timed RGB (experimental)"),
+            self._settings.firmware_sync,
+            tr("Timing depends on the camera and USB connection. Turn this off if a sequence fails."),
         )
-        self.firmware_sync_btn.setChecked(self._settings.firmware_sync)
         self.firmware_sync_btn.toggled.connect(self._on_firmware_sync_toggled)
-        workflow.addWidget(self.firmware_sync_btn)
+
         self.meter_base_btn = icon_button("fa5s.bullseye", tr("Meter the clear film base and set the exposure"))
         self.meter_base_btn.clicked.connect(self._meter_base)
-        workflow.addWidget(self.meter_base_btn)
+
         self.store_ref_btn = icon_button("fa5s.save", tr("Store this light as the Dock reference exposure"))
         self.store_ref_btn.clicked.connect(partial(self._on_transport, "refl save"))
-        workflow.addWidget(self.store_ref_btn)
+
         self.restore_ref_btn = icon_button("fa5s.undo", tr("Restore the light stored on the Dock"))
         self.restore_ref_btn.clicked.connect(partial(self._on_transport, "refl restore"))
-        workflow.addWidget(self.restore_ref_btn)
+
         self.dock_admin_btn = icon_button("fa5s.sliders-h", tr("Dock diagnostics and setup"))
         self.dock_admin_btn.clicked.connect(self._open_dock_admin)
-        workflow.addWidget(self.dock_admin_btn)
-        workflow.addWidget(hint_label(tr("Dock workflow"), ""), 1)
-        foot.addLayout(workflow)
+        workflow.addWidget(self.autoalign_btn)
+        workflow.addWidget(self.align_btn)
+        dock_layout.addLayout(workflow)
+        advanced_row = QHBoxLayout()
+        self.dock_advanced_btn = QPushButton(tr("More Dock controls"))
+        self.dock_advanced_btn.setCheckable(True)
+        advanced_row.addWidget(self.dock_advanced_btn, 1)
+        advanced_row.addWidget(self.dock_admin_btn)
+        dock_layout.addLayout(advanced_row)
+        self.dock_advanced = QWidget()
+        advanced = QVBoxLayout(self.dock_advanced)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.addWidget(self.firmware_sync_btn)
+        reference = QHBoxLayout()
+        for button, label in (
+            (self.meter_base_btn, tr("Meter base")),
+            (self.store_ref_btn, tr("Save light")),
+            (self.restore_ref_btn, tr("Restore light")),
+        ):
+            button.setMinimumWidth(0)
+            button.setMaximumWidth(16777215)
+            button.setText(label)
+            reference.addWidget(button)
+        advanced.addLayout(reference)
+        self.dock_advanced.hide()
+        self.dock_advanced_btn.toggled.connect(self.dock_advanced.setVisible)
+        dock_layout.addWidget(self.dock_advanced)
 
         transport = QHBoxLayout()
-        transport.addWidget(hint_label(tr("Lento Dock film"), ""), 1)
+        transport.addWidget(hint_label(tr("Format")), 1)
         self.format_combo = QComboBox()
         self.format_combo.addItems(["FULL", "HALF", "645", "6X6", "6X7", "6X9"])
         self.format_combo.setToolTip(tr("Film format the transport steps for"))
@@ -612,7 +656,15 @@ class ScanlightSidebar(QWidget):
         transport.addWidget(self.insert_btn)
         transport.addWidget(self.stop_btn)
         transport.addWidget(self.eject_btn)
-        foot.addLayout(transport)
+        dock_layout.insertLayout(2, transport)
+        for button, label in ((self.insert_btn, tr("Insert")), (self.stop_btn, tr("Stop")), (self.eject_btn, tr("Eject"))):
+            button.setMinimumWidth(0)
+            button.setMaximumWidth(16777215)
+            button.setText(label)
+            button.setAccessibleName(label)
+        self.stop_btn.setToolTip(tr("Stop film movement and cancel queued scans"))
+        foot.addWidget(self.dock_panel)
+        self.dock_panel.hide()
         actions = QHBoxLayout()
         actions.addWidget(self.lv_btn, 1)
         actions.addWidget(self.retake_btn)
@@ -666,6 +718,8 @@ class ScanlightSidebar(QWidget):
         self.controller.capture_cancelled.connect(self._on_cancelled)
         self.controller.capture_frame_status.connect(self._on_frame_status)
         self.controller.capture_dock_event.connect(self._on_dock_event)
+        self.controller.capture_transport_done.connect(self._on_transport_done)
+        self.controller.dock_admin_result.connect(self._on_dock_settings)
         self.controller.capture_scan_requested.connect(self._on_dock_scan)
         self.controller.capture_paused.connect(self._on_dock_paused)
         self.controller.reference_light_ready.connect(self._on_reference_light)
@@ -738,7 +792,64 @@ class ScanlightSidebar(QWidget):
         self.frame_label.setText(tr("Frame {position}", position=text))
 
     def _on_transport(self, action: str) -> None:
+        self._invalidate_crop_guide()
+        if action == "stop":
+            self._stop_dock_queue()
+        else:
+            self._dock_busy = True
+            if action.startswith("format "):
+                self.format_combo.setCurrentIndex(self.format_combo.findText(self._dock_settings.get("format", "")))
+            if action == "insert":
+                self._at_roll_end = False
+            self.dock_status.setText(tr("Working… Stop remains available."))
+        self._apply_gating()
         self.controller.capture_transport(action, self._settings.port)
+
+    def _stop_dock_queue(self) -> None:
+        self._dock_stopped = True
+        self._autoroll_pending = False
+        self._autoroll_timer.stop()
+
+    def _on_transport_done(self, action: str) -> None:
+        self._dock_busy = False
+        self._invalidate_crop_guide()
+        if action == "resync":
+            self._dock_needs_sync = False
+        self._poll_connection_tick()
+        self._apply_gating()
+
+    def _on_dock_settings(self, action: str, payload: object) -> None:
+        if action in ("settings", "speeds", "pitch") and isinstance(payload, dict):
+            self._dock_settings.update(payload)
+            self._refresh_dock_status()
+
+    def _refresh_dock_status(self) -> None:
+        self.dock_panel.setVisible(bool(self._dock_model))
+        settings_missing = not {"format", "move"}.issubset(self._dock_settings)
+        self.dock_reconnect_btn.setVisible(self._dock_needs_sync or settings_missing)
+        self.dock_heading.setText(tr("Lento Dock {model}", model=self._dock_model))
+        formats = ["645", "6X6", "6X7", "6X9", "CUSTOM"] if self._dock_model == "120" else ["FULL", "HALF", "CUSTOM"]
+        self.format_combo.blockSignals(True)
+        self.format_combo.clear()
+        self.format_combo.addItems(formats)
+        self.format_combo.setCurrentIndex(self.format_combo.findText(self._dock_settings.get("format", "")))
+        self.format_combo.blockSignals(False)
+        if self._dock_needs_sync:
+            message = tr("Dock connection interrupted. Check the film, then Reconnect. Start Scan to resume.")
+        elif settings_missing:
+            message = tr("Dock settings unavailable. Reconnect before moving film.")
+        elif self._dock_busy or self._dock_state.get("busy") in ("1", "true"):
+            message = tr("Moving film… Stop remains available.")
+        elif self._dock_state.get("film", "").lower() in ("0", "no", "false"):
+            message = tr("No film detected. Clear the sensors, then Insert.")
+        elif self._dock_stopped:
+            message = tr("Stopped. Check framing, then start Scan to resume.")
+        elif self._dock_state.get("busy") in ("0", "false"):
+            message = tr("Dock ready. Check framing before scanning.")
+        else:
+            message = tr("Waiting for Dock status…")
+        self.dock_status.setText(message)
+        set_hint_kind(self.dock_status, "warning" if self._dock_needs_sync else "muted")
 
     def _on_light_off(self) -> None:
         self.controller.set_scanlight_color(0, 0, 0, 0, self._settings.port)
@@ -1270,6 +1381,8 @@ class ScanlightSidebar(QWidget):
             finally:
                 self._suppress_camera_release = False
         if on:
+            if self._dock_model:
+                self.lv_window.crop_btn.setChecked(True)
             self._settings_loaded = False  # repopulate the camera-setting dropdowns
             self._update_settings_from_ui()
             self._start_live_view_worker()
@@ -1308,6 +1421,7 @@ class ScanlightSidebar(QWidget):
         self._lv_jpeg_path = jpeg_path
         self._lv_polls = 0
         self._lv_frames_seen = 0
+        self._invalidate_crop_guide()
         self.lv_window.set_preview_available(True)  # restore the pane after a no-preview body
         # Blank the view and ignore the leftover JPEG from the previous session: pin
         # _lv_last_mtime to the stale file so only a *fresh* frame (newer mtime) is shown.
@@ -1341,6 +1455,15 @@ class ScanlightSidebar(QWidget):
             if window.isVisible():
                 QTimer.singleShot(0, window.raise_)
 
+    def _capture_crop_ratio(self) -> str:
+        if self._dock_model.lstrip("0") == "35":
+            return "4:3" if self._dock_settings.get("format") == "HALF" else "3:2"
+        return ""
+
+    def _invalidate_crop_guide(self) -> None:
+        self.lv_image.set_crop_guide(None)
+        self._crop_guide_dirty = True
+
     def _refresh_live_view(self) -> None:
         if not self._lv_jpeg_path:
             return
@@ -1367,19 +1490,33 @@ class ScanlightSidebar(QWidget):
         self._lv_frames_seen += 1
         self._lv_target.set_frame(pixmap)  # scan pop-up or the calibration window
         if self._lv_target is self.lv_image:
-            self.lv_window.set_focus(self._focus_meter.update(_gray_array(pixmap)))
+            gray = _gray_array(pixmap)
+            self.lv_window.set_focus(self._focus_meter.update(gray))
+            if self.lv_window.peaking_btn.isChecked():
+                self.lv_image.set_peaking(peaking_image(focus_peaking(gray)))
             self._update_exposure_readouts(pixmap)
-            if self._lv_frames_seen % (2 if self.autoroll_btn.isChecked() else 6) == 0 and self.lv_window.crop_btn.isChecked():
-                # Coarse copy only: the guide needs the gate, not detail, and this runs on
-                # the UI thread. Film is inverted in the live JPEG, hence 1 - grey.
+            if self._dock_busy or self._dock_needs_sync or self._magnifier_on:
+                self._invalidate_crop_guide()
+            elif self.lv_window.crop_btn.isChecked() and (self._crop_guide_dirty or self._lv_frames_seen % 2 == 0):
+                # Use the saved-scan picture crop, including aspect and border refinement.
+                # The camera JPEG already shows the negative's transmission polarity.
                 small = pixmap.scaled(320, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
                 grey = _gray_array(small)
-                _, (x1, y1, x2, y2) = film_and_picture(1.0 - grey.astype(np.float32) / 255.0)
+                detection = np.repeat((grey.astype(np.float32) / 255.0)[:, :, None], 3, axis=2)
+                geometry = self.controller.state.config.geometry
+                y1, y2, x1, x2 = get_autocrop_coords(
+                    detection,
+                    detect_res=320,
+                    target_ratio_str=self._capture_crop_ratio() or geometry.autocrop_ratio,
+                    mode=geometry.autocrop_mode,
+                    rebate_trim=geometry.autocrop_rebate_trim,
+                )
                 w, h = grey.shape[1], grey.shape[0]
                 self.lv_window.set_crop_guide(
                     QRectF(x1 / w, y1 / h, (x2 - x1) / w, (y2 - y1) / h),
                     soft=self.autoroll_btn.isChecked(),
                 )
+                self._crop_guide_dirty = False
         if self._lv_frames_seen % 12 == 0:
             # About once a second: keep the ISO/shutter/aperture dropdowns fresh in whichever
             # pop-up is streaming. Gated to the scan window, this left the calibration pop-up's
@@ -1628,7 +1765,9 @@ class ScanlightSidebar(QWidget):
         """Push the framing light back after a scan, which ends with the Scanlight off (the
         capture service turns it off in its finally). Only while Live View streams, or when
         Keep Light On asks for it to frame the next shot on the camera's screen."""
-        if self.lv_btn.isChecked() or self._settings.keep_light_on:
+        if self._dock_model and (self._dock_needs_sync or self._dock_stopped):
+            self._show_light(False)
+        elif self.lv_btn.isChecked() or self._settings.keep_light_on:
             self._push_light()
         else:
             self._show_light(False)
@@ -1714,7 +1853,11 @@ class ScanlightSidebar(QWidget):
         from negpy.desktop.view.dock_diagnostics import DockDiagnosticsDialog
 
         dialog = DockDiagnosticsDialog(self.controller, self)
-        dialog.exec()
+        self._dock_dialog_open = True
+        try:
+            dialog.exec()
+        finally:
+            self._dock_dialog_open = False
 
     @pyqtSlot(bool)
     def _on_clear_tail_toggled(self, on: bool) -> None:
@@ -2081,6 +2224,7 @@ class ScanlightSidebar(QWidget):
 
     def _on_scan(self) -> None:
         if self._scanning:
+            self._stop_dock_queue()
             self.controller.cancel_capture()
             return
         self._start_capture(retake=False)
@@ -2113,6 +2257,10 @@ class ScanlightSidebar(QWidget):
         return tuple(str(o.get("label", "")) for o in info.get("options", []))
 
     def _start_capture(self, retake: bool) -> None:
+        if self._dock_model and self._missing_requirements():
+            self._apply_gating()
+            return
+        self._dock_stopped = False
         if self._calibrating_preset:
             # Both ride one worker thread, so this would only queue, then fire with the exposure
             # the calibration is replacing.
@@ -2198,6 +2346,8 @@ class ScanlightSidebar(QWidget):
             iso=s.iso if rgb and not s.white_mode else "",
             aperture=s.aperture if rgb and not s.white_mode else "",
             as_roll=self.output.as_roll(),
+            crop_ratio="" if retake else self._capture_crop_ratio(),
+            autoalign=s.autoalign,
             autoroll=self.autoroll_btn.isChecked(),
             single_capture=single,
             sensor_profile=preset.sensor_profile if preset is not None else "",
@@ -2215,15 +2365,14 @@ class ScanlightSidebar(QWidget):
             # Triplet progress arrives only after each channel, so the bar shows at 0% at once.
             # A single-exposure capture emits no progress, so it gets no bar.
             self.lv_window.set_progress(0.0)
-        # The preview subprocess owns the body. Let it die before CaptureWorker opens
-        # its own session, otherwise the two gphoto handles fight over the USB claim.
-        # Always stop it: the window can be open even when the checkbox state moved on.
+        # Both commands queue on the same worker, so preview stop completes before capture.
         self.controller.stop_live_view()
-        time.sleep(2.0)  # let the preview subprocess exit and release the USB claim
         self.controller.start_capture(req)
 
     @pyqtSlot()
     def _on_dock_scan(self) -> None:
+        if self._dock_stopped or self._dock_needs_sync or self._dock_dialog_open:
+            return
         logger.info("scan requested: visible=%s scanning=%s armed=%s", self.isVisible(), self._scanning, self.autoroll_btn.isChecked())
         # A roll must keep going even when the sidebar is swapped out of the panel.
         if not self.isVisible() and not self.autoroll_btn.isChecked():
@@ -2247,8 +2396,22 @@ class ScanlightSidebar(QWidget):
 
     @pyqtSlot(str, object)
     def _on_dock_event(self, kind: str, fields: dict) -> None:
-        if kind == "reader_stalled":
-            self._set_status(tr("Dock event reader stalled; pause and border controls are offline."))
+        if kind in ("state_lost", "reader_stalled", "scan_stop"):
+            self._invalidate_crop_guide()
+            self._stop_dock_queue()
+            if kind != "scan_stop":
+                self._dock_needs_sync = True
+            self._refresh_dock_status()
+            self._apply_gating()
+        elif kind in ("transport_busy", "transport_idle"):
+            self._dock_busy = kind == "transport_busy"
+            self._invalidate_crop_guide()
+            self._refresh_dock_status()
+            self._apply_gating()
+        elif kind == "state_ready":
+            self._dock_needs_sync = False
+            self._refresh_dock_status()
+            self._apply_gating()
         elif kind == "roll_end":
             self._autoroll_pending = False
             self._at_roll_end = True
@@ -2265,7 +2428,7 @@ class ScanlightSidebar(QWidget):
             self._set_status(message)
 
     def _autoroll_next(self) -> None:
-        if not self.autoroll_btn.isChecked():
+        if not self.autoroll_btn.isChecked() or self._dock_stopped or self._dock_needs_sync:
             return
         if self._scanning:
             # The request landed while the previous frame was still finishing; poll.
@@ -2329,6 +2492,7 @@ class ScanlightSidebar(QWidget):
 
     @pyqtSlot()
     def _on_cancelled(self) -> None:
+        self._stop_dock_queue()
         self.set_scanning(False)
         self.lv_window.clear_progress()
         if self._calibrating_preset:
@@ -2354,6 +2518,8 @@ class ScanlightSidebar(QWidget):
         # Only a failed capture re-lights: a failed light write also lands here, and re-lighting
         # on it would retry the dead light in a loop.
         was_scanning = self._scanning
+        self._stop_dock_queue()
+        self._dock_busy = False
         self.set_scanning(False)
         self.lv_window.clear_progress()
         if self._calibrating_preset:
@@ -2367,7 +2533,7 @@ class ScanlightSidebar(QWidget):
                 # preview. The operator can reopen it to establish a fresh session.
                 self.lv_btn.setChecked(False)
             self._set_status(tr("Error: {msg}", msg=msg))
-            if was_scanning and self._settings.keep_light_on:
+            if was_scanning and self._settings.keep_light_on and not self._dock_model:
                 self._push_light()
             elif was_scanning:
                 self._show_light(False)
@@ -2412,7 +2578,21 @@ class ScanlightSidebar(QWidget):
         was_light = self._light_verified
         self._set_conn_status(self.light_status, status["light_ok"], tr("Light"), tr("Scanlight: {value}", value=status["light_detail"]))
         self._light_verified = status["light_ok"]
-        if self._light_verified and not was_light and self.autoroll_btn.isChecked():
+        model = status.get("dock_model", "")
+        if model:
+            if not self._dock_model and self.lv_btn.isChecked():
+                self.lv_window.crop_btn.setChecked(True)
+            self._dock_model = model
+            self._dock_state = status.get("dock_state", {})
+            self._dock_settings = status.get("dock_settings", {})
+            self._dock_needs_sync = status.get("dock_needs_sync", False)
+        elif self._dock_model and not self._light_verified:
+            self._dock_needs_sync = True
+            self._stop_dock_queue()
+        elif self._light_verified:
+            self._dock_model = ""
+        self._refresh_dock_status()
+        if self._dock_model and self._light_verified and not was_light and not self._dock_needs_sync and self.autoroll_btn.isChecked():
             self._on_transport("rollarm on")
         self._light_has_white = status.get("light_has_white", True)  # RGB-only Scanlights (v1-v3) have no white LED
         self._light_has_ir = bool(status.get("light_has_ir", False))
@@ -2494,6 +2674,15 @@ class ScanlightSidebar(QWidget):
         m = []
         # The worker runs one job at a time, so a scan clicked mid-calibration would only queue,
         # then fire with the exposure the calibration was about to replace.
+        if self._dock_model:
+            if self._dock_needs_sync or not self._light_verified:
+                m.append(tr("reconnect the Dock"))
+            elif self._dock_busy or self._dock_state.get("busy") not in ("0", "false"):
+                m.append(tr("wait for the Dock to stop"))
+            elif self._dock_state.get("film", "").lower() in ("0", "no", "false"):
+                m.append(tr("insert film"))
+            if "format" not in self._dock_settings or "move" not in self._dock_settings:
+                m.append(tr("read Dock settings with Reconnect"))
         if self._calibrating_preset:
             m.append(tr("wait for the calibration to finish"))
         if self._pending_exposure_writes:
@@ -2554,16 +2743,32 @@ class ScanlightSidebar(QWidget):
             and not self._scanning
             and not self._calibrating_preset
         )
-        self.align_btn.setEnabled(can_align)
-        self.autoalign_btn.setEnabled(self._light_verified and not self._calibrating_preset)
-        workflow_ok = self._light_verified and not self._scanning and not self._calibrating_preset
-        self.autoroll_btn.setEnabled(self._light_verified and not self._calibrating_preset)
-        self.clear_tail_btn.setEnabled(self.autoroll_btn.isEnabled())
-        self.firmware_sync_btn.setEnabled(workflow_ok)
-        self.store_ref_btn.setEnabled(workflow_ok)
-        self.restore_ref_btn.setEnabled(workflow_ok)
-        self.dock_admin_btn.setEnabled(self._light_verified)
-        self.meter_base_btn.setEnabled(self._light_verified and not self._scanning)
+        dock_ok = bool(self._dock_model) and self._light_verified and not self._dock_needs_sync
+        workflow_ok = dock_ok and not self._dock_busy and not self._scanning and not self._calibrating_preset
+        workflow_ok = workflow_ok and self._dock_state.get("busy") in ("0", "false")
+        workflow_ok = workflow_ok and {"format", "move"}.issubset(self._dock_settings)
+        self.align_btn.setEnabled(can_align and workflow_ok)
+        for button in (
+            self.autoalign_btn,
+            self.autoroll_btn,
+            self.clear_tail_btn,
+            self.firmware_sync_btn,
+            self.store_ref_btn,
+            self.restore_ref_btn,
+            self.dock_admin_btn,
+            self.insert_btn,
+            self.eject_btn,
+            self.prev_btn,
+            self.next_btn,
+            self.goto_btn,
+            self.goto_spin,
+            self.format_combo,
+            *self.nudge_buttons,
+        ):
+            button.setEnabled(workflow_ok)
+        self.stop_btn.setEnabled(bool(self._dock_model) and self._light_verified)
+        self.dock_reconnect_btn.setEnabled(not self._scanning and not self._dock_busy)
+        self.meter_base_btn.setEnabled(workflow_ok and self._camera_verified)
         self.preset_calibrate_action.setEnabled(can_calibrate)
         self.preset_manual_action.setEnabled(can_manual)
         self.calib_window.calibrate_btn.setEnabled(can_calibrate)  # the pop-up may already be open

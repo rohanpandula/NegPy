@@ -11,9 +11,11 @@ Protocol source: Inversa `crates/inversa-app/src/dock.rs` (same author).
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 import time
+from contextlib import contextmanager
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -25,6 +27,7 @@ logger = logging.getLogger(__name__)
 VID = 0x10C4
 PID = 0xEA60
 BAUD = 115200
+MAX_MOVE_SPEED = 2700
 MIN_TELEMETRY_FW = (1, 0, 171)
 # Firmware waits this long after `CONT` before the LED actually lights.
 # Kept low because NegPy applies its own settling delay on top.
@@ -76,6 +79,8 @@ def parse_event(line: str) -> Optional[DockEvent]:
         channel = (fields.get("channel") or (tail.split() or [""])[0]).upper()
         return DockEvent("seq_shot", line, {"channel": channel})
     if head in ("WINCLEAR", "WINDONE"):
+        if tail:
+            fields["result"] = tail.split()[0].upper()
         return DockEvent("window_cleared", line, fields)
     return None
 
@@ -123,6 +128,15 @@ class LentoDock:
         self._serial = serial_obj
         self._port = getattr(serial_obj, "port", port or "")
         self._lock = threading.RLock()
+        self._write_lock = threading.RLock()
+        self._stop_epoch = 0
+        self.cancel_event = None
+        self._operation = threading.local()
+        self._last_rx = time.monotonic()
+        self._initialized = False
+        self.needs_sync = False
+        self.settings: dict = {}
+        self._move_speed = None
         self._on = False
         self._closed = False
         self._level = max(1, min(100, level))
@@ -135,8 +149,6 @@ class LentoDock:
         self._replies: list[str] = []
         self._replies_lock = threading.Lock()
         self._event_thread: Optional[threading.Thread] = None
-        self._format = "FULL"
-        self._pitch = 38.0
         self._frame_index = 0
         self._lit = False
         self._dark = True
@@ -145,7 +157,7 @@ class LentoDock:
             self._serial.reset_input_buffer()
         except Exception:
             pass
-        self._serial.write(b"VER\r\n")
+        self._write(b"VER\r\n")
         version = self._wait_for(("VER ", "VERSION"), 3.0)
         if not version.startswith(("VER ", "VERSION")):
             raise RuntimeError(f"Lento Dock: unexpected VER reply {version!r}")
@@ -155,16 +167,18 @@ class LentoDock:
                 self.fw = value
             elif key == "model":
                 self.model = value
+        self._format = "645" if self.model == "120" else "FULL"
+        self._pitch = self.PITCH_MM[self._format]
         # Auto-align and auto-calibration move the carriage mid-exposure; fixed
         # pitch plus the fine nudge buttons keeps a triplet on one frame.
         for setting in ("autoalign 0", "startcal 0"):
-            self._serial.write(f"FILMCFG {setting}\r\n".encode())
+            self._write(f"FILMCFG {setting}\r\n".encode())
             self._wait_for(("FILMCFG ",), 1.5)
-        self._serial.write(b"CONTHOLD 1\r\n")
+        self._write(b"CONTHOLD 1\r\n")
         self._wait_for(("OK", "ERR"), 1.0)
-        self._serial.write(b"EXPMODE CONT\r\n")
+        self._write(b"EXPMODE CONT\r\n")
         self._wait_for(("OK", "ERR", "EXPMODE="), 1.5)
-        self._serial.write(b"CONT 1 100\r\n")
+        self._write(b"CONT 1 100\r\n")
         self._wait_for(("OK", "ERR"), 1.0)
         self._on = True
         self._lit = True
@@ -173,12 +187,66 @@ class LentoDock:
         # first channel so frame 1 is not smeared.
         time.sleep(2.5)
         self._wait_ready()
+        self.read_settings()
+        self._initialized = True
         self._hold_thread = threading.Thread(target=self._hold_loop, name="dock-hold", daemon=True)
         self._hold_thread.start()
         self._event_thread = threading.Thread(target=self._event_loop, name="dock-events", daemon=True)
         self._event_thread.start()
 
     # ----- serial helpers -----
+
+    def _check_operation(self) -> None:
+        epoch = getattr(self._operation, "epoch", self._stop_epoch)
+        cancel = getattr(self._operation, "cancel", None)
+        if epoch != self._stop_epoch or (cancel is not None and cancel.is_set()):
+            raise RuntimeError("Dock movement stopped")
+
+    def _write(self, data: bytes) -> None:
+        # A stop must never wait behind a request's serial read.
+        with self._write_lock:
+            self._check_operation()
+            logger.debug("Dock TX %s", data.decode("ascii", "replace").strip())
+            self._serial.write(data)
+
+    @contextmanager
+    def _moving(self, cancel=None):
+        with self._lock:
+            if self.needs_sync:
+                raise RuntimeError("Dock state changed. Check the film and reconnect the Dock.")
+            self._operation.epoch = self._stop_epoch
+            self._operation.cancel = cancel if cancel is not None else self.cancel_event
+            try:
+                self._check_operation()
+                yield
+                self._check_operation()
+            finally:
+                del self._operation.epoch
+                del self._operation.cancel
+
+    def _invalidate(self, reason: str) -> None:
+        self._on = self._lit = False
+        self._dark = True
+        self._frame_index = 0
+        self.settings.clear()
+        self._move_speed = None
+        if self.needs_sync:
+            return
+        self.needs_sync = True
+        self.stop_motion()
+        self._emit_event(DockEvent("state_lost", reason, {"reason": reason}))
+
+    def resync(self) -> None:
+        """Explicit recovery reads state and disarms automation; it never resumes a roll."""
+        with self._lock:
+            self.dump()
+            self.update_filmcfg(autoalign=0, startcal=0, endroll=0, followborders=0)
+            self._wait_ready(5.0)
+            self.read_settings()
+            if "format" not in self.settings or self._move_speed is None:
+                raise RuntimeError("Dock settings unavailable. Check USB and try reconnecting again.")
+            self.needs_sync = False
+            self._emit_event(DockEvent("state_ready", "Dock reconnected", dict(self.state)))
 
     def _drain_input(self) -> None:
         """Dispatch anything already buffered before resetting, so events survive commands."""
@@ -201,10 +269,13 @@ class LentoDock:
             # pyserial's readline() blocks forever when the port timeout is None; the
             # deadline above then never runs, and the event poller holds _lock until
             # the next unsolicited line — starving every command.
-            self._serial.timeout = max(0.02, deadline - time.monotonic())
+            self._check_operation()
+            self._serial.timeout = min(0.1, max(0.02, deadline - time.monotonic()))
             raw = self._serial.readline()
             if raw:
                 line = raw.decode("ascii", "replace").strip()
+                self._last_rx = time.monotonic()
+                logger.debug("Dock RX %s", line)
                 self._dispatch(line)
                 return line
         return ""
@@ -214,20 +285,38 @@ class LentoDock:
         self._event_cb = callback
 
     def _dispatch(self, line: str) -> None:
+        if self._initialized and (("fw=" in line and "reason=" in line) or line == "UART1 OK"):
+            self.state.clear()
+            self._invalidate("Dock restarted")
         if line.startswith("STATE"):
+            previous = self.state
             self.state = {}
             for item in line.split()[1:]:
                 key, sep, value = item.partition("=")
                 if sep:
                     self.state[key.lower()] = value
+            try:
+                seq, old = int(self.state.get("seq", "0")), int(previous.get("seq", "0"))
+                if previous and (
+                    ("seq" in previous and seq != old and seq != old + 1)
+                    or int(self.state.get("drops", "0")) > int(previous.get("drops", "0"))
+                ):
+                    self._invalidate("Dock telemetry was interrupted")
+            except ValueError:
+                self._invalidate("Dock telemetry is invalid")
             with self._replies_lock:
                 self._replies.append(line)
+                del self._replies[:-64]
             return
         event = parse_event(line)
         if event is None:
             with self._replies_lock:
                 self._replies.append(line)
+                del self._replies[:-64]
             return
+        self._emit_event(event)
+
+    def _emit_event(self, event: DockEvent) -> None:
         with self._events_lock:
             self._events.append(event)
         callback = self._event_cb
@@ -240,8 +329,6 @@ class LentoDock:
 
     def _event_loop(self) -> None:
         """Poll `PING` so firmware events reach the host even between commands."""
-        misses = 0
-        warned = False
         while not self._closed:
             time.sleep(EVENT_POLL_S)
             if self._closed:
@@ -250,23 +337,12 @@ class LentoDock:
                 if self._closed:
                     return
                 try:
-                    self._serial.write(b"PING\r\n")
-                    deadline = time.monotonic() + 1.0
-                    while time.monotonic() < deadline:
-                        if not self._readline(max(0.01, deadline - time.monotonic())):
-                            break
+                    self._write(b"PING\r\n")
+                    self._readline(1.0)
                 except Exception:
-                    misses += 1
                     logger.debug("Dock event poll failed", exc_info=True)
-                    if misses >= 5 and not warned and self._event_cb is not None:
-                        warned = True
-                        try:
-                            self._event_cb(DockEvent("reader_stalled", "dock event reader stalled"))
-                        except Exception:
-                            pass
-                    time.sleep(1.0)
-                else:
-                    misses = 0
+                if time.monotonic() - self._last_rx > 15.0:
+                    self._invalidate("Dock stopped responding. Check the USB connection.")
 
     def _take_reply(self, prefixes: tuple[str, ...]) -> str:
         with self._replies_lock:
@@ -278,6 +354,7 @@ class LentoDock:
     def _wait_for(self, prefixes: tuple[str, ...], timeout: float) -> str:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            self._check_operation()
             line = self._take_reply(prefixes)
             if line:
                 return line
@@ -291,7 +368,7 @@ class LentoDock:
                 if self._closed:
                     raise RuntimeError("Lento Dock disconnected")
                 self._drain_input()
-                self._serial.write((command + "\r\n").encode("ascii"))
+                self._write((command + "\r\n").encode("ascii"))
                 token = command.split()[0].rstrip("?")
                 reply = self._wait_for(("OK", "ERR", "BUSY", command, token + "=", token + " ", token), timeout)
             if reply.startswith("BUSY") and attempt < retries:
@@ -300,6 +377,8 @@ class LentoDock:
             break
         if not reply:
             raise RuntimeError(f"Lento Dock timeout: {command}")
+        if reply.startswith("BUSY") and command != "SCAN":
+            raise RuntimeError(f"Lento Dock busy: {command}")
         if reply == "ERR" or reply.startswith("ERR "):
             raise RuntimeError(f"Lento Dock rejected {command}")
         return reply
@@ -323,7 +402,16 @@ class LentoDock:
     def is_connected(self) -> bool:
         return not self._closed and bool(getattr(self._serial, "is_open", True))
 
+    def ready_for_capture(self) -> None:
+        if self.needs_sync:
+            raise RuntimeError("Dock state unknown. Check the film and reconnect before scanning.")
+        self._wait_ready(5.0)
+        if self.needs_sync:
+            raise RuntimeError("Dock state changed while preparing the capture")
+
     def set_color(self, r: int = 0, g: int = 0, b: int = 0, w: int = 0) -> None:
+        if self.needs_sync:
+            raise RuntimeError("Dock state unknown. Check film and reconnect before lighting or scanning.")
         # White wins when the caller supplies it.
         if w:
             r = g = b = w
@@ -355,67 +443,50 @@ class LentoDock:
     # ----- transport -----
 
     def _wait_ready(self, timeout: float = 60.0) -> None:
-        # A full insert or eject traverses the whole carriage, which easily exceeds ten
-        # seconds at the positional speeds. Polling well past that avoids reporting a
-        # perfectly good load as failed.
         deadline = time.monotonic() + timeout
-        # A stale busy=0 from the previous move makes this return before the new move
-        # even starts, so a SCAN issued afterwards is swallowed. Require seeing busy.
-        started = time.monotonic()
-        saw_busy = False
         while time.monotonic() < deadline:
-            # The reader thread files STATE into ``self.state``. Reading the queue here
-            # raced it and often never saw the reply, so a completed move blocked for
-            # the whole timeout.
             with self._lock:
-                self._serial.write(b"PING\r\n")
-            time.sleep(0.15)
-            if self.state.get("busy") in ("1", "true"):
-                saw_busy = True
-            elif self.state.get("busy") in ("0", "false"):
-                if saw_busy or time.monotonic() - started > 0.6:
+                self._check_operation()
+                self._drain_input()
+                self._write(b"PING\r\n")
+                reply = self._wait_for(("STATE",), min(1.0, max(0.01, deadline - time.monotonic())))
+                if reply and self.state.get("busy") in ("0", "false"):
                     return
-            # Test doubles and fully synchronous transports deliver the reply on the
-            # event queue rather than through the reader's state cache.
-            with self._lock:
-                reply = self._wait_for(("STATE",), 0.25)
-            if reply and (" busy=0" in reply or " busy=false" in reply):
-                return
-        with self._lock:
-            self._drain_input()
-            self._serial.write(b"MOTORSTOP\r\n")
-            self._wait_for(("OK", "STATE"), 1.5)
+            time.sleep(0.1)
+        self.stop_motion()
         raise RuntimeError("Lento Dock transport did not settle")
 
     def _motion(self, command: str, timeout: float = 10.0) -> None:
-        self.off()
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("Lento Dock disconnected")
-            self._drain_input()
-            self._serial.write((command + "\r\n").encode("ascii"))
-            reply = self._wait_for(("OK", "ERR", "BUSY", command), 30.0)
-        if reply not in ("OK", command):
-            raise RuntimeError(f"Lento Dock rejected {command}")
-        # The ack precedes the motor start; give the Dock time to raise busy before polling.
-        time.sleep(0.2)
-        self._wait_ready(timeout)
+        with self._moving():
+            self.off()
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Lento Dock disconnected")
+                self._drain_input()
+                self._write((command + "\r\n").encode("ascii"))
+                reply = self._wait_for(("OK", "ERR", "BUSY", command), 30.0)
+            if reply not in ("OK", command):
+                raise RuntimeError(f"Lento Dock rejected {command}")
+            # The ack precedes the motor start; give the Dock time to raise busy before polling.
+            time.sleep(0.2)
+            self._wait_ready(timeout)
 
     def insert(self) -> None:
         self._motion("INSERT", 45.0)
         self._frame_index = 1
-        self._pitch = 45.5 if self.model == "120" else 38.0
 
     def eject(self) -> None:
         self._motion("EJECT", 45.0)
         self._frame_index = 0
 
     def stop(self) -> None:
-        self._motion("STOP", 5.0)
+        self.stop_motion()
 
     PITCH_MM = {"FULL": 38.0, "HALF": 19.0, "645": 45.5, "6X6": 60.0, "6X7": 70.0, "6X9": 84.0}
 
     def format(self, value: str) -> None:
+        if value not in self.supported_formats:
+            raise ValueError(f"Format {value} is not supported by this Dock")
         self._request(f"FORMAT {value}")
         if value in self.PITCH_MM:
             self._format = value
@@ -444,25 +515,34 @@ class LentoDock:
         """Carriage offset from the current frame baseline, in millimetres."""
         with self._lock:
             if self._closed:
-                return 0.0
+                raise RuntimeError("Lento Dock disconnected")
             self._drain_input()
-            self._serial.write(b"POS?\r\n")
+            self._write(b"POS?\r\n")
             line = self._wait_for(("POS ",), 2.0)
         match = re.search(r"mm=(-?[\d.]+)", line)
-        return float(match.group(1)) if match else 0.0
+        if match is None:
+            raise RuntimeError("Dock position unavailable")
+        return float(match.group(1))
 
     def move_mm(self, delta: float) -> None:
         """Relative carriage move. ``MOVEBL`` takes a distance, not a position."""
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("Lento Dock disconnected")
-            self._drain_input()
-            self._serial.write(f"MOVEBL {delta:.2f} 2000\r\n".encode())
-            reply = self._wait_for(("OK", "ERR"), 90.0)
-        if reply != "OK":
-            raise RuntimeError(f"Lento Dock rejected a {delta:.2f} mm move")
-        time.sleep(0.2)
-        self._wait_ready()
+        with self._moving():
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Lento Dock disconnected")
+                self._drain_input()
+                if not math.isfinite(delta):
+                    raise ValueError("Move distance must be finite")
+                if self._move_speed is None:
+                    self.read_settings()
+                if self._move_speed is None:
+                    raise RuntimeError("Dock move speed unavailable. Reconnect before moving film.")
+                self._write(f"MOVEBL {delta:.2f} {self._move_speed}\r\n".encode())
+                reply = self._wait_for(("OK", "ERR"), 90.0)
+            if reply != "OK":
+                raise RuntimeError(f"Lento Dock rejected a {delta:.2f} mm move")
+            time.sleep(0.2)
+            self._wait_ready()
 
     def nudge_mm(self, delta: float) -> None:
         self.move_mm(delta)
@@ -471,18 +551,33 @@ class LentoDock:
         """Patch FILMCFG one field at a time; the firmware applies one pair per line."""
         with self._lock:
             for key, value in changes.items():
-                self._serial.write(f"FILMCFG {key} {int(value)}\r\n".encode("ascii"))
+                self._write(f"FILMCFG {key} {int(value)}\r\n".encode("ascii"))
                 time.sleep(0.35)
             # FILMCFG echoes after the write; drain it best-effort.
             self._wait_for(("FILMCFG",), 1.0)
 
     def find_next_border(self) -> None:
         """Search to the next frame border; firmware emits BORDER when found."""
-        # The firmware only reports BORDER while border following is armed; an earlier
-        # rollarm can be lost across reconnects. BUSY is the normal reply because the
-        # search is already running, so do not retry SCAN.
-        self.update_filmcfg(followborders=1)
-        self._request("SCAN", 3.0)
+        with self._moving():
+            self.update_filmcfg(followborders=1)
+            self.drain_events("border")
+            self.drain_events("roll_end")
+            self._request("SCAN", 3.0)
+            self._wait_event(("border", "roll_end"), 90.0)
+            self._wait_ready()
+
+    def _wait_event(self, kinds: tuple[str, ...], timeout: float) -> DockEvent:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._check_operation()
+            with self._events_lock:
+                for event in self._events:
+                    if event.kind in kinds:
+                        self._events.remove(event)
+                        return event
+            self._readline(min(0.1, max(0.01, deadline - time.monotonic())))
+        self.stop_motion()
+        raise RuntimeError(f"Dock did not confirm {kinds[0]}")
 
     def window_fill_reply(self) -> str:
         return self._request("WINFILL", 2.0)
@@ -504,17 +599,85 @@ class LentoDock:
 
     def stop_motion(self) -> None:
         """Write-only emergency stop; no reply is guaranteed."""
-        with self._lock:
+        with self._write_lock:
+            self._stop_epoch += 1
             self._serial.write(b"MOTORSTOP\r\n")
 
+    @property
+    def supported_formats(self) -> tuple[str, ...]:
+        return ("645", "6X6", "6X7", "6X9", "CUSTOM") if self.model == "120" else ("FULL", "HALF", "CUSTOM")
+
+    def dump(self) -> str:
+        """DUMP has no terminal OK; collect its lines until the console falls quiet."""
+        with self._lock:
+            self._drain_input()
+            self._write(b"DUMP\r\n")
+            lines = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                line = self._readline(0.2)
+                if not line:
+                    break
+                lines.append(line)
+            return "\n".join(lines)
+
+    def read_settings(self) -> dict:
+        values = {}
+        dump = self.dump()
+        patterns = {
+            "FORMAT": (("format", r"FORMAT[= ]+(\w+)", str),),
+            "JOGSPD": (("jog", r"JOGSPD[= ]+(\d+)", int),),
+            "MOVESPD": (("move", r"MOVESPD[= ]+(\d+)", int), ("eject", r"eject=(\d+)", int)),
+            "SLEEP": (("seconds", r"(?:sec=|SLEEP=)(\d+)", int),),
+            "FIXFEED": (("on", r"FIXFEED[= ]+([01])", lambda v: v == "1"), ("pitch_mm", r"pitch=([\d.]+)", float)),
+            "IDLE": (("off", r"IDLE[= ]+(OFF|AUTO|[\d.]+)", lambda v: v == "OFF" or v == "0"),),
+            "IDLERGB": (("rgb", r"IDLERGB[= ]+([\d., ]+)", lambda v: tuple(float(n) for n in re.split(r"[, ]+", v.strip()))),),
+        }
+        for command, fields in patterns.items():
+            try:
+                reply = self._request(command, 0.6)
+            except RuntimeError:
+                continue
+            for key, pattern, convert in fields:
+                match = re.search(pattern, reply, re.IGNORECASE)
+                if match:
+                    try:
+                        values[key] = convert(match.group(1))
+                    except ValueError:
+                        pass
+        dump_format = re.search(r"(?:^|\s)format=(\w+)", dump, re.IGNORECASE)
+        formats = (values.get("format", ""), self.state.get("fmt", ""), dump_format.group(1) if dump_format else "")
+        fmt = next((str(value).upper() for value in formats if str(value).upper() in self.supported_formats), "")
+        if "on" not in values and self.state.get("fixfeed") in ("0", "1"):
+            values["on"] = self.state["fixfeed"] == "1"
+        if fmt in self.supported_formats:
+            self._format = fmt
+            values["format"] = fmt
+        else:
+            values.pop("format", None)
+        move = values.get("move")
+        self._move_speed = move if isinstance(move, int) and 300 <= move <= MAX_MOVE_SPEED else None
+        # Current firmware reports FIXFEED pitch in hundredths of a millimetre.
+        if values.get("pitch_mm", 0) > 120:
+            values["pitch_mm"] /= 100
+        if "pitch_mm" in values and not 4 <= values["pitch_mm"] <= 120:
+            values.pop("pitch_mm")
+        if values.get("on") and 4 <= values.get("pitch_mm", 0) <= 120:
+            self._pitch = values["pitch_mm"]
+        elif values.get("on") is False and self._format in self.PITCH_MM:
+            self._pitch = self.PITCH_MM[self._format]
+        self.settings = values
+        return dict(values)
+
     def set_speeds(self, jog: int, move: int, eject: Optional[int] = None) -> None:
-        if not 60 <= jog <= 250 or not 300 <= move <= 2000:
-            raise ValueError("Dock jog speed is 60-250, move speed 300-2000")
-        if eject is not None and not 300 <= eject <= 2000:
-            raise ValueError("Dock eject speed is 300-2000")
+        if not 60 <= jog <= 250 or not 300 <= move <= MAX_MOVE_SPEED:
+            raise ValueError(f"Dock jog speed is 60-250, move speed 300-{MAX_MOVE_SPEED}")
+        if eject is not None and not 300 <= eject <= MAX_MOVE_SPEED:
+            raise ValueError(f"Dock eject speed is 300-{MAX_MOVE_SPEED}")
         self._request(f"JOGSPD {jog}", 2.0)
         command = f"MOVESPD {move}" + (f" {eject}" if eject is not None else "")
         self._request(command, 2.0)
+        self._move_speed = move
 
     def set_sleep(self, seconds: int) -> None:
         self._request(f"SLEEP {max(0, min(3600, int(seconds)))}", 2.0)
@@ -532,15 +695,24 @@ class LentoDock:
         self._request(f"FIXFEED {'ON' if on else 'OFF'}", 2.0)
         if on and pitch_mm is not None:
             self._request(f"FIXFEED PITCH {pitch_mm:g}", 2.0)
+            self._pitch = pitch_mm
+        elif not on:
+            self._pitch = self.PITCH_MM.get(self._format, self._pitch)
 
-    def clear_window(self) -> None:
+    def clear_window(self, cancel=None) -> None:
         """Run the film tail out of the gate; leaves the roll on the Dock."""
-        self._request("WINCLEAR", 120.0)
-        time.sleep(0.3)
+        with self._moving(cancel):
+            self.drain_events("window_cleared")
+            self._request("WINCLEAR", 3.0)
+            event = self._wait_event(("window_cleared",), 120.0)
+            self._wait_ready()
+            if event.fields.get("result") != "OK":
+                raise RuntimeError("Dock reached its travel limit before clearing the window")
 
     def restore_window(self) -> None:
-        self._request("WINRESTORE", 120.0)
-        time.sleep(0.3)
+        with self._moving():
+            self._request("WINRESTORE", 120.0)
+            self._wait_ready()
 
     supports_sequence = True
 
@@ -548,6 +720,8 @@ class LentoDock:
         """Pop the next event of `kind`, leaving other queued events in order."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise RuntimeError("Dock capture stopped")
             with self._events_lock:
                 for event in self._events:
                     if event.kind == kind:
@@ -569,7 +743,7 @@ class LentoDock:
         self._request(f"CONTRGB {duty[0]} {duty[1]} {duty[2]}", 2.0)
         self._request("CONT 1 2000", 2.0)
         self._request("SHUTTER TETHER", 1.5)
-        self._request(f"TR {tr} {tr} {tr}", 2.0)
+        self._request(f"TRT {tr} {tr} {tr}", 2.0)
         self._request("EXPMODE SEQ", 2.0)
 
     def fire_sequence(self) -> None:
@@ -621,7 +795,7 @@ class LentoDock:
         cont = [max(0, min(1000, int(v) * 1000 // 255)) for v in (r, g, b)]
         command = f"REFLIGHT SET 0 0 0 0 0 {cont[0]} {cont[1]} {cont[2]}"
         with self._lock:
-            self._serial.write((command + "\r\n").encode("ascii"))
+            self._write((command + "\r\n").encode("ascii"))
             # Flash commit can take several seconds; the echo is best-effort.
             reply = self._wait_for(("OK", "ERR", "REFLIGHT"), 6.0)
         if reply.startswith("ERR"):
@@ -636,7 +810,7 @@ class LentoDock:
             if not self._frame_index:
                 try:
                     self._drain_input()
-                    self._serial.write(b"FILMIN\r\n")
+                    self._write(b"FILMIN\r\n")
                     if "film=YES" in self._wait_for(("FILMIN ",), 1.5):
                         self._frame_index = 1
                 except Exception:

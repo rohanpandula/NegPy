@@ -152,11 +152,31 @@ class LiveViewWindow(QDialog):
         # Exposure readouts of the preview frame.
         self.histogram_btn = tool_toggle("fa5s.chart-area", "", tr("Show the frame's R, G and B histogram under the image"))
         self.zebra_btn = tool_toggle("fa5s.grip-lines", "", tr("Hatch the clipped pixels in the Clipping Overlay colors"))
-        self.crop_btn = tool_toggle("fa5s.crop-alt", "", tr("Outline what Auto Crop would keep; the shaded rebate is discarded"))
-        bar.addWidget(self.histogram_btn)
-        bar.addWidget(self.zebra_btn)
-        bar.addWidget(self.crop_btn)
+        self.crop_btn = tool_toggle("fa5s.crop-alt", "", tr("Preview the automatic crop; updates as the film moves"))
         layout.addLayout(bar)
+
+        view_bar = QHBoxLayout()
+        self.rotate_btn = labeled_action("fa5s.redo", tr("Rotate"), tr("Rotate the preview 90° clockwise; captured files are unchanged"))
+        self.mirror_btn = labeled_action(
+            "fa5s.arrows-alt-h", tr("Mirror"), tr("Mirror the preview horizontally; captured files are unchanged")
+        )
+        self.mirror_btn.setCheckable(True)
+        self.reset_view_btn = labeled_action("fa5s.undo", tr("Reset view"), tr("Reset preview rotation and mirroring"))
+        for button in (self.rotate_btn, self.mirror_btn, self.reset_view_btn):
+            button.setAutoDefault(False)
+            view_bar.addWidget(button)
+        view_bar.addStretch()
+        self.peaking_btn = tool_toggle(
+            "",
+            tr("CV peaking"),
+            tr("Highlight strong edges in magenta. Camera peaking stays in the preview; turn it off on the camera for a clean comparison."),
+        )
+        self.peaking_btn.setAutoDefault(False)
+        view_bar.addWidget(self.peaking_btn)
+        view_bar.addWidget(self.histogram_btn)
+        view_bar.addWidget(self.zebra_btn)
+        view_bar.addWidget(self.crop_btn)
+        layout.addLayout(view_bar)
 
         self.image = RoiImageLabel()
         self.image.roi_mode = False  # clicks aim the magnifier here, not a calibration ROI
@@ -169,10 +189,19 @@ class LiveViewWindow(QDialog):
         self.histogram.setFixedHeight(2 * default_button_height())
         layout.addWidget(self.histogram)
         self._repo = repo
+        saved_turns = repo.get_global_setting("live_view_rotation", 0) if repo is not None else 0
+        self._view_turns = saved_turns % 4 if isinstance(saved_turns, int) else 0
+        saved_mirror = repo.get_global_setting("live_view_mirror", False) if repo is not None else False
+        self.mirror_btn.setChecked(saved_mirror is True)
+        self.image.set_view_transform(self._view_turns, self.mirror_btn.isChecked())
+        self.rotate_btn.clicked.connect(self._rotate_view)
+        self.mirror_btn.toggled.connect(self._apply_view_transform)
+        self.reset_view_btn.clicked.connect(self._reset_view)
         for btn, key in (
             (self.histogram_btn, "live_view_histogram"),
             (self.zebra_btn, "live_view_zebra"),
             (self.crop_btn, "live_view_crop_guide"),
+            (self.peaking_btn, "live_view_cv_peaking"),
         ):
             btn.setChecked(bool(repo.get_global_setting(key, False)) if repo is not None else False)
             btn.toggled.connect(lambda on, key=key: self._remember(key, on))
@@ -180,6 +209,7 @@ class LiveViewWindow(QDialog):
         self.histogram_btn.toggled.connect(self.histogram.setVisible)
         self.zebra_btn.toggled.connect(self._on_zebra_toggled)
         self.crop_btn.toggled.connect(lambda on: None if on else self.image.set_crop_guide(None))
+        self.peaking_btn.toggled.connect(lambda on: None if on else self.image.set_peaking(None))
 
         self.focus_label = hint_label("")
         self.focus_label.setToolTip(
@@ -269,9 +299,23 @@ class LiveViewWindow(QDialog):
             btn.installEventFilter(self)
         remember_dialog_geometry(self, repo, "live_view")
 
-    def _remember(self, key: str, on: bool) -> None:
+    def _remember(self, key: str, on: bool | int) -> None:
         if self._repo is not None:
             self._repo.save_global_setting(key, on)
+
+    def _apply_view_transform(self) -> None:
+        self.image.set_view_transform(self._view_turns, self.mirror_btn.isChecked())
+        self._remember("live_view_rotation", self._view_turns)
+        self._remember("live_view_mirror", self.mirror_btn.isChecked())
+
+    def _rotate_view(self) -> None:
+        self._view_turns = (self._view_turns + 1) % 4
+        self._apply_view_transform()
+
+    def _reset_view(self) -> None:
+        self._view_turns = 0
+        self.mirror_btn.setChecked(False)
+        self._apply_view_transform()
 
     def _on_zebra_toggled(self, on: bool) -> None:
         if not on:
@@ -326,6 +370,8 @@ class LiveViewWindow(QDialog):
         self.histogram.setVisible(available and self.histogram_btn.isChecked())
         self.histogram_btn.setEnabled(available)
         self.zebra_btn.setEnabled(available)
+        for button in (self.crop_btn, self.rotate_btn, self.mirror_btn, self.reset_view_btn, self.peaking_btn):
+            button.setEnabled(available)
         self.no_preview.setVisible(not available)
         if not available:
             self.no_preview.setText(

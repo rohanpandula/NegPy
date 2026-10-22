@@ -889,6 +889,7 @@ class DesktopSessionManager(QObject):
 
         # Set by carried_crop_kept: a save inside keeps the carried crop as it was.
         self._keep_carried_crop = False
+        self._keep_carried_corrections = False
         migrate_legacy(self.repo)
         migrate_legacy_export_destination(self.repo)
         migrate_auto_crop_sticky_row(self.repo)
@@ -1290,11 +1291,16 @@ class DesktopSessionManager(QObject):
                     snapshot[key] = stored[key]
                 else:
                     snapshot.pop(key, None)
+        kept = []
         if has_manual_crop(config.geometry) or self._keep_carried_crop:
+            kept.extend(("crop_from_auto", "crop_rect", "crop_detect_key"))
+        if self._keep_carried_corrections:
+            kept.extend(("wb_cyan", "wb_magenta", "wb_yellow", "density"))
+        if kept:
             # A hand-drawn crop, or a reset of one, is one frame's placement: the carried crop stays as it was, whole.
             stored = self.repo.get_global_setting(STICKY_CONFIG_KEY)
             stored = stored if isinstance(stored, dict) else {}
-            for key in ("crop_from_auto", "crop_rect", "crop_detect_key"):
+            for key in kept:
                 if key in stored:
                     snapshot[key] = stored[key]
                 else:
@@ -1309,6 +1315,16 @@ class DesktopSessionManager(QObject):
                 BRUSH_SIZE_KEY: int(config.retouch.manual_dust_size),
             }
         )
+
+    @contextmanager
+    def carried_corrections_kept(self) -> Iterator[None]:
+        """Lab edits belong to one frame unless explicitly copied to the roll."""
+        before = self._keep_carried_corrections
+        self._keep_carried_corrections = True
+        try:
+            yield
+        finally:
+            self._keep_carried_corrections = before
 
     @staticmethod
     def _asset_defaults(config: WorkspaceConfig, asset: dict) -> WorkspaceConfig:

@@ -272,3 +272,23 @@ def test_an_infrared_exposure_rides_beside_the_triplet(tmp_path):
     controller.request_asset_discovery.assert_called_once_with(paths, restore_triplets={paths[0]: [paths[1], paths[2]]})
     assert controller._pending_scanned_file == paths[0]
     assert os.path.normcase(os.path.abspath(paths[0])) in controller._pending_capture_imports
+
+
+def test_dock_stop_bypasses_the_worker_command_queue():
+    controller = MagicMock()
+    AppController.capture_transport(controller, "stop", "/dev/fake")
+    controller.capture_worker.cancel.assert_called_once_with()
+    controller.capture_worker.arm.assert_not_called()
+    controller.capture_transport_requested.emit.assert_not_called()
+
+
+def test_dock_capture_arms_its_own_35mm_crop_after_import():
+    c = _run(["r.ARW", "g.ARW", "b.ARW"], crop_ratio="3:2")
+    c.state.config = replace(
+        c.state.config,
+        geometry=replace(c.state.config.geometry, autocrop_ratio="4:3", crop_rect=(0.1, 0.1, 0.9, 0.9)),
+    )
+    _hydrate_and_load(c, "r.ARW", ProcessMode.C41)
+    assert c.state.config.geometry.autocrop_ratio == "3:2"
+    assert c.state.config.geometry.crop_from_auto
+    assert c.state.config.geometry.crop_rect is None

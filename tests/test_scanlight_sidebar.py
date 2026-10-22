@@ -99,6 +99,34 @@ def test_normal_mode_capture_request_is_single_no_triplet(tmp_path):
     assert not req.rgb_mode and not req.white_mode  # one plain white-light frame, not the RGB triplet
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_scan_request_respects_autoalign_toggle(tmp_path, enabled):
+    w = _sidebar()
+    w.output.folder_edit.setText(str(tmp_path))
+    w.autoalign_btn.setChecked(enabled)
+
+    w._start_capture(retake=False)
+
+    assert w.controller.start_capture.call_args.args[0].autoalign is enabled
+
+
+def test_scan_queues_preview_stop_before_capture_without_sleeping(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import call
+    from negpy.desktop.view.sidebar import scanlight
+
+    w = _sidebar()
+    w.output.folder_edit.setText(str(tmp_path))
+    w.controller.reset_mock()
+    sleep = MagicMock()
+    monkeypatch.setattr(scanlight, "time", SimpleNamespace(sleep=sleep), raising=False)
+
+    w._start_capture(retake=False)
+
+    sleep.assert_not_called()
+    w.controller.assert_has_calls([call.stop_live_view(), call.start_capture(ANY)])
+
+
 def test_update_settings_from_ui_reads_every_widget():
     w = _sidebar()
     w.r_slider.setValue(123)
@@ -2671,11 +2699,19 @@ def test_a_missed_poll_keeps_the_white_presets_offered():
 
 def test_fine_nudge_buttons_follow_on_screen_direction():
     w = _sidebar()
+    w._dock_model = "035"
+    w._light_verified = True
+    w._dock_state = {"busy": "0"}
+    w._dock_settings = {"format": "FULL", "move": 600}
+    w._apply_gating()
     buttons = {b.text(): b for b in w.findChildren(QPushButton) if b.text().endswith(" mm")}
     buttons["+1 mm"].click()
     w.controller.capture_transport.assert_called_with("nudge 1.0", ANY)
+    w._on_transport_done("nudge 1.0")
     buttons["-0.1 mm"].click()
     w.controller.capture_transport.assert_called_with("nudge -0.1", ANY)
+
+
 def test_the_light_toggle_turns_the_framing_light_on_and_shows_the_echo():
     w = _sidebar()
     w.controller.set_scanlight_color.reset_mock()
@@ -2749,3 +2785,140 @@ def test_a_scan_that_ends_dark_shows_the_light_off():
     w._on_light_set(25, 12, 11, 0)
     _finish_scan(w)
     assert not w.light_btn.isChecked()
+
+
+def _connected_dock(w, model="120"):
+    w._dock_model = model
+    w._light_verified = True
+    w._dock_state = {"busy": "0", "film": "YES"}
+    w._dock_settings = {"format": "6X7" if model == "120" else "FULL", "move": 600}
+    w._refresh_dock_status()
+    w._apply_gating()
+
+
+def test_dock_controls_hide_for_scanlight_and_limit_formats_for_each_model():
+    w = _sidebar()
+    assert w.dock_panel.isHidden()
+    _connected_dock(w)
+    assert not w.dock_panel.isHidden()
+    assert w.format_combo.findText("FULL") == -1
+    assert w.format_combo.currentText() == "6X7"
+    _connected_dock(w, "035")
+    assert w.format_combo.findText("6X7") == -1
+    assert w.format_combo.currentText() == "FULL"
+
+
+def test_dock_controls_lock_during_capture_but_stop_stays_available():
+    w = _sidebar()
+    _connected_dock(w)
+    w.set_scanning(True)
+    assert w.stop_btn.isEnabled()
+    assert not w.insert_btn.isEnabled()
+    assert not w.nudge_buttons[0].isEnabled()
+    assert not w.dock_admin_btn.isEnabled()
+
+
+def test_stop_discards_pending_autoroll_and_ignores_late_scan_signal():
+    w = _sidebar()
+    _connected_dock(w)
+    w.autoroll_btn.setChecked(True)
+    w._autoroll_pending = True
+    w._autoroll_timer.start(500)
+    w._on_transport("stop")
+    assert not w._autoroll_pending
+    assert not w._autoroll_timer.isActive()
+    w._on_dock_scan()
+    w._autoroll_next()
+    w.controller.start_capture.assert_not_called()
+    w.controller.capture_transport.assert_called_with("stop", ANY)
+
+
+def test_lost_dock_state_blocks_capture_and_exposes_recovery():
+    w = _sidebar()
+    _connected_dock(w)
+    w._on_dock_event("state_lost", {})
+    assert not w.dock_reconnect_btn.isHidden()
+    assert not w.next_btn.isEnabled()
+    assert "reconnect the Dock" in w._missing_requirements()
+    w._start_capture(False)
+    w.controller.start_capture.assert_not_called()
+
+
+def test_missing_settings_has_a_visible_recovery_action():
+    w = _sidebar()
+    _connected_dock(w)
+    w._dock_settings = {}
+    w._refresh_dock_status()
+    w._apply_gating()
+    assert w.format_combo.currentIndex() == -1
+    assert not w.dock_reconnect_btn.isHidden()
+    assert not w.next_btn.isEnabled()
+
+
+def test_cancelled_dock_capture_does_not_relight_after_service_darkens_panel():
+    w = _sidebar()
+    _connected_dock(w)
+    w._settings = replace(w._settings, keep_light_on=True)
+    w.controller.set_scanlight_color.reset_mock()
+    w._on_cancelled()
+    w.controller.set_scanlight_color.assert_not_called()
+
+
+def test_live_view_orientation_controls_persist_and_reset_without_changing_camera():
+    from negpy.desktop.view.sidebar.live_view_window import LiveViewWindow
+
+    repo = MagicMock()
+    repo.get_global_setting.side_effect = lambda key, default=None: {"live_view_rotation": 1, "live_view_mirror": True}.get(key, default)
+    window = LiveViewWindow(repo=repo)
+    assert window.image._view_turns == 1 and window.image._view_mirror
+    assert not window.peaking_btn.isChecked()
+    window.rotate_btn.click()
+    assert window.image._view_turns == 2
+    repo.save_global_setting.assert_any_call("live_view_rotation", 2)
+    window.reset_view_btn.click()
+    assert window.image._view_turns == 0 and not window.image._view_mirror
+
+
+def test_dock_move_discards_old_crop_and_refreshes_from_the_next_preview(tmp_path, monkeypatch):
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QPixmap
+    import negpy.desktop.view.sidebar.scanlight as module
+
+    w = _sidebar()
+    w._dock_model = "035"
+    w.lv_window.crop_btn.setChecked(True)
+    w.lv_image.set_crop_guide(QRectF(0.1, 0.1, 0.8, 0.8))
+    w._on_dock_event("transport_busy", {})
+    assert w.lv_image._crop_guide is None
+    pm = QPixmap(100, 100)
+    pm.fill()
+    path = str(tmp_path / "preview.png")
+    pm.save(path)
+    w._lv_jpeg_path = path
+    monkeypatch.setattr(w, "_update_exposure_readouts", lambda _: None)
+    from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+
+    w.controller.state.config = DEFAULT_WORKSPACE_CONFIG
+    detector = MagicMock(return_value=(64, 256, 32, 288))  # geometry ROI is y1, y2, x1, x2
+    monkeypatch.setattr(module, "get_autocrop_coords", detector)
+    w._refresh_live_view()
+    detector.assert_not_called()
+    w._on_dock_event("transport_idle", {})
+    w._lv_last_mtime = 0
+    w._refresh_live_view()
+    assert w.lv_image._crop_guide == QRectF(0.1, 0.2, 0.8, 0.6)
+    assert not w._crop_guide_dirty
+    w._magnifier_on = True
+    w._lv_last_mtime = 0
+    w._refresh_live_view()
+    assert w.lv_image._crop_guide is None
+
+
+def test_dock_capture_ratio_defaults_to_35mm_and_follows_half_frame():
+    w = _sidebar()
+    w._dock_model = "035"
+    assert w._capture_crop_ratio() == "3:2"
+    w._dock_settings = {"format": "HALF"}
+    assert w._capture_crop_ratio() == "4:3"
+    w._dock_model = "120"
+    assert w._capture_crop_ratio() == ""

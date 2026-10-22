@@ -1932,6 +1932,22 @@ class TestCarriedAutoCrop(unittest.TestCase):
         self.assertTrue(self.store["sticky_config"]["crop_from_auto"])
         self.assertTrue(self._fresh().geometry.crop_from_auto)
 
+    def test_lab_corrections_save_to_the_frame_without_carrying_to_the_next(self):
+        config = self.session.state.config
+        self.session.update_config(config, persist=True, render=False)
+        carried = dict(self.store["sticky_config"])
+        self.session.state.current_file_hash = "frame-one"
+        corrected = replace(config, exposure=replace(config.exposure, wb_cyan=0.2, wb_magenta=0.1, wb_yellow=-0.1, density=1.2))
+        with self.session.carried_corrections_kept():
+            self.session.update_config(corrected, persist=True, render=False)
+            # A later save during rendering must preserve the same separation.
+            self.session.update_config(corrected, persist=True, render=False)
+        for field in ("wb_cyan", "wb_magenta", "wb_yellow", "density"):
+            self.assertEqual(self.store["sticky_config"].get(field), carried.get(field))
+        self.assertEqual(self.session.state.config.exposure.wb_cyan, 0.2)
+        self.mock_repo.save_file_settings.assert_called()
+        self.assertFalse(self.session._keep_carried_corrections)
+
     def test_with_the_crop_row_ticked_a_hand_drawn_crop_does_not_carry(self):
         """The carried rect and Auto flag stay a pair: a fresh frame gets the last auto setup, not a hand-drawn rect marked auto."""
         self.store["sticky_rows"] = ["geometry.crop_from_auto", "geometry.crop_rect"]

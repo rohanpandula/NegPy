@@ -5,11 +5,26 @@ from __future__ import annotations
 from typing import Optional
 
 import numpy as np
+import cv2
 
 #: Mean level (0..255) below which a frame carries no usable contrast: the light is off.
 MIN_MEAN_LEVEL = 4.0
 #: Weight of the newest frame in the running reading.
 SMOOTHING = 0.3
+
+
+def focus_peaking(gray: np.ndarray) -> np.ndarray:
+    """Strong local edges for a preview overlay, not a guarantee of critical focus."""
+    image = np.asarray(gray, dtype=np.float32)
+    mask = np.zeros(image.shape, dtype=bool)
+    if image.ndim != 2 or min(image.shape) < 3 or float(image.mean()) < MIN_MEAN_LEVEL:
+        return mask
+    smooth = cv2.GaussianBlur(image, (3, 3), 0.7)
+    dx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3) / 4
+    dy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3) / 4
+    # Suppress low-contrast grain/noise without normalising every blurry frame to a peak.
+    noise = float(np.median(np.abs(image - smooth))) * 1.4826
+    return cv2.magnitude(dx, dy) > max(24.0, 4 * noise)
 
 
 def sharpness(gray: np.ndarray) -> float:
