@@ -248,6 +248,7 @@ class BatchAutoCropResult:
     calibrated: bool
     # Tilt and Swing Square Before Crop set before detection; None leaves the frame's own.
     keystone: Optional[tuple[float, float]] = None
+    uncertain: bool = False
 
 
 @dataclass(frozen=True)
@@ -1826,6 +1827,7 @@ class BatchAutoCropWorker(QObject):
                         confidence=crop.confidence,
                         calibrated=crop.calibrated,
                         keystone=keystone_by_key.get(crop.key),
+                        uncertain=crop.uncertain,
                     )
                 )
             self._emit_finished_unless_cancelled(generation, results)

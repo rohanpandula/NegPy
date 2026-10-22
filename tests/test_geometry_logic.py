@@ -1789,9 +1789,11 @@ def test_surrounding_ratio_preserves_picture_even_near_source_edge(roi, shape):
 
 
 def test_image_autocrop_adds_margin_before_fitting_ratio(monkeypatch):
+    from types import SimpleNamespace
+
     from negpy.features.geometry import logic
 
-    monkeypatch.setattr(logic, "_detect_film_bounds", lambda image: (10, 470, 10, 710))
+    monkeypatch.setattr(logic, "detect_film_bounds_with_confidence", lambda image: SimpleNamespace(roi=(10, 470, 10, 710), confidence=1.0))
     monkeypatch.setattr(logic, "_trim_opaque_border", lambda lum, roi: roi)
     monkeypatch.setattr(logic, "_refine_roi_to_image", lambda image, roi: ((90, 390, 135, 585), None, None))
     image = np.full((480, 720, 3), 0.5, np.float32)

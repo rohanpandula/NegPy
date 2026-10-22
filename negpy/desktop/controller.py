@@ -169,12 +169,14 @@ from negpy.features.finish.models import FinishConfig
 from negpy.features.geometry.logic import (
     apply_fine_rotation,
     autocrop_detection_key,
+    crop_donor,
     detect_closest_aspect_ratio,
     enforce_roi_aspect_ratio,
     has_manual_crop,
     solve_keystone_from_edges,
 )
 from negpy.features.geometry.models import (
+    CROP_UNFLAGGED,
     FINE_ROTATION_LIMIT,
     AutocropMode,
     crops_frame,
@@ -4094,6 +4096,7 @@ class AppController(QObject):
                 max(ny1, ny2),
             ),
             crop_from_auto=False,
+            **CROP_UNFLAGGED,
         )
         # Defer the bounds recompute to crop-tool close. Clearing here re-normalizes on
         # every drag step.
@@ -4480,6 +4483,8 @@ class AppController(QObject):
                         crop_rect=tuple(float(value) for value in rect),
                         crop_from_auto=True,
                         crop_detect_key=autocrop_detection_key(new_geometry),
+                        crop_uncertain=result.uncertain,
+                        crop_source_frame=None,
                     )
                     new_process = replace(latest.process, **invalidate_local_bounds(latest.process))
                     updated = replace(latest, geometry=new_geometry, process=new_process)
@@ -5813,7 +5818,19 @@ class AppController(QObject):
         through its detection key."""
         if self.refuse_crop_edit():
             return
+        offset = self.state.config.geometry.autocrop_offset
+        if changes.get("autocrop_offset", offset) != offset:
+            changes.update(CROP_UNFLAGGED)  # no re-detect follows an offset, so nothing else clears the flag
         self._edit_card("autocrop", "geometry", persist, readback_metrics, changes)
+
+    def crop_looks_right(self) -> None:
+        """Looks Right: the user checked the flagged crop. The pixels stay as they are, so no render."""
+        before = self.state.config
+        if not before.geometry.crop_uncertain or self.refuse_crop_edit():
+            return
+        self.session.update_config(replace(before, geometry=replace(before.geometry, **CROP_UNFLAGGED)), persist=True, render=False)
+        self._carry_render_identity(before)
+        self.config_updated.emit()
 
     def _edit_card(self, card_key: str, section_name: str, persist: bool, readback_metrics: bool, changes: dict) -> None:
         """A card edit on the active frame. Preview ticks (persist=False) keep the cached
@@ -8888,12 +8905,13 @@ class AppController(QObject):
 
         No render is requested: the rect is what was just painted. The key guards the gap
         between the render starting and this landing, so a ratio change mid-flight drops
-        the result, which a queued render then re-detects.
+        the result, which a queued render then re-detects. A weak rect is flagged, or replaced
+        by the rect of a confident frame in the capture roll. The replacement was not painted, so it renders.
         """
         resolved = metrics.get("autocrop_resolved")
         if resolved is None:
             return
-        rect, key, skew, squared = resolved
+        rect, key, skew, squared, weak = resolved
         if rect is None and not squared:
             return
         geom = self.state.config.geometry
@@ -8909,16 +8927,39 @@ class AppController(QObject):
         # The key was taken on the squared geometry, so it is checked against that.
         if autocrop_detection_key(geom) != key:
             return
+        donor = None
         if rect is not None:
-            geom = replace(geom, crop_rect=tuple(float(v) for v in rect), crop_detect_key=key)
+            donor = self._crop_donor() if weak else None
+            if donor is not None:
+                rect = donor.geometry.crop_rect
+            source = donor.metadata.capture_frame if donor is not None else None
+            geom = replace(
+                geom, crop_rect=tuple(float(v) for v in rect), crop_detect_key=key, crop_uncertain=weak, crop_source_frame=source
+            )
         if geom == self.state.config.geometry:
             return
         new_geo = geom
         # record_history=False: tail of the Auto press, not a second edit to undo past.
         before = self.state.config
         self.session.update_config(replace(self.state.config, geometry=new_geo), persist=True, render=False, record_history=False)
-        self._carry_render_identity(before)
+        if donor is None:
+            self._carry_render_identity(before)
+        else:
+            QTimer.singleShot(0, lambda file_hash=self.state.current_file_hash: self._render_borrowed_crop(file_hash))
         self.config_updated.emit()
+
+    def _crop_donor(self) -> Optional[WorkspaceConfig]:
+        """The confident frame of this frame's capture roll whose crop a weak one borrows (crop_donor)."""
+        if not self.state.config.metadata.capture_roll:
+            return None
+        others = [a["hash"] for a in self.state.uploaded_files if a.get("hash") != self.state.current_file_hash]
+        return crop_donor(self.state.config, self.session.repo.load_file_settings_many(others).values())
+
+    def _render_borrowed_crop(self, file_hash: Optional[str]) -> None:
+        """Render a borrowed rect. Runs after the render that stored it, whose thumbnail pass took the loose crop."""
+        if file_hash == self.state.current_file_hash:
+            self._thumb_config = None
+            self.request_render()
 
     def _freeze_resolved_meter(self, metrics: Dict[str, Any]) -> None:
         """Store the meter rect this render resolved, so nothing detects it a second time. The render
