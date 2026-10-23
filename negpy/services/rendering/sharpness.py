@@ -82,12 +82,13 @@ def sharpness_score(buffer: np.ndarray, crop_rect: Optional[tuple[float, float, 
     return float(np.median(e1[detailed] / e2[detailed])) if detailed.any() else math.nan
 
 
-def soft_frames(scores_by_frame: Mapping[Hashable, Optional[float]]) -> set[Hashable]:
-    """The frames of one roll that are clearly softer than the rest: those scoring under SOFT_RATIO of the roll's median,
-    once MIN_ROLL_FRAMES frames have a score. A frame with no score, or NaN for nothing to judge, is neither counted nor
-    flagged, and fewer than MIN_ROLL_FRAMES scores flag nothing: the roll has not said yet what sharp is."""
+def soft_frames(scores_by_frame: Mapping[Hashable, Optional[float]], ratio: float = SOFT_RATIO) -> set[Hashable]:
+    """The frames of one roll that are clearly softer than the rest: those scoring under *ratio* (SOFT_RATIO unless the
+    roll sets its own) of the roll's median, once MIN_ROLL_FRAMES frames have a score. A frame with no score, or NaN for
+    nothing to judge, is neither counted nor flagged, and fewer than MIN_ROLL_FRAMES scores flag nothing: the roll has
+    not said yet what sharp is."""
     scores = {frame: s for frame, s in scores_by_frame.items() if s is not None and math.isfinite(s)}
     if len(scores) < MIN_ROLL_FRAMES:
         return set()
     median = statistics.median(scores.values())
-    return {frame for frame, s in scores.items() if s < SOFT_RATIO * median}
+    return {frame for frame, s in scores.items() if s < ratio * median}

@@ -84,7 +84,7 @@ def _unpack(value: Any, arrays: list[np.ndarray]) -> Any:
     raise ValueError(f"unknown tag {tag}")
 
 
-def _deflate(array: np.ndarray) -> tuple[dict, bytes]:
+def _deflate(array: np.ndarray) -> tuple[dict, bytes | bytearray]:
     """One plane as float16 where it was float32, byte-shuffled and zstd compressed; its spec says how to undo that."""
     stored = array
     if array.dtype == np.float32:
