@@ -13,6 +13,35 @@ Upstream release history remains in [CHANGELOG.md](CHANGELOG.md).
   short strip: a roll-end or no-film reading below the count is logged and the
   next frame is attempted; a second no-film reading at the next capture ends the
   roll; after the last expected frame the roll ends without a border search (issue #2).
+- New scans start turned and mirrored like the live view. Rotate and Mirror used
+  to change only the preview; each capture now arrives with the same rotation and
+  mirror, so Auto Crop finds the frame on the turned picture.
+- Auto Align no longer overshoots on a misread preview. It skips the first preview
+  after a move, keeps the response it measured on earlier frames when a new probe
+  disagrees, and Auto Roll stops with "Frame N could not be centered" instead of
+  scanning a frame off-center.
+- Auto Roll learns the strip's real frame spacing. Once three gaps between frames
+  Align centered agree within 0.25 mm, each advance moves by their median instead
+  of the format's pitch. Gaps more than 1 mm off are left out as likely misreads,
+  and learning starts over at Insert, Eject, roll end, a reconnect or a pitch
+  change. On a real roll the spacing was 37.5 mm, not 38; replayed, Align's median
+  correction falls from about 0.45 mm to 0.17 mm.
+- The Dock row tells a strip resting in the slot from a loaded one. When film sits
+  on the entrance sensor but was never taken in, the row says to pull the strip out,
+  press Insert, then feed it in, instead of "Dock ready".
+- Auto Crop marks crops it is unsure of: an amber mark on the thumbnail and a hint
+  in the Crop section, cleared with Looks Right. Until a capture roll has four
+  agreeing frames, a weak crop borrows the nearest confident frame's crop.
+- Auto Crop treats a capture roll as one roll. Once four frames agree, a crop of
+  the wrong size takes the roll's size and keeps its own position when that is
+  close; a weak or edgeless frame is placed by the roll. The amber mark now goes
+  only on frames whose position came from the roll. Crop All Frames does the same,
+  places frames it used to skip, and lets crops you drew set the roll's size. On a
+  real 78-frame roll it gave 23 frames the roll's size, including every crop that
+  had been visibly wrong, and marked 8 for review. Frames in a setup with fewer
+  than four frames, such as after a rotation change mid-roll, are left as they are.
+- Checks: full suite 10,018 passed; Ruff and the translation check clean; Crop All
+  Frames replayed offline on a real roll's files.
 
 ## 0.65.0+dock.1 — 2026-10-22
 
