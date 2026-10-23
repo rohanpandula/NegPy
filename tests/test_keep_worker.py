@@ -236,7 +236,7 @@ def test_a_jpeg_that_does_not_read_back_is_a_failure_and_leaves_the_exposures(tm
 
 
 def test_a_tiff_that_fails_takes_the_jpeg_with_it(tmp_path, monkeypatch):
-    import negpy.desktop.workers.frame_merge as module
+    import negpy.services.export.frame_merge as module  # where convert_scanned_frame looks it up
 
     monkeypatch.setattr(module, "write_merged_frame", MagicMock(side_effect=OSError("disk full")))
     results, aborted = _run(_worker(exporter=_Exporter(tmp_path)), _task(tmp_path, jpeg=True))
@@ -264,7 +264,7 @@ def test_exposures_rewritten_during_the_merge_fail_the_frame(tmp_path):
 
 
 def test_a_finished_frame_carries_the_stamps_of_its_exposures(tmp_path):
-    from negpy.desktop.workers.frame_merge import source_stamps
+    from negpy.services.export.scan_keep import source_stamps
 
     task = _task(tmp_path)
     results, _aborted = _run(_worker(), task)
@@ -405,3 +405,94 @@ def test_the_new_module_is_imported_inside_the_functions_that_use_it():
             ):
                 offenders.append(str(path))
     assert offenders == []
+
+
+# --- the Qt-free conversion -------------------------------------------------------------------------------------------
+
+
+class _FrameDecoder:
+    """Stands in for ImageProcessor: hands back one decoded frame."""
+
+    def __init__(self, shape=(1000, 1500, 3)):
+        self.frame = np.full(shape, 0.25, dtype=np.float32)
+
+    def _load_source_f32(self, path, params, **_kw):
+        return self.frame, None, "sRGB"
+
+
+def _convert(folder, *, export_jpeg=None, tiff=True, megapixels=0, should_cancel=lambda: False):
+    from negpy.services.export.scan_keep import convert_scanned_frame
+
+    task = _task(folder, megapixels=megapixels, tiff=tiff)
+    return task, convert_scanned_frame(
+        task.asset,
+        task.params,
+        kind=task.kind,
+        processor=_FrameDecoder(),
+        export_jpeg=export_jpeg,
+        tiff_path=task.out_path,
+        compression=task.compression,
+        megapixels=megapixels,
+        should_cancel=should_cancel,
+    )
+
+
+def test_convert_writes_the_jpeg_then_the_tiff_and_returns_what_it_verified(tmp_path, monkeypatch):
+    import negpy.services.export.frame_merge as merge
+    from negpy.services.export.scan_keep import source_stamps
+
+    order, real_write = [], merge.write_merged_frame
+    monkeypatch.setattr(merge, "write_merged_frame", lambda *a, **kw: (order.append("tiff"), real_write(*a, **kw))[1])
+    exporter = _Exporter(tmp_path, on_export=lambda: order.append("jpeg"))
+
+    task, done = _convert(tmp_path, export_jpeg=lambda width, height: exporter.export_one(None), megapixels=1)
+
+    assert order == ["jpeg", "tiff"]  # the TIFF last: Hot Folder loads a TIFF it finds
+    assert os.path.exists(done.jpeg_path) and os.path.exists(done.tiff_path) and done.tiff_hash
+    assert done.pixels == 1000 * 1500  # counted before the shrink
+    shrunk = tifffile.imread(done.tiff_path).shape
+    assert shrunk[0] * shrunk[1] == pytest.approx(1_000_000, rel=0.005)  # 1 MP asked
+    assert done.stamps == source_stamps([task.asset["path"], task.asset["green_path"], task.asset["blue_path"]])
+
+
+def test_convert_raises_with_nothing_left_for_a_jpeg_that_does_not_read_back(tmp_path):
+    from negpy.services.export.scan_keep import ConvertError
+
+    exporter = _Exporter(tmp_path, unreadable=True)
+    with pytest.raises(ConvertError, match="did not read back") as failed:
+        _convert(tmp_path, export_jpeg=lambda width, height: exporter.export_one(None))
+    assert failed.value.pixels == 1000 * 1500
+    assert _only_the_exposures(tmp_path)
+
+
+def test_convert_raises_with_nothing_left_when_an_exposure_changes_meanwhile(tmp_path):
+    from negpy.services.export.scan_keep import ConvertError
+
+    red = tmp_path / "Roll001_Frame001_R.ARW"
+    exporter = _Exporter(tmp_path, on_export=lambda: red.write_bytes(b"retaken"))
+    with pytest.raises(ConvertError, match="changed while merging"):
+        _convert(tmp_path, export_jpeg=lambda width, height: exporter.export_one(None))
+    assert sorted(os.listdir(tmp_path)) == sorted(f"Roll001_Frame001_{c}.ARW" for c in "RGB")
+
+
+def test_convert_stops_before_writing_once_cancelled(tmp_path):
+    from negpy.services.export.frame_merge import MergeCancelled
+
+    with pytest.raises(MergeCancelled):
+        _convert(tmp_path, should_cancel=lambda: True)
+    assert _only_the_exposures(tmp_path)
+
+
+def test_the_conversion_module_imports_no_qt():
+    """A headless engine calls convert_scanned_frame, so scan_keep may not pull in Qt or the desktop layer."""
+    import ast
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / "negpy" / "services" / "export" / "scan_keep.py"
+    names = set()
+    for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module)
+        elif isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+    assert not [n for n in names if n.startswith(("PyQt", "negpy.desktop"))]

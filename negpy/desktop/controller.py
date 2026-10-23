@@ -73,7 +73,7 @@ from negpy.desktop.workers.library import LibrarySearchTask, LibrarySearchWorker
 from negpy.desktop.workers.hdr import HdrTask, HdrWorker
 from negpy.desktop.workers.stitch import StitchTask, StitchWorker
 from negpy.desktop.workers.chart_fit import ChartSource
-from negpy.desktop.workers.frame_merge import FrameMergeTask, FrameMergeWorker, source_stamps
+from negpy.desktop.workers.frame_merge import FrameMergeTask, FrameMergeWorker
 from negpy.features.hdr.models import ANCHOR_EV_UNSET, hdr_frame_paths, hdr_hash, hdr_name
 from negpy.features.process.capture_color import apply_camera_matrix, camera_to_working_matrix, lightbox_level, wb_only_cam_xyz
 from negpy.features.process.logic import (
@@ -6600,6 +6600,8 @@ class AppController(QObject):
     def _exposures_unchanged(self, r: Any) -> bool:
         """False, with the outputs removed, for a frame whose exposures a Retake rewrote while it waited to be swapped in:
         the new files must not go to the Trash in place of the old."""
+        from negpy.services.export.scan_keep import source_stamps
+
         try:
             if source_stamps([r.asset["path"], *part_files(r.asset, "rgb")]) == r.stamps:
                 return True

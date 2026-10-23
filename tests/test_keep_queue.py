@@ -12,7 +12,8 @@ import negpy.desktop.controller as controller_module
 from negpy.desktop.controller import AppController
 from negpy.desktop.session import AppState, DesktopSessionManager
 from negpy.desktop.workers.capture_worker import CaptureRequest
-from negpy.desktop.workers.frame_merge import FrameMergeResult, source_stamps
+from negpy.desktop.workers.frame_merge import FrameMergeResult
+from negpy.services.export.scan_keep import source_stamps
 from negpy.domain.models import ExportFormat, WorkspaceConfig
 from negpy.features.geometry.logic import autocrop_detection_key, crop_donor, roll_crop_for
 from negpy.features.process.models import ProcessMode

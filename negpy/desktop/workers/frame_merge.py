@@ -1,16 +1,15 @@
 import gc
+from functools import partial
 import os
 import threading
 from dataclasses import dataclass, replace
 from typing import List, Optional
 
-import numpy as np
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from negpy.desktop.workers.export import ExportTask, ExportWorker
 from negpy.domain.models import ExportFormat, ExportResolutionMode, TiffCompression, WorkspaceConfig
-from negpy.kernel.image.logic import calculate_file_hash
-from negpy.services.export.frame_merge import MergeCancelled, decode_params, part_files, write_merged_frame
+from negpy.services.export.frame_merge import MergeCancelled
 from negpy.services.rendering.image_processor import ImageProcessor
 
 
@@ -38,44 +37,6 @@ class FrameMergeResult:
     jpeg_path: str = ""
     pixels: int = 0  # the decoded frame's pixel count, before any shrinking
     stamps: tuple = ()  # source_stamps of the exposures when the merge began
-
-
-def source_stamps(paths: List[str]) -> tuple:
-    """Size and modification time of each file: a Retake that rewrites an exposure changes them."""
-    return tuple((st.st_size, st.st_mtime_ns) for st in map(os.stat, paths))
-
-
-def _shrunk(f32: np.ndarray, megapixels: int) -> np.ndarray:
-    """*f32* at *megapixels*; the buffer itself when it is not larger."""
-    from negpy.services.export.scan_keep import shrunk_long_edge
-    from negpy.services.rendering.image_processor import _downsample_to_long_edge
-
-    edge = shrunk_long_edge(megapixels, f32.shape[1], f32.shape[0])
-    return f32 if edge is None else _downsample_to_long_edge(f32, edge)
-
-
-def _reads_back(path: str) -> bool:
-    """The JPEG is on disk and decodes. JPEG only trashes the RAW files on the strength of it, so an export
-    that reported no error is still checked."""
-    try:
-        if not path or os.path.getsize(path) == 0:
-            return False
-        from PIL import Image
-
-        with Image.open(path) as image:
-            image.verify()
-        return True
-    except Exception:  # noqa: BLE001 — any failure to read it back means the RAW files stay
-        return False
-
-
-def _discard(paths: List[str]) -> None:
-    """Remove outputs this task wrote, so a frame that fails leaves nothing but its exposures."""
-    for path in paths:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
 
 
 class FrameMergeWorker(QObject):
@@ -126,52 +87,34 @@ class FrameMergeWorker(QObject):
             self.finished.emit(results, aborted)
 
     def _process(self, task: FrameMergeTask) -> FrameMergeResult:
-        """The task's outputs, or an error result with none of them left."""
-        written: List[str] = []
-        pixels = 0
+        """The task's outputs, or an error result with none of them left. The work is scan_keep.convert_scanned_frame,
+        which a headless engine calls too; this wraps it for the Qt thread."""
+        from negpy.services.export.scan_keep import ConvertError, convert_scanned_frame
+
+        export_jpeg = None if task.jpeg is None else partial(self._export_jpeg, task.jpeg, task.megapixels)
         try:
-            sources = [task.asset["path"], *part_files(task.asset, task.kind)]
-            stamps = source_stamps(sources)
-            # _load_source_f32, not _decode_oriented_f32: only it assembles a stitch.
-            params = decode_params(task.params, task.kind)
-            f32, _ir, _cs = self._processor._load_source_f32(task.asset["path"], params)
-            height, width = f32.shape[:2]
-            pixels = width * height
-            # The decode cannot stop, so an Abort during it is honored here, before any write.
-            if self._cancel.is_set():
-                raise MergeCancelled(os.path.basename(task.out_path))
-            jpeg_path = ""
-            if task.jpeg is not None:
-                jpeg_path, error = self._export_jpeg(task.jpeg, task.megapixels, width, height)
-                if error:
-                    raise OSError(error)
-                written.append(jpeg_path)
-            # Last: Hot Folder loads a TIFF it finds in the roll folder as a frame, so the TIFF appears as late as it can.
-            if task.out_path:
-                if self._cancel.is_set():
-                    raise MergeCancelled(os.path.basename(task.out_path))
-                tiff = _shrunk(f32, task.megapixels)
-                write_merged_frame(tiff, task.asset["path"], task.out_path, params, task.compression, self._cancel.is_set)
-                written.append(task.out_path)
-                del tiff
-            del f32
-            # A Retake that rewrites the exposures mid-merge would have its new files trashed in place of the old.
-            if source_stamps(sources) != stamps:
-                raise OSError(f"{os.path.basename(task.asset['path'])} changed while merging")
-            if self._cancel.is_set():
-                raise MergeCancelled(os.path.basename(task.asset["path"]))
-            new_hash = calculate_file_hash(task.out_path) if task.out_path else ""
-            if new_hash.startswith("err_"):
-                raise OSError(f"Could not read {os.path.basename(task.out_path)} back")
-            return FrameMergeResult(
-                task.asset, task.out_path, kind=task.kind, new_hash=new_hash, jpeg_path=jpeg_path, pixels=pixels, stamps=stamps
+            done = convert_scanned_frame(
+                task.asset,
+                task.params,
+                kind=task.kind,
+                processor=self._processor,
+                export_jpeg=export_jpeg,
+                tiff_path=task.out_path,
+                compression=task.compression,
+                megapixels=task.megapixels,
+                should_cancel=self._cancel.is_set,
             )
-        except MergeCancelled:
-            _discard(written)
-            raise
-        except Exception as e:
-            _discard(written)
-            return FrameMergeResult(task.asset, task.out_path, kind=task.kind, error=str(e), pixels=pixels)
+        except ConvertError as e:
+            return FrameMergeResult(task.asset, task.out_path, kind=task.kind, error=str(e), pixels=e.pixels)
+        return FrameMergeResult(
+            task.asset,
+            task.out_path,
+            kind=task.kind,
+            new_hash=done.tiff_hash,
+            jpeg_path=done.jpeg_path,
+            pixels=done.pixels,
+            stamps=done.stamps,
+        )
 
     def _export_jpeg(self, export: ExportTask, megapixels: int, width: int, height: int) -> tuple[str, str]:
         """Export *export* as a JPEG through the export code. The megapixels count the print the crop cuts from the
@@ -188,8 +131,4 @@ class FrameMergeWorker(QObject):
         )
         if self._exporter is None:
             self._exporter = ExportWorker(self._processor)
-        path, error = self._exporter.export_one(replace(export, export_settings=settings))
-        if not error and not _reads_back(path):
-            error = f"{os.path.basename(path) or 'the JPEG'} did not read back"
-            _discard([path] if path else [])  # ours, and unusable: the frame stays a plain triplet
-        return path, error
+        return self._exporter.export_one(replace(export, export_settings=settings))
