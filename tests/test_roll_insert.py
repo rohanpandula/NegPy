@@ -353,7 +353,7 @@ def test_a_state_that_moves_into_insert_reaches_the_event_callback(monkeypatch):
     _state_line(dock, "STATE link=1 st=INSERT busy=1")
     _state_line(dock, "STATE link=1 st=INSERT busy=1")
 
-    assert [(e.kind, e.fields.get("st")) for e in seen] == [("insert", "INSERT")]
+    assert [(e.kind, e.fields.get("st")) for e in seen if e.kind != "state_change"] == [("insert", "INSERT")]
     assert isinstance(seen[0], DockEvent)
 
 
@@ -369,10 +369,10 @@ def test_the_drivers_own_insert_is_not_a_button_press(monkeypatch):
     dock._motion = own_insert
     dock.insert()
 
-    assert seen == []
+    assert [e for e in seen if e.kind != "state_change"] == []  # the engine's state_change events ride along
     _state_line(dock, "STATE link=1 st=IDLE busy=0")
     _state_line(dock, "STATE link=1 st=INSERT busy=1")
-    assert [e.kind for e in seen] == ["insert"]
+    assert [e.kind for e in seen if e.kind != "state_change"] == ["insert"]
 
 
 def _worker_on_a_strip(monkeypatch, frames=4):

@@ -259,7 +259,7 @@ def test_a_rescan_that_cannot_centre_the_frame_stops_and_puts_the_strip_back(qap
     moved = len(light.moves)
     finished = len(heard.finished)
 
-    def lost(_light, _levels) -> bool:
+    def lost(_light, _levels, **_) -> bool:
         worker._align_moved = True
         return False
 
