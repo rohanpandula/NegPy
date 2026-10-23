@@ -28,6 +28,7 @@ from negpy.desktop.session import (
     UNCROPPED_PREVIEW_TOOLS,
     _source_effective_bounds,
     composite_kind,
+    needs_a_look,
     resolve_asset_hdr,
     resolve_asset_rgbscan,
     resolve_asset_stitch,
@@ -5881,9 +5882,22 @@ class AppController(QObject):
         before = self.state.config
         if not before.geometry.crop_uncertain or self.refuse_crop_edit():
             return
+        next_up = self.session.flagged_neighbor(self.state.selected_file_idx, 1)
         self.session.update_config(replace(before, geometry=replace(before.geometry, **CROP_UNFLAGGED)), persist=True, render=False)
         self._carry_render_identity(before)
         self.config_updated.emit()
+        self._review_next(next_up)
+
+    def _review_next(self, next_up: Optional[int]) -> None:
+        """Open *next_up*, the next frame that needs a look, once a flag is cleared; the open frame stays while it carries
+        another. The caller finds *next_up* first, since under Needs You the open frame leaves the strip with its flag."""
+        files, idx = self.state.uploaded_files, self.state.selected_file_idx
+        if 0 <= idx < len(files) and needs_a_look(files[idx]):
+            return
+        if next_up is not None:
+            self.session.select_file(next_up)
+        elif not any(needs_a_look(f) for f in files):
+            self.set_status(tr("Nothing needs you."), 2500)
 
     def _focus_fields(self, file_hash: Optional[str], config: Optional[WorkspaceConfig], half_slice: Any) -> dict:
         """The PreviewLoadTask fields that ask a load worker to score a frame's focus off its preview: a whole frame, plain or
@@ -5941,9 +5955,11 @@ class AppController(QObject):
         file_hash = self.state.current_file_hash
         if not file_hash:
             return
+        next_up = self.session.flagged_neighbor(self.state.selected_file_idx, 1)
         self.session.repo.dismiss_soft(file_hash)
         self.session.sync_frame_flags([file_hash])
         self.config_updated.emit()
+        self._review_next(next_up)
 
     def _edit_card(self, card_key: str, section_name: str, persist: bool, readback_metrics: bool, changes: dict) -> None:
         """A card edit on the active frame. Preview ticks (persist=False) keep the cached

@@ -26,6 +26,8 @@ until **Copy to next** or **Apply to roll / session** is used.
 | `Right` | Next file |
 | `Home` | First file |
 | `End` | Last file |
+| `Alt + Left` | Previous frame that needs a look |
+| `Alt + Right` | Next frame that needs a look |
 | `Ctrl + L` | Open the Library tab |
 | `Ctrl + K` | Find a control, card or action |
 | `Ctrl + F` | Focus the Film Strip search box |

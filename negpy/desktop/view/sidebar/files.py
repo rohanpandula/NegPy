@@ -56,7 +56,7 @@ from PyQt6.QtWidgets import (
 
 from negpy.kernel.system.text import count_of
 from negpy.desktop.controller import AppController
-from negpy.desktop.session import AppState, composite_kind
+from negpy.desktop.session import AppState, composite_kind, needs_a_look
 from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
 from negpy.desktop.view.confirm import (
     prompt_delete_scene,
@@ -80,7 +80,7 @@ from negpy.features.hdr.models import hdr_frame_paths
 from negpy.desktop.view.widgets.elided_label import ElidedLabel
 from negpy.desktop.view.widgets.marks import CHIP_FILL, CHIP_RING, FRAME_BADGES, draw_mark_badge
 from negpy.desktop.view.widgets.sort_button import SortButton
-from negpy.desktop.view.shortcut_registry import label_with_shortcut, tooltip_with_shortcut
+from negpy.desktop.view.shortcut_registry import display_key, key_for, label_with_shortcut, tooltip_with_shortcut
 from negpy.desktop.view.styles.templates import BAR_BUTTON_HEIGHT, BAR_ICON_SIZE, hint_label, with_alpha, wrap_tooltip
 from negpy.desktop.view.styles.theme import THEME, scene_color
 from negpy.desktop.view.widgets.granular_settings_dialog import open_apply_dialog, open_paste_dialog, open_sync_bounds_dialog
@@ -1236,7 +1236,7 @@ class FileBrowser(QWidget):
         # Sheet filter dropdown
         self.sheet_btn = QToolButton()
         self.sheet_btn.setIcon(qta.icon("fa5s.filter", color=THEME.text_primary))
-        self.sheet_btn.setToolTip(tr("Sheet filter: show frames by their keep and reject marks"))
+        self.sheet_btn.setToolTip(tr("Sheet filter: show frames by their keep and reject marks, or only those that need a look"))
         self.sheet_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         sheet_menu = QMenu(self.sheet_btn)
         self._sheet_group = QActionGroup(self)
@@ -1245,13 +1245,21 @@ class FileBrowser(QWidget):
         self.act_sheet_keepers = sheet_menu.addAction(tr("Keepers Only"))
         self.act_sheet_unrejected = sheet_menu.addAction(tr("Hide Rejected"))
         self.act_sheet_unmarked = sheet_menu.addAction(tr("Unmarked Only"))
-        for act in (self.act_sheet_all, self.act_sheet_keepers, self.act_sheet_unrejected, self.act_sheet_unmarked):
+        self.act_sheet_needs_you = sheet_menu.addAction(tr("Needs You"))
+        for act in (
+            self.act_sheet_all,
+            self.act_sheet_keepers,
+            self.act_sheet_unrejected,
+            self.act_sheet_unmarked,
+            self.act_sheet_needs_you,
+        ):
             act.setCheckable(True)
             self._sheet_group.addAction(act)
         self.act_sheet_all.triggered.connect(lambda: self._apply_sheet_filter("all"))
         self.act_sheet_keepers.triggered.connect(lambda: self._apply_sheet_filter("keepers"))
         self.act_sheet_unrejected.triggered.connect(lambda: self._apply_sheet_filter("unrejected"))
         self.act_sheet_unmarked.triggered.connect(lambda: self._apply_sheet_filter("unmarked"))
+        self.act_sheet_needs_you.triggered.connect(lambda: self._apply_sheet_filter("needs_you"))
         sheet_menu.addSeparator()
         self.act_advance_after_mark = sheet_menu.addAction(tr("Advance After Marking"))
         self.act_advance_after_mark.setCheckable(True)
@@ -1391,6 +1399,26 @@ class FileBrowser(QWidget):
         self.hot_folder_btn.clicked.connect(lambda: self.hot_folder_action.setChecked(False))
         self.hot_folder_btn.setVisible(False)
 
+        # Beside the roll's title while a frame needs a look, or Needs You is on: back, the count that is also the
+        # Needs You switch, and forward. The arrows carry their keys.
+        self.review_prev_btn = QToolButton()
+        self.review_prev_btn.setIcon(qta.icon("fa5s.chevron-left", color=THEME.text_primary))
+        self.review_btn = QToolButton()
+        self.review_btn.setCheckable(True)
+        self.review_btn.setIcon(qta.icon("fa5s.filter", color=THEME.text_hint, color_on=THEME.text_primary))
+        self.review_next_btn = QToolButton()
+        self.review_next_btn.setIcon(qta.icon("fa5s.chevron-right", color=THEME.text_primary))
+        for btn in (self.review_prev_btn, self.review_btn, self.review_next_btn):
+            btn.setIconSize(icon_size)
+            btn.setFixedHeight(btn_height)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            btn.setVisible(False)
+        self.review_prev_btn.clicked.connect(lambda: self.step_flagged(-1))
+        self.review_next_btn.clicked.connect(lambda: self.step_flagged(1))
+        self.review_btn.clicked.connect(lambda _checked: self.toggle_needs_you())
+        self.apply_shortcut_tooltips()
+
         for btn in (self.save_roll_btn, self.hot_folder_btn):
             btn.setIconSize(icon_size)
             btn.setFixedHeight(btn_height)
@@ -1436,7 +1464,15 @@ class FileBrowser(QWidget):
         roll_layout.setSpacing(THEME.space_sm)
         self._title_separator = self._create_separator()
         self._title_separator.setVisible(False)
-        for widget in (self.roll_title, self.save_roll_btn, self.hot_folder_btn, self._title_separator):
+        for widget in (
+            self.roll_title,
+            self.save_roll_btn,
+            self.hot_folder_btn,
+            self._title_separator,
+            self.review_prev_btn,
+            self.review_btn,
+            self.review_next_btn,
+        ):
             roll_layout.addWidget(widget)
         roll_layout.addWidget(self.search_input, 1)
         roll_layout.addWidget(self.sort_btn)
@@ -1473,6 +1509,7 @@ class FileBrowser(QWidget):
         self.controller.thumbnail_refresh_progress.connect(self._on_thumbnail_refresh_progress)
         self.session.state_changed.connect(self.sync_ui)
         self.session.files_changed.connect(self._on_files_changed)
+        self.session.frame_flags_changed.connect(self._on_frame_flags_changed)
         self.controller.first_scene_created.connect(lambda: self._apply_sort_order("scene"))
         self.controller.thumbnail_activity_changed.connect(self._thumbnail_delegate.set_activity)
         self.controller.thumbnail_activity_changed.connect(self._light_table_delegate.set_activity)
@@ -1592,6 +1629,36 @@ class FileBrowser(QWidget):
         self._sync_sort_menu()
         self.sync_ui()
 
+    def _on_frame_flags_changed(self) -> None:
+        # Under Needs You a frame that lost its last flag has left the strip, and the selection leaves with it.
+        if self.session.asset_model.sheet_filter == "needs_you":
+            self._prune_selection_to_visible()
+        self.sync_ui()
+
+    def apply_shortcut_tooltips(self) -> None:
+        """The review arrows show their keys on the button and in the tooltip; a rebind comes through here."""
+        for btn, text, action_id in (
+            (self.review_prev_btn, tr("Previous frame that needs a look"), "prev_flagged_file"),
+            (self.review_next_btn, tr("Next frame that needs a look"), "next_flagged_file"),
+        ):
+            btn.setText(display_key(key_for(action_id)))
+            btn.setToolTip(wrap_tooltip(tooltip_with_shortcut(text, action_id)))
+            btn.setAccessibleName(text)
+        tip = tr("Show only the frames that need a look: those with an amber mark.")
+        self.review_btn.setToolTip(wrap_tooltip(tooltip_with_shortcut(tip, "toggle_needs_you")))
+
+    def toggle_needs_you(self) -> None:
+        """Show only the frames that need a look, or every frame again. The count and its key run this."""
+        self._apply_sheet_filter("all" if self.session.asset_model.sheet_filter == "needs_you" else "needs_you")
+
+    def step_flagged(self, step: int) -> None:
+        """Open the next (1) or previous (-1) frame that needs a look, wrapping round at the ends. A key and two arrows run this."""
+        if not self.session.step_flagged(step):
+            self.controller.set_status(tr("No other frame needs a look.") if self._flagged_count() else tr("Nothing needs you."), 2000)
+        elif self.light_table_view.isVisible():
+            model = self.session.asset_model
+            self.light_table_view.scrollTo(model.index(model.actual_to_display(self.session.state.selected_file_idx), 0))
+
     def _on_unload_clicked(self) -> None:
         """Same as the context menu's Unload…: the selection, never the whole roll."""
         self._on_remove_from_menu()
@@ -1641,6 +1708,7 @@ class FileBrowser(QWidget):
         self.library_tree.sync_ui()
         self._update_unload_button()
         self._update_tally()
+        self._update_review()
         self._update_empty_state()
 
         current_actual = {
@@ -1782,13 +1850,18 @@ class FileBrowser(QWidget):
         self.act_sheet_keepers.setChecked(mode == "keepers")
         self.act_sheet_unrejected.setChecked(mode == "unrejected")
         self.act_sheet_unmarked.setChecked(mode == "unmarked")
+        self.act_sheet_needs_you.setChecked(mode == "needs_you")
         # A filter that hides frames takes the chosen-item chip (QSS [filtering]).
         self.sheet_btn.setProperty("filtering", mode != "all")
         self.sheet_btn.style().unpolish(self.sheet_btn)
         self.sheet_btn.style().polish(self.sheet_btn)
-        if save:
+        # Needs You is a review for this session; the next launch opens on the filter saved before it.
+        if save and mode != "needs_you":
             self.session.repo.save_global_setting("sheet_filter", mode)
         self._prune_selection_to_visible()
+        # Left and Right do nothing without an open frame, so the review starts at the first frame that needs a look.
+        if mode == "needs_you" and self.session.state.selected_file_idx < 0:
+            self.session.first_file()
         self.sync_ui()
 
     def _active_frame_filters(self) -> list:
@@ -1803,6 +1876,8 @@ class FileBrowser(QWidget):
             names.append(tr("Hide Rejected"))
         elif model.sheet_filter == "unmarked":
             names.append(tr("Unmarked Only"))
+        elif model.sheet_filter == "needs_you":
+            names.append(tr("Needs You"))
         return names
 
     def _on_thumbnail_refresh_progress(self, text: str) -> None:
@@ -1847,6 +1922,26 @@ class FileBrowser(QWidget):
         self._title_separator.setVisible(True)
         self._show_save_roll(not roll_name)
 
+    def _flagged_count(self) -> int:
+        """How many loaded frames need a look, whichever filter shows them."""
+        return sum(1 for f in self.session.state.uploaded_files if needs_a_look(f))
+
+    def _update_review(self) -> None:
+        """The count of frames that need a look and its arrows, which show while a frame needs one or Needs You is on."""
+        count = self._flagged_count()
+        filtering = self.session.asset_model.sheet_filter == "needs_you"
+        if count == 0:
+            text = tr("Needs You")
+        elif count == 1:
+            text = tr("1 frame needs a look")
+        else:
+            text = tr("{count} frames need a look", count=count)
+        self.review_btn.setText(text)
+        self.review_btn.setChecked(filtering)
+        self.review_btn.setVisible(count > 0 or filtering)
+        self.review_prev_btn.setVisible(count > 0)
+        self.review_next_btn.setVisible(count > 0)
+
     def _active_roll_name(self) -> str:
         """The roll the Film Strip's frames came from, if any -- shown ahead of the
         tally so it stays visible without opening Library to check."""
@@ -1861,7 +1956,9 @@ class FileBrowser(QWidget):
         files = self.session.state.uploaded_files
         filters = self._active_frame_filters()
         empty = bool(files) and self.session.asset_model.rowCount() == 0 and bool(filters)
-        if empty:
+        if empty and filters == [tr("Needs You")] and not self._flagged_count():
+            self.empty_label.setText(tr('Nothing needs you. <a href="#clear">Turn off Needs You</a> to see every frame.'))
+        elif empty:
             named = filters[0] if len(filters) == 1 else tr("{value} and {value1}", value=filters[0], value1=filters[1])
             self.empty_label.setText(tr('No frames match the {named} filter.<br><a href="#clear">Show all frames</a>', named=named))
         self.empty_label.setVisible(empty)
