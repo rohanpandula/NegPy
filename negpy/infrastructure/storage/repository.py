@@ -115,6 +115,15 @@ class StorageRepository(IRepository):
                 )
             """)
 
+            # One more fact about a scanned frame that is not an edit: undo, presets and the edit that Keep copies to a TIFF
+            # never reach it. A row says the user passed the exposures that clipped at capture; their colours stay in the
+            # edit, as capture_clipped.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS clip_dismissals (
+                    file_hash TEXT PRIMARY KEY
+                )
+            """)
+
             # Migration: add file_path so a mark resolves without the file's hash. Library search
             # joins by path and never hashes, so it would otherwise be blind to triage marks on
             # frames it has not loaded.
@@ -370,6 +379,35 @@ class StorageRepository(IRepository):
         """The user checked the frame and its focus is fine: the mark goes, the score stays, and no later verdict brings it back."""
         with self._connect(self.edits_db_path) as conn:
             conn.execute("UPDATE frame_sharpness SET dismissed = 1 WHERE file_hash = ?", (file_hash,))
+
+    def clipped_letters(self, hashes: List[str]) -> dict[str, str]:
+        """The exposure colours each of *hashes* clipped at capture, as letters such as "GB", for the frames whose saved edit
+        records any and whose clipping the user has not passed. A pattern match on the JSON: only a match is parsed."""
+        out: dict[str, str] = {}
+        with self._connect(self.edits_db_path) as conn:
+            for start in range(0, len(hashes), 500):
+                chunk = hashes[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                cursor = conn.execute(
+                    f"SELECT file_hash, settings_json FROM file_settings WHERE file_hash IN ({placeholders}) "
+                    "AND settings_json GLOB ? AND file_hash NOT IN (SELECT file_hash FROM clip_dismissals)",
+                    [*chunk, '*"capture_clipped": "[RGB]*'],
+                )
+                out.update((str(file_hash), json.loads(settings_json)["capture_clipped"]) for file_hash, settings_json in cursor.fetchall())
+        return out
+
+    def dismiss_clipping(self, file_hash: str) -> None:
+        """The user checked the frame's clipped exposures: the mark goes, the colours stay in its edit, and it does not come back."""
+        with self._connect(self.edits_db_path) as conn:
+            conn.execute("INSERT OR IGNORE INTO clip_dismissals (file_hash) VALUES (?)", (file_hash,))
+
+    def carry_clip_dismissal(self, old_hash: str, new_hash: str) -> None:
+        """A frame that became another file, such as Keep's TIFF, stays passed if it was. The edit carries the colours."""
+        with self._connect(self.edits_db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO clip_dismissals (file_hash) SELECT ? WHERE EXISTS (SELECT 1 FROM clip_dismissals WHERE file_hash = ?)",
+                (new_hash, old_hash),
+            )
 
     def saved_hashes(self, hashes: List[str]) -> set[str]:
         """The hashes among *hashes* that hold a saved edit, without parsing any of them."""

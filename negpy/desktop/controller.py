@@ -5966,11 +5966,20 @@ class AppController(QObject):
     def focus_is_fine(self) -> None:
         """Focus Is Fine: the user checked a frame the roll found soft. The score stays and the mark and the hint go; no later
         verdict brings them back. The pixels are untouched, so no render."""
+        self._pass_flag(self.session.repo.dismiss_soft)
+
+    def clipping_looks_right(self) -> None:
+        """Looks Right on a clipped frame: the user checked its highlights. The colours stay in its edit; the mark and the
+        note go for good. The pixels are untouched, so no render."""
+        self._pass_flag(self.session.repo.dismiss_clipping)
+
+    def _pass_flag(self, clear: Callable[[str], None]) -> None:
+        """Clear one flag of the open frame with *clear*, repaint its mark and note, and open the next frame that needs a look."""
         file_hash = self.state.current_file_hash
         if not file_hash:
             return
         next_up = self.session.flagged_neighbor(self.state.selected_file_idx, 1)
-        self.session.repo.dismiss_soft(file_hash)
+        clear(file_hash)
         self.session.sync_frame_flags([file_hash])
         self.config_updated.emit()
         self._review_next(next_up)
@@ -6818,6 +6827,7 @@ class AppController(QObject):
                 "process_mode": r.asset.get("process_mode", ""),
             }
             self._apply_roll_forks([new_asset])
+            repo.carry_clip_dismissal(r.asset["hash"], new_asset["hash"])  # the edit carries the clipped colours; Looks Right goes too
             if primary in index_by_path:
                 replacements[index_by_path[primary]] = new_asset
             if trash:
@@ -7388,6 +7398,7 @@ class AppController(QObject):
             self.session.update_config(updated, persist=True, render=False, record_history=False)
         else:
             self.session.repo.save_file_settings(asset["hash"], updated, file_path=asset["path"])
+            self.session.sync_frame_flags([asset["hash"]])  # saving another frame's edit raises no signal, so tell the strip
 
     def effective_output_icc(self) -> Optional[str]:
         """Profile the *export* converts to and tags with: a custom override, else the

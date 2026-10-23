@@ -162,7 +162,9 @@ A mark in the bottom-left corner means the frame is built from several files (a 
 
 A round mark in the top-right corner with an amber dot in a ring means the frame is clearly softer than the rest of its capture roll. NegPy reads each frame's preview once, and compares the frames of one roll as soon as four have been read: a frame under 70% of the roll's typical sharpness is marked. It sees blur wider than about a pixel of the 1600 px preview, so a slight miss of focus does not show. Open the frame and check it, then click **Focus Is Fine** in the Frame tab to remove the mark; no later check puts it back.
 
-Frames with an amber mark need a look. While any frame has one, the toolbar's Roll row shows **Needs You** with their number. Click it to show only those frames. Its arrows, `Alt+Left` and `Alt+Right`, open the previous and next frame that needs a look. **Looks Right** (Crop) and **Focus Is Fine** (Frame tab) clear a mark and open the next one.
+A round mark in the top-right corner with a half-filled amber circle means a color clipped when the camera scanned the frame: its exposure was too bright for the sensor. The Frame tab names the colors, such as "Clipped: red, blue." Check the highlights, then click **Looks Right** in the Frame tab to remove the mark for good.
+
+Frames with an amber mark need a look. While any frame has one, the toolbar's Roll row shows **Needs You** with their number. Click it to show only those frames. Its arrows, `Alt+Left` and `Alt+Right`, open the previous and next frame that needs a look. **Looks Right** (Crop card, or Frame tab for clipping) and **Focus Is Fine** (Frame tab) clear a mark and open the next one.
 
 The right-click menu also copies, pastes and resets settings, applies them to other frames, shows the file in its folder, and moves files to the Trash (the edit stays).
 

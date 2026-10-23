@@ -900,7 +900,7 @@ class DesktopSessionManager(QObject):
         # searchable facts: file list changes and any settings write.
         self.files_changed.connect(self._invalidate_search_facts)
         self.settings_saved.connect(self._invalidate_search_facts)
-        # The strip's amber badges follow each frame's saved flags: a weak crop, a soft frame.
+        # The strip's amber badges follow each frame's saved flags (sync_frame_flags).
         self.files_changed.connect(lambda: self.sync_frame_flags())
         self.settings_saved.connect(lambda: self.sync_frame_flags([self.state.current_file_hash]))
         self.frames_edited_offscreen.connect(self.sync_frame_flags)
@@ -1038,17 +1038,23 @@ class DesktopSessionManager(QObject):
 
     def sync_frame_flags(self, hashes: Optional[Collection[str]] = None) -> None:
         """Copy each loaded frame's saved flags onto its asset, which the strip's badges read: a weak crop from its saved
-        edit (crop_uncertain), a soft frame from its focus check (soft). *hashes* limits the frames read. Another flag
-        is one more entry here and in widgets.marks.FRAME_BADGES."""
+        edit (crop_uncertain), a soft frame from its focus check (soft), the colours that clipped at capture (clipped).
+        A flag's value is True, or what its note says. *hashes* limits the frames read. Another flag is one more entry
+        here and in widgets.marks.FRAME_BADGES."""
         files = [f for f in self.state.uploaded_files if hashes is None or f["hash"] in hashes]
         ids = [f["hash"] for f in files]
-        flags = {"crop_uncertain": self.repo.crop_uncertain_hashes(ids), "soft": self.repo.soft_hashes(ids)}
+        flags = {
+            "crop_uncertain": dict.fromkeys(self.repo.crop_uncertain_hashes(ids), True),
+            "soft": dict.fromkeys(self.repo.soft_hashes(ids), True),
+            "clipped": self.repo.clipped_letters(ids),
+        }
         changed = []
         for f in files:
             moved = False
             for key, flagged in flags.items():
-                if bool(f.get(key)) != (f["hash"] in flagged):
-                    f[key] = f["hash"] in flagged
+                value = flagged.get(f["hash"], False)
+                if (f.get(key) or False) != value:
+                    f[key] = value
                     moved = True
             if moved:
                 changed.append(asset_thumbnail_key(f))

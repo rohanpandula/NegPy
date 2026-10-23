@@ -516,6 +516,7 @@
   "Click the photo to place zone {value}": "点击照片，放置区域 {value}",
   "Click to enable or disable this mask's effect on the render": "点击启用或禁用此蒙版的渲染效果",
   "Click to place vertices; a click near the start closes the mask": "点击放置顶点，点击起点附近闭合蒙版",
+  "Clipped: {colors}.": "截断：{colors}。",
   "Clipping": "截断",
   "Clipping Overlay": "截断叠加",
   "Clipping Overlay: mark the parts of the picture that print pure black or pure white.": "截断叠加：在画面上标出印成纯黑或纯白的部分。",

@@ -61,8 +61,8 @@ def test_a_frame_needs_a_look_while_it_carries_any_flag_and_not_for_a_mark():
 
 
 def test_a_flag_registered_later_in_the_badges_is_picked_up_with_no_other_change(session, monkeypatch):
-    monkeypatch.setattr(marks, "FRAME_BADGES", (*marks.FRAME_BADGES, ("clipped", marks.draw_soft_badge)))
-    flag(session, f3={"clipped"})
+    monkeypatch.setattr(marks, "FRAME_BADGES", (*marks.FRAME_BADGES, ("later_flag", marks.draw_soft_badge)))
+    flag(session, f3={"later_flag"})
     model = session.asset_model
 
     assert needs_a_look(session.state.uploaded_files[2]) and not needs_a_look(session.state.uploaded_files[1])
@@ -245,8 +245,8 @@ def test_the_count_follows_a_flag_the_moment_it_is_cleared(review):
 
 
 def test_the_count_comes_from_the_badges_so_a_flag_registered_later_counts(review, monkeypatch):
-    monkeypatch.setattr(marks, "FRAME_BADGES", (*marks.FRAME_BADGES, ("clipped", marks.draw_soft_badge)))
-    review.state.uploaded_files[3]["clipped"] = True
+    monkeypatch.setattr(marks, "FRAME_BADGES", (*marks.FRAME_BADGES, ("later_flag", marks.draw_soft_badge)))
+    review.state.uploaded_files[3]["later_flag"] = True
 
     review.browser.sync_ui()
 

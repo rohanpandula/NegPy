@@ -60,6 +60,21 @@ def draw_soft_badge(painter: QPainter, img_rect: QRect | QRectF, slot: int = 0) 
     painter.setBrush(Qt.BrushStyle.NoBrush)
 
 
+def draw_clipped_badge(painter: QPainter, img_rect: QRect | QRectF, slot: int = 0) -> None:
+    """An exposure of this scan clipped at capture: an amber ring filled on its right half, a highlight with no detail left."""
+    cx, cy = _flag_chip(painter, img_rect, slot)
+    painter.setPen(QPen(QColor(THEME.warn_amber), 2))
+    painter.drawEllipse(QPoint(cx, cy), 5, 5)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(THEME.warn_amber))
+    painter.drawPie(QRect(cx - 5, cy - 5, 10, 10), 90 * 16, -180 * 16)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+
 # Each flag a frame can carry: its key on the asset (DesktopSessionManager.sync_frame_flags sets it) and its badge. The
 # strip draws those a frame has side by side, in this order, from the top right corner in.
-FRAME_BADGES = (("crop_uncertain", draw_crop_badge), ("soft", draw_soft_badge))
+FRAME_BADGES = (
+    ("crop_uncertain", draw_crop_badge),
+    ("soft", draw_soft_badge),
+    ("clipped", draw_clipped_badge),
+)

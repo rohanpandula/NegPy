@@ -393,6 +393,22 @@ def test_a_capture_roll_is_still_cropped_as_one_roll_with_the_tiffs_edit(keep, t
     assert learned is not None and roll_crop_for(newcomer, after, 1.5) == learned
 
 
+@pytest.mark.parametrize("passed", [True, False])
+def test_the_swap_takes_a_passed_clipping_to_the_tiff_and_only_then(keep, tmp_path, passed):
+    _paths, asset = keep.scan()
+    result = keep.result(asset, jpeg=False)
+    ctrl, repo = _swap(tmp_path, [result])
+    clipped = replace(WorkspaceConfig(), metadata=replace(WorkspaceConfig().metadata, capture_clipped="R"))
+    repo.save_file_settings(asset["hash"], clipped, file_path=asset["path"])
+    if passed:
+        repo.dismiss_clipping(asset["hash"])
+
+    AppController._apply_frame_merges(ctrl, [result], False, True, quiet=True)
+
+    assert repo.load_file_settings("new").metadata.capture_clipped == "R", "the edit carries the colours"
+    assert repo.clipped_letters(["new"]) == ({} if passed else {"new": "R"})
+
+
 # --- JPEG only ---------------------------------------------------------------------------------------------------------
 
 

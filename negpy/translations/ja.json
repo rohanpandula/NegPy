@@ -516,6 +516,7 @@
   "Click the photo to place zone {value}": "写真をクリックしてゾーン {value} を配置します",
   "Click to enable or disable this mask's effect on the render": "クリックして、レンダリングに対するこのマスクの効果を有効または無効にします。",
   "Click to place vertices; a click near the start closes the mask": "クリックして頂点を配置します。開始点付近をクリックするとマスクが閉じます",
+  "Clipped: {colors}.": "クリッピング：{colors}。",
   "Clipping": "クリッピング",
   "Clipping Overlay": "クリッピングオーバーレイ",
   "Clipping Overlay: mark the parts of the picture that print pure black or pure white.": "クリッピングオーバーレイ：純粋な黒または白になる部分を写真上に示します。",
