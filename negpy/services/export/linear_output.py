@@ -5,7 +5,6 @@ Output format is TIFF (zlib-compressed) or lossless JPEG XL.
 
 import io
 import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
@@ -723,23 +722,11 @@ def _decode_hdr(
     return f32, wb, merged_meta
 
 
-def _decode_triplet_buffers(
-    file_path: str, rgbscan: RgbScanConfig, demosaic: str
-) -> tuple[dict[str, np.ndarray], Optional[_CameraWB], _SourceMeta]:
-    """Decode the exposures of a triplet together, one thread each. Returns every buffer by path, with the
-    white balance and metadata of the primary exposure. LibRaw releases the GIL, so the decodes overlap."""
-    paths = tuple(dict.fromkeys((file_path, rgbscan.green_path, rgbscan.blue_path)))
-    with ThreadPoolExecutor(max_workers=len(paths)) as pool:
-        decoded = dict(zip(paths, pool.map(lambda path: _decode_camera_raw_buffer(path, demosaic), paths)))
-    _, wb, meta, _ = decoded[file_path]
-    return {path: result[0] for path, result in decoded.items()}, wb, meta
-
-
 def _decode_camera_raw_triplet(
     file_path: str, rgbscan: RgbScanConfig, demosaic: str = DemosaicMode.AUTO
 ) -> tuple[np.ndarray, None, Optional[_CameraWB], _SourceMeta]:
     """Decode three narrowband exposures and merge into one RGB buffer."""
-    buffers, wb, meta = _decode_triplet_buffers(file_path, rgbscan, demosaic)
+    primary_f32, wb, meta, _ = _decode_camera_raw_buffer(file_path, demosaic)
     file_meta = _read_source_meta_tiff(file_path)
     merged_meta = _SourceMeta(
         make=file_meta.make or meta.make,
@@ -748,7 +735,16 @@ def _decode_camera_raw_triplet(
         demosaic=meta.demosaic,
     )
 
-    f32 = merge_rgb_triplet(buffers.__getitem__, file_path, rgbscan.green_path, rgbscan.blue_path, align=rgbscan.align)
+    cache: dict[str, np.ndarray] = {file_path: primary_f32}
+
+    def _decode(path: str) -> np.ndarray:
+        if path in cache:
+            return cache[path]
+        buf, _, _, _ = _decode_camera_raw_buffer(path, demosaic)
+        cache[path] = buf
+        return buf
+
+    f32 = merge_rgb_triplet(_decode, file_path, rgbscan.green_path, rgbscan.blue_path, align=rgbscan.align)
     # merge_rgb_triplet's alignment warp runs on this float32 buffer (unlike the main render
     # pipeline, which merges in uint16 and gets this for free from the saturate-cast): cubic
     # interpolation can ring past 1.0 near a sharp edge, and nothing downstream clips before the
@@ -774,8 +770,17 @@ def _decode_stitch_part(
     wb: Optional[_CameraWB] = None
     meta = _SourceMeta()
     if is_triplet:
-        buffers, wb, meta = _decode_triplet_buffers(file_path, rgbscan, demosaic)
-        f32 = merge_rgb_triplet(buffers.__getitem__, file_path, rgbscan.green_path, rgbscan.blue_path, align=rgbscan.align)
+        primary_f32, wb, meta, _ = _decode_camera_raw_buffer(file_path, demosaic)
+        cache: dict[str, np.ndarray] = {file_path: primary_f32}
+
+        def _decode(path: str) -> np.ndarray:
+            if path in cache:
+                return cache[path]
+            buf, _, _, _ = _decode_camera_raw_buffer(path, demosaic)
+            cache[path] = buf
+            return buf
+
+        f32 = merge_rgb_triplet(_decode, file_path, rgbscan.green_path, rgbscan.blue_path, align=rgbscan.align)
         f32 = np.clip(f32, 0.0, 1.0)  # see _decode_camera_raw_triplet: the warp can ring past 1.0
     else:
         f32, _, wb, meta = _decode_linear(file_path, process=process)
