@@ -12,7 +12,7 @@ import tifffile
 
 from negpy.infrastructure.loaders.factory import LoaderFactory
 from negpy.infrastructure.loaders.rawpy_loader import RawpyLoader, _streaming_linearraw_memory_estimate
-from negpy.services.rendering.prefetch_policy import decide_prefetch
+from negpy.services.rendering.prefetch_policy import decide_prefetch, triplet_estimate
 from negpy.services.rendering.preview_cache import PreviewCacheUsage
 from negpy.infrastructure.loaders.tiff_loader import NonStandardFileWrapper
 from negpy.features.process.models import DemosaicMode
@@ -283,6 +283,7 @@ def test_a_libraw_file_with_no_header_size_is_sized_from_its_sensor(tmp_path):
     assert explicit.source_dimensions is None  # an explicit demosaic decodes at full size: the whole-decode estimate stands
     free = PreviewCacheUsage(0, 0, 8, 1_200_000_000, 0, 0)
     assert decide_prefetch(large, free, 4 * 1024**3, integrated_gpu=False).allowed
+    assert decide_prefetch(triplet_estimate([large] * 3), free, 8 * 1024**3, integrated_gpu=False).allowed
 
 
 def test_large_segmented_linearraw_uses_bounded_memory_estimate():

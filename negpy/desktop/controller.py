@@ -81,6 +81,7 @@ from negpy.features.process.logic import (
     effective_linear_raw,
     highlight_reconstruction_bakes_wb,
 )
+from negpy.features.rgbscan.models import RgbScanConfig
 from negpy.features.stitch.models import stitch_hash, stitch_name
 from negpy.desktop.workers.capture_worker import (
     CalibrationRequest,
@@ -3152,12 +3153,14 @@ class AppController(QObject):
         generation: int,
         protected_file_hashes: tuple[str, ...],
     ) -> Optional[PreviewLoadTask]:
-        if is_composite(asset):
+        if is_composite(asset) and composite_kind(asset) != "rgb":
             return None
         file_hash = asset.get("hash")
         if not file_hash:
             return None
-        saved = self.session.repo.load_file_settings(file_hash)
+        # A triplet loads with the config its own frame hydrates, so its merged cache key matches the open.
+        triplet_config = self.session.config_for_asset(asset) if is_composite(asset) else None
+        saved = triplet_config or self.session.repo.load_file_settings(file_hash)
         linear_raw = effective_linear_raw(saved.process) if saved else False
         try:
             integrated_gpu = bool(self.state.gpu_enabled and GPUDevice.get().is_integrated)
@@ -3167,7 +3170,7 @@ class AppController(QObject):
         # The render reads the base only for a whole negative frame on a roll with no picked base.
         base_settings = None
         if half_slice is None and self.roll_film_base() is None:
-            config = self.session.config_for_asset(asset)
+            config = triplet_config or self.session.config_for_asset(asset)
             if render_path(config.process) is RenderPath.PRINT:
                 base_settings = config
         return PreviewLoadTask(
@@ -3189,6 +3192,7 @@ class AppController(QObject):
             lens_corrections=metadata_lens_corrections(saved or self.state.config),
             lens_flatfield=(saved or self.state.config).flatfield,
             base_settings=base_settings,
+            rgbscan=triplet_config.rgbscan if triplet_config else RgbScanConfig(),
         )
 
     def _start_next_neighbor_prefetch(self) -> None:

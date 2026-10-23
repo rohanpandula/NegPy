@@ -1308,6 +1308,7 @@ class PreviewLoadWorker(QObject):
                     bake_camera_wb=task.bake_camera_wb,
                     lens_corrections=task.lens_corrections,
                     lens_flatfield=task.lens_flatfield,
+                    rgbscan=task.rgbscan,
                 )
             # Outside the memory gate: the read holds no decode memory, and a foreground decode
             # of this file must not wait on it.
@@ -1323,6 +1324,7 @@ class PreviewLoadWorker(QObject):
                     bake_camera_wb=task.bake_camera_wb,
                     lens_corrections=task.lens_corrections,
                     lens_flatfield=task.lens_flatfield,
+                    rgbscan=task.rgbscan,
                 )
                 if cached is not None:
                     buffer, _dims, metadata = cached

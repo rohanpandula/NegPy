@@ -1059,6 +1059,27 @@ class TestAppController(unittest.TestCase):
         task = self.controller._neighbor_prefetch_task(asset, generation=4, protected_file_hashes=())
         self.assertIsNone(task.base_settings)
 
+    def test_a_triplet_neighbor_prefetches_its_merged_frame_and_a_stitch_does_not(self):
+        from dataclasses import replace
+
+        from negpy.domain.models import WorkspaceConfig
+        from negpy.features.rgbscan.models import RgbScanConfig
+
+        rgbscan = RgbScanConfig(enabled=True, green_path="/tmp/g.dng", blue_path="/tmp/b.dng", align=False)
+        config = replace(WorkspaceConfig(), rgbscan=rgbscan)
+        self.controller.session.config_for_asset = MagicMock(return_value=config)
+        self.controller.roll_film_base = MagicMock(return_value=None)
+        self.controller._half_slice_for_asset = MagicMock(return_value=None)
+        triplet = {"path": "/tmp/r.dng", "hash": "triplet", "green_path": "/tmp/g.dng", "blue_path": "/tmp/b.dng"}
+
+        task = self.controller._neighbor_prefetch_task(triplet, generation=4, protected_file_hashes=("selected",))
+
+        self.assertEqual(task.rgbscan, rgbscan)
+        self.assertEqual(task.protected_file_hashes, ("selected",))
+        self.assertIs(task.base_settings, config)
+        stitch = {**triplet, "stitch_paths": ["/tmp/part.dng"]}
+        self.assertIsNone(self.controller._neighbor_prefetch_task(stitch, generation=4, protected_file_hashes=()))
+
     def test_second_neighbor_prefetch_protects_the_first_neighbor(self):
         state = self.controller.state
         state.uploaded_files = [

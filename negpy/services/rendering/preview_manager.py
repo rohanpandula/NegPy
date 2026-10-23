@@ -34,7 +34,7 @@ from negpy.features.retouch.logic import downsample_ir
 from negpy.features.hdr.logic import apply_render_exposure, merge_providers, resolve_anchor
 from negpy.features.hdr.models import HdrConfig, hdr_merge_token
 from negpy.features.rgbscan.logic import assemble_rgb, rgbscan_token
-from negpy.features.rgbscan.models import RgbScanConfig
+from negpy.features.rgbscan.models import RgbScanConfig, is_rgb_triplet
 from negpy.features.stitch.logic import stitch_composite
 from negpy.features.stitch.models import StitchConfig, stitch_token
 from negpy.kernel.system.logging import get_logger
@@ -42,7 +42,7 @@ from negpy.kernel.system.memory import available_system_memory_bytes
 from negpy.features.process.logic import highlight_reconstruction_bright_gain
 from negpy.features.process.models import DemosaicMode
 from negpy.services.rendering.preview_cache import PreviewBufferCache, PreviewCacheKey
-from negpy.services.rendering.prefetch_policy import decide_prefetch
+from negpy.services.rendering.prefetch_policy import decide_prefetch, triplet_estimate
 
 logger = get_logger(__name__)
 
@@ -116,6 +116,29 @@ def _linear_preview_key(
     )
 
 
+def _rgb_preview_key(
+    file_hash: str | None,
+    rgbscan: RgbScanConfig,
+    *,
+    color_space: str | None,
+    use_camera_wb: bool,
+    full_resolution: bool,
+    demosaic: str,
+) -> PreviewCacheKey | None:
+    """The cache key of one merged triplet; every put and lookup builds it here. None when the
+    frame has no hash or a part of the triplet is unreachable, which leaves the merge uncached."""
+    token = rgbscan_token(rgbscan)
+    if not (file_hash and color_space is not None and token):
+        return None
+    return PreviewCacheKey(
+        file_hash=f"rgb|{file_hash}|{token}",
+        use_camera_wb=use_camera_wb,
+        workspace_color_space=color_space,
+        full_resolution=full_resolution,
+        demosaic=demosaic,
+    )
+
+
 class PreviewManager:
     """
     Loads RAW (and other) files for UI preview, with in-memory LRU and fast decode.
@@ -141,29 +164,45 @@ class PreviewManager:
         bake_camera_wb: bool = False,
         lens_corrections: LensCorrections = LensCorrections(),
         lens_flatfield: FlatFieldConfig = FlatFieldConfig(),
+        rgbscan: RgbScanConfig = RgbScanConfig(),
     ) -> bool:
-        """Warm one preview when its cache and system-memory budgets both admit it."""
+        """Warm one preview when its cache and system-memory budgets both admit it. A triplet warms its
+        merged result, which the three exposures decode together."""
         if not file_hash:
             return False
-        key = _linear_preview_key(
-            file_hash,
-            color_space=color_space,
-            use_camera_wb=use_camera_wb,
-            full_resolution=False,
-            half_slice=half_slice,
-            demosaic=demosaic,
-            positive_source=positive_source,
-            highlight_mode=highlight_mode,
-            bake_camera_wb=bake_camera_wb,
-            lens_corrections=lens_corrections,
-            lens_flatfield=lens_flatfield,
-        )
+        triplet = is_rgb_triplet(rgbscan)
+        if triplet:
+            key = _rgb_preview_key(
+                file_hash, rgbscan, color_space=color_space, use_camera_wb=use_camera_wb, full_resolution=False, demosaic=demosaic
+            )
+            if key is None:
+                return False
+        else:
+            key = _linear_preview_key(
+                file_hash,
+                color_space=color_space,
+                use_camera_wb=use_camera_wb,
+                full_resolution=False,
+                half_slice=half_slice,
+                demosaic=demosaic,
+                positive_source=positive_source,
+                highlight_mode=highlight_mode,
+                bake_camera_wb=bake_camera_wb,
+                lens_corrections=lens_corrections,
+                lens_flatfield=lens_flatfield,
+            )
         if self._cache.contains(key):
             return True
         if should_cancel is not None and should_cancel():
             raise InterruptedError("preview load cancelled")
 
-        estimate = loader_factory.estimate_linear_preview_prefetch_memory(file_path, APP_CONFIG.preview_render_size)
+        auto_demosaic = DemosaicMode(demosaic) == DemosaicMode.AUTO
+        exposures = (file_path, rgbscan.green_path, rgbscan.blue_path) if triplet else (file_path,)
+        estimates = [
+            loader_factory.estimate_linear_preview_prefetch_memory(path, APP_CONFIG.preview_render_size, auto_demosaic=auto_demosaic)
+            for path in exposures
+        ]
+        estimate = triplet_estimate(estimates) if triplet else estimates[0]
 
         protected_hashes = frozenset(protected_file_hashes)
         decision = decide_prefetch(
@@ -188,6 +227,20 @@ class PreviewManager:
         if should_cancel is not None and should_cancel():
             raise InterruptedError("preview load cancelled")
 
+        if triplet:
+            self.load_linear_preview_rgb(
+                file_path,
+                rgbscan,
+                color_space,
+                use_camera_wb=use_camera_wb,
+                file_hash=file_hash,
+                demosaic=demosaic,
+                should_cancel=should_cancel,
+                parallel=True,
+                cache_protected_file_hashes=protected_hashes,
+                cache_preserve_full_resolution=True,
+            )
+            return True
         self.load_linear_preview(
             file_path,
             color_space,
@@ -222,24 +275,31 @@ class PreviewManager:
         bake_camera_wb: bool = False,
         lens_corrections: LensCorrections = LensCorrections(),
         lens_flatfield: FlatFieldConfig = FlatFieldConfig(),
+        rgbscan: RgbScanConfig = RgbScanConfig(),
     ) -> Optional[Tuple[ImageBuffer, Dimensions, dict]]:
-        """Cached ``load_linear_preview`` result, or None; never decodes or reorders the LRU. The buffer is shared."""
+        """Cached ``load_linear_preview`` result, or None; never decodes or reorders the LRU. The buffer is shared.
+        A triplet reads its merged result, as ``load_linear_preview_rgb`` does."""
         if not file_hash:
             return None
-        key = _linear_preview_key(
-            file_hash,
-            color_space=color_space,
-            use_camera_wb=use_camera_wb,
-            full_resolution=full_resolution,
-            half_slice=half_slice,
-            demosaic=demosaic,
-            positive_source=positive_source,
-            highlight_mode=highlight_mode,
-            bake_camera_wb=bake_camera_wb,
-            lens_corrections=lens_corrections,
-            lens_flatfield=lens_flatfield,
-        )
-        return self._cache.peek(key)
+        if is_rgb_triplet(rgbscan):
+            key = _rgb_preview_key(
+                file_hash, rgbscan, color_space=color_space, use_camera_wb=use_camera_wb, full_resolution=full_resolution, demosaic=demosaic
+            )
+        else:
+            key = _linear_preview_key(
+                file_hash,
+                color_space=color_space,
+                use_camera_wb=use_camera_wb,
+                full_resolution=full_resolution,
+                half_slice=half_slice,
+                demosaic=demosaic,
+                positive_source=positive_source,
+                highlight_mode=highlight_mode,
+                bake_camera_wb=bake_camera_wb,
+                lens_corrections=lens_corrections,
+                lens_flatfield=lens_flatfield,
+            )
+        return None if key is None else self._cache.peek(key)
 
     # Internal helpers. They operate on an already-open raw object, so a caller that needs
     # both splash and linear shares one file open.
@@ -728,6 +788,8 @@ class PreviewManager:
         demosaic: str = DemosaicMode.AUTO,
         should_cancel: Optional[Callable[[], bool]] = None,
         parallel: bool = False,
+        cache_protected_file_hashes: frozenset[str] = frozenset(),
+        cache_preserve_full_resolution: bool = False,
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
         """Merge a narrowband R/G/B triplet into one linear preview: red channel from the
         red shot, green from green, blue from blue. The merged result is cached, so re-visiting
@@ -745,23 +807,25 @@ class PreviewManager:
         ``parallel`` decodes the three exposures at once, which needs the memory of three decodes. A
         caller that already decodes several frames at once, and a full-resolution load, decode them in turn."""
         green_path, blue_path, align = rgbscan.green_path, rgbscan.blue_path, rgbscan.align
-        merged_key = None
-        token = rgbscan_token(rgbscan)
-        if file_hash and color_space is not None and token:
-            merged_key = PreviewCacheKey(
-                file_hash=f"rgb|{file_hash}|{token}",
-                use_camera_wb=use_camera_wb,
-                workspace_color_space=color_space,
-                full_resolution=full_resolution,
-                demosaic=demosaic,
-            )
+        merged_key = _rgb_preview_key(
+            file_hash, rgbscan, color_space=color_space, use_camera_wb=use_camera_wb, full_resolution=full_resolution, demosaic=demosaic
+        )
+        if merged_key is not None:
             hit = self._cache.get(merged_key)
             if hit is not None:
                 return hit  # cache hit — caller must not mutate this buffer
 
         def decode(path: str, exposure_hash: str | None) -> Tuple[ImageBuffer, Dimensions, dict]:
             return self.load_linear_preview(
-                path, color_space, False, full_resolution, exposure_hash, demosaic=demosaic, should_cancel=should_cancel
+                path,
+                color_space,
+                False,
+                full_resolution,
+                exposure_hash,
+                demosaic=demosaic,
+                should_cancel=should_cancel,
+                cache_protected_file_hashes=cache_protected_file_hashes,
+                cache_preserve_full_resolution=cache_preserve_full_resolution,
             )
 
         # Only the red exposure is cached on its own, under the frame's hash.
@@ -791,7 +855,14 @@ class PreviewManager:
         meta["camera_wb"] = None
         if merged_key is not None:
             # A freshly assembled buffer: the cache and the caller alias it, read-only.
-            self._cache.put(merged_key, out, dims, dict(meta))
+            self._cache.put(
+                merged_key,
+                out,
+                dims,
+                dict(meta),
+                protected_file_hashes=cache_protected_file_hashes,
+                preserve_full_resolution=cache_preserve_full_resolution,
+            )
         return out, dims, meta
 
     def load_linear_preview_hdr(

@@ -1,11 +1,13 @@
+import threading
 from unittest.mock import MagicMock, patch
 from dataclasses import replace
 
 import numpy as np
 import tifffile
 
+from negpy.features.rgbscan.models import RgbScanConfig
 from negpy.infrastructure.loaders.memory import PreviewMemoryEstimate
-from negpy.services.rendering.prefetch_policy import decide_prefetch
+from negpy.services.rendering.prefetch_policy import decide_prefetch, triplet_estimate
 from negpy.services.rendering.preview_cache import PreviewCacheUsage
 from negpy.services.rendering.preview_manager import PreviewManager
 from negpy.kernel.system.memory import _parse_vm_stat
@@ -100,6 +102,56 @@ def test_prefetch_preflight_rejects_before_loader_decode() -> None:
 
     assert not admitted
     manager.load_linear_preview.assert_not_called()
+
+
+def test_a_triplet_is_budgeted_as_three_decodes_and_two_cache_entries() -> None:
+    exposures = [_estimate(cached=10, temporary=100), _estimate(cached=11, temporary=200), _estimate(cached=12, temporary=300)]
+    estimate = triplet_estimate(exposures)
+
+    assert (estimate.cached_bytes, estimate.temporary_bytes, estimate.cached_entries) == (20, 600, 2)
+    assert estimate.source_dimensions == exposures[0].source_dimensions
+    one_slot = decide_prefetch(estimate, _cache(entries_remaining=1), 4 * 1024**3, integrated_gpu=False)
+    assert not one_slot.allowed and "cache entry" in one_slot.reason
+    assert decide_prefetch(estimate, _cache(entries_remaining=1, reclaimable_entries=1), 4 * 1024**3, integrated_gpu=False).allowed
+
+
+def test_prefetching_a_triplet_warms_its_merged_entry_once_memory_covers_all_three_decodes(tmp_path) -> None:
+    paths = [str(tmp_path / name) for name in ("r.raf", "g.raf", "b.raf")]
+    for path in paths:
+        open(path, "wb").close()
+    rgbscan = RgbScanConfig(enabled=True, green_path=paths[1], blue_path=paths[2], align=False)
+    levels = dict(zip(paths, (0.2, 0.4, 0.6)))
+    together = threading.Barrier(3, timeout=10)  # a decode returns only once all three have started
+    decoded = []
+
+    def decode(path, *_args, **_kwargs):
+        decoded.append(path)
+        together.wait()
+        return np.full((4, 4, 3), levels[path], dtype=np.float32), (4, 4), {}
+
+    manager = PreviewManager()
+    manager.load_linear_preview = MagicMock(side_effect=decode)
+
+    def prefetch(available_gib: int) -> tuple[bool, int]:
+        with (
+            patch(
+                "negpy.services.rendering.preview_manager.loader_factory.estimate_linear_preview_prefetch_memory",
+                return_value=_estimate(temporary=2 * 1024**3),
+            ) as sized,
+            patch("negpy.services.rendering.preview_manager.available_system_memory_bytes", return_value=available_gib * 1024**3),
+        ):
+            admitted = manager.prefetch_linear_preview(paths[0], "Adobe RGB", use_camera_wb=False, file_hash="red-hash", rgbscan=rgbscan)
+        return admitted, sized.call_count
+
+    assert prefetch(4) == (False, 3)  # 4 GiB is below the margin for three 2 GiB decodes
+    assert decoded == []
+
+    assert prefetch(16) == (True, 3)
+    assert prefetch(16)[0]
+    assert sorted(decoded) == sorted(paths)  # the second call found the merge and decoded nothing
+    merged = manager.peek_linear_preview(paths[0], "Adobe RGB", use_camera_wb=False, file_hash="red-hash", rgbscan=rgbscan)
+    assert merged is not None and np.allclose(merged[0][0, 0], [0.2, 0.4, 0.6])
+    assert manager.peek_linear_preview(paths[0], "Adobe RGB", use_camera_wb=False, file_hash="red-hash") is None
 
 
 def test_prefetch_forwards_highlight_decode_identity() -> None:

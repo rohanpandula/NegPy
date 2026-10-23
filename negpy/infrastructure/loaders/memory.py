@@ -13,6 +13,7 @@ class PreviewMemoryEstimate:
     cached_bytes: int
     temporary_bytes: int
     source_dimensions: tuple[int, int] | None
+    cached_entries: int = 1
 
 
 _PROFILE_BYTES_PER_PIXEL = {
