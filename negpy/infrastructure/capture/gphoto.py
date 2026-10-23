@@ -353,6 +353,8 @@ class GphotoCamera:
         self._resume_owed = False  # a still parked live view and the burst skipped its resume
         self._burst_lock = threading.Lock()
         self._quiet_until = 0.0  # monotonic time before which the body is not ready for live view
+        # False once the body refused a still with live view held across a triplet (CaptureService.capture_triplet).
+        self.burst_hold_ok = True
         self._start_lock = threading.Lock()
         self._reset_body_state()
 
