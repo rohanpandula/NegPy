@@ -1079,7 +1079,7 @@ class _AlivePreview:
 def _preview_camera(tmp_path):
     """A camera with only the preview-publication state; no libgphoto2 involved."""
     camera = object.__new__(GphotoCamera)
-    camera._preview_lock = threading.Lock()
+    camera._preview_lock = threading.Condition()
     camera._last_preview_jpeg = None
     camera._preview_seq = 0
     camera._stop = threading.Event()
@@ -1177,3 +1177,125 @@ def test_prepare_shutter_controls_preview_without_taking_a_photo(cam, fake):
     cam.prepare_shutter("1/10")
     assert ("shutterspeed", "1/10") in fake.writes
     assert fake.captures == 0
+
+
+# ---- a burst of stills keeps live view parked -----------------------------------
+
+
+def _streaming_camera(fake, tmp_path):
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(tmp_path / "lv.json"))
+    camera.start()
+    for _ in range(300):
+        if fake.previews:
+            break
+        time.sleep(0.01)
+    assert fake.previews
+    return camera
+
+
+def test_a_held_burst_keeps_live_view_parked_between_its_stills(fake, tmp_path, monkeypatch):
+    from negpy.infrastructure.capture import gphoto
+
+    monkeypatch.setattr(gphoto, "_LIVE_VIEW_RESUME_S", 0.05)
+    camera = _streaming_camera(fake, tmp_path)
+    camera.hold_preview(True)
+    for letter in "RG":
+        camera.capture(str(tmp_path / f"f_{letter}.ARW"))
+        camera._post_shot.join()
+        time.sleep(0.2)  # four times the resume time: without the hold, the stream is back by now
+        assert not camera.is_running()
+    camera.hold_preview(False)
+    for _ in range(300):
+        if camera.is_running():
+            break
+        time.sleep(0.01)
+    assert camera.is_running()  # releasing the hold brings back the stream the burst parked
+    camera.close()
+
+
+def test_the_next_still_of_a_burst_does_not_wait_for_the_resume(fake, tmp_path, monkeypatch):
+    from negpy.infrastructure.capture import gphoto
+
+    monkeypatch.setattr(gphoto, "_LIVE_VIEW_RESUME_S", 2.0)
+    camera = _streaming_camera(fake, tmp_path)
+    camera.hold_preview(True)
+    started = time.monotonic()
+    camera.capture(str(tmp_path / "f_R.ARW"))
+    camera.capture(str(tmp_path / "f_G.ARW"))  # joins the drain of the first, not its resume
+    assert time.monotonic() - started < 1.5
+    camera.hold_preview(False)
+    camera.close()
+
+
+def test_a_released_hold_resumes_on_the_schedule_of_the_last_still(fake, tmp_path, monkeypatch):
+    from negpy.infrastructure.capture import gphoto
+
+    monkeypatch.setattr(gphoto, "_LIVE_VIEW_RESUME_S", 0.5)
+    camera = _streaming_camera(fake, tmp_path)
+    camera.hold_preview(True)
+    camera.capture(str(tmp_path / "f_B.ARW"))
+    camera._post_shot.join()
+    camera.hold_preview(False)
+    time.sleep(0.2)
+    assert not camera.is_running()  # the body still has time to wait out after the still
+    for _ in range(300):
+        if camera.is_running():
+            break
+        time.sleep(0.01)
+    assert camera.is_running()
+    camera.close()
+
+
+def test_a_hold_that_parked_nothing_starts_nothing_on_release(cam, tmp_path):
+    cam.hold_preview(True)
+    cam.capture(str(tmp_path / "f.ARW"))  # live view was not on, so the still parks nothing
+    cam._post_shot.join()
+    cam.hold_preview(False)
+    time.sleep(0.1)
+    assert not cam.is_running()
+
+
+def test_a_resume_that_wakes_after_the_camera_closed_leaves_it_closed(fake, tmp_path, monkeypatch):
+    from negpy.infrastructure.capture import gphoto
+
+    monkeypatch.setattr(gphoto, "_LIVE_VIEW_RESUME_S", 0.3)
+    camera = _streaming_camera(fake, tmp_path)
+    camera.hold_preview(True)
+    camera.capture(str(tmp_path / "f_B.ARW"))
+    camera._post_shot.join()
+    camera.hold_preview(False)  # the burst ended: a resume thread now waits out the quiet time
+    opened = fake.init_attempts
+
+    camera.close()  # the worker drops the session, as it does after a failed frame
+    time.sleep(0.6)
+
+    assert not camera.is_open() and not camera.is_running()
+    assert fake.init_attempts == opened  # the late resume did not claim the body again
+
+
+def test_starts_from_two_threads_make_one_stream(fake, tmp_path):
+    camera = GphotoCamera(gp_module=fake, jpeg_path=str(tmp_path / "lv.jpg"), settings_path=str(tmp_path / "lv.json"))
+    camera.open()
+    threads = [threading.Thread(target=camera.start) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sum(t.name == "gphoto-liveview" for t in threading.enumerate()) == 1
+    camera.close()
+
+
+def test_a_published_frame_wakes_the_waiting_reader_at_once(tmp_path, monkeypatch):
+    from negpy.infrastructure.capture import gphoto
+
+    monkeypatch.setattr(gphoto, "_PREVIEW_WAIT_TICK_S", 5.0)  # only a wake-up can end the wait early
+    camera = _preview_camera(tmp_path)
+    timer = threading.Timer(0.1, camera._publish_frame, args=(_jpeg_bytes(),))
+    timer.start()
+    started = time.monotonic()
+
+    frame, seq = camera.wait_preview_frame(after_seq=0, timeout=2.0)
+
+    assert frame is not None and seq == 1
+    assert time.monotonic() - started < 1.0
+    timer.join()

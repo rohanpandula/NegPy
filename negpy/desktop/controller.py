@@ -2,6 +2,7 @@ from negpy.kernel.system.i18n import tr
 import itertools
 import math
 import os
+import re
 import time
 from collections import Counter
 from dataclasses import dataclass, fields, replace
@@ -288,6 +289,7 @@ class _PendingCaptureImport:
     paper_profile: Optional[str] = None  # the light's print stock, applied under the Setup card's guard
     view_turns: int = 0  # the live view's clockwise quarter turns when the frame was shot
     view_mirror: bool = False  # the live view's left-right mirror when the frame was shot
+    clipped: str = ""  # the exposure colours that clipped, once the background check has found them
 
 
 def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport) -> WorkspaceConfig:
@@ -326,7 +328,7 @@ def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport
                 sensor_matrix=pending.sensor_matrix,
             ),
         )
-    if pending.capture_roll or pending.capture_frame is not None:
+    if pending.capture_roll or pending.capture_frame is not None or pending.clipped:
         meta = config.metadata
         config = replace(
             config,
@@ -334,6 +336,7 @@ def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport
                 meta,
                 capture_roll=pending.capture_roll or meta.capture_roll,
                 capture_frame=(pending.capture_frame if pending.capture_frame is not None else meta.capture_frame),
+                capture_clipped=pending.clipped or meta.capture_clipped,
             ),
         )
     return config
@@ -704,6 +707,7 @@ class AppController(QObject):
     capture_live_view_unsupported = pyqtSignal(str)  # body advertises no preview; none was attempted
     capture_focus_magnifier_unavailable = pyqtSignal(str)  # reason
     capture_finished = pyqtSignal(list)
+    capture_clipping = pyqtSignal(list, int, object)  # paths, frame number, {letter: clipped share}
     capture_cancelled = pyqtSignal()
     capture_error = pyqtSignal(str)
     capture_status = pyqtSignal(str)
@@ -1243,6 +1247,7 @@ class AppController(QObject):
         self.capture_worker.live_view_unsupported.connect(self.capture_live_view_unsupported.emit)
         self.capture_worker.focus_magnifier_unavailable.connect(self.capture_focus_magnifier_unavailable.emit)
         self.capture_worker.finished.connect(self._on_capture_finished)
+        self.capture_worker.clipping_checked.connect(self._on_capture_clipping)
         self.capture_worker.cancelled.connect(self.capture_cancelled.emit)
         self.capture_worker.error.connect(self.capture_error.emit)
         self.capture_worker.status.connect(self.capture_status.emit)
@@ -7355,6 +7360,34 @@ class AppController(QObject):
         # bad photo and pollutes the histogram.
         if not crop_ratio and self._follow_capture_selection:
             QTimer.singleShot(1500, self.apply_auto_crop)
+
+    def _on_capture_clipping(self, paths: list, frame_number: int, clipped: dict) -> None:
+        """An exposure of a scanned frame clipped: tell the scan panel and keep the colours with the frame's settings."""
+        self.capture_clipping.emit(paths, frame_number, clipped)
+        letters = "".join(letter for letter in "RGB" if letter in clipped)
+        if letters and paths:
+            self._record_capture_clipping(paths[0], letters)
+
+    def _record_capture_clipping(self, path: str, letters: str) -> None:
+        """The check ends seconds after the capture. The frame is either still waiting to be imported, which then
+        carries the colours into its first settings, or already in the library, where they go into its saved settings."""
+        key = _capture_import_key(re.sub(r"_[GB](\.[^./\\]+)$", r"_R\1", path))  # the frame's own file, whichever exposure reported
+        pending = self._pending_capture_imports.get(key)
+        if pending is not None:
+            self._pending_capture_imports[key] = replace(pending, clipped=letters)
+            return
+        asset = next((a for a in self.session.state.uploaded_files if _capture_import_key(a["path"]) == key), None)
+        if asset is None:
+            return
+        open_frame = asset["hash"] == self.state.current_file_hash
+        config = (
+            self.state.config if open_frame else self.session.repo.load_file_settings(asset["hash"]) or self.session.config_for_asset(asset)
+        )
+        updated = replace(config, metadata=replace(config.metadata, capture_clipped=letters))
+        if open_frame:
+            self.session.update_config(updated, persist=True, render=False, record_history=False)
+        else:
+            self.session.repo.save_file_settings(asset["hash"], updated, file_path=asset["path"])
 
     def effective_output_icc(self) -> Optional[str]:
         """Profile the *export* converts to and tags with: a custom override, else the

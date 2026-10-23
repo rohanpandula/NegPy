@@ -3256,6 +3256,8 @@
   "{_CUT_NOTICE} on {value} {frames}: up to {worst:.1f} mm of picture lost off the frame tail. Reduce Offset or that frame's own slider, or feed the strip again.": "{_CUT_NOTICE}：{value} {frames}，画面尾部最多损失 {worst:.1f} mm；请降低偏移或此帧滑块，或重新进片改善对位。",
   "{_active_batch_title} is already running": "{_active_batch_title}已在运行",
   "{caption}, unmixed": "{caption}，已分离串扰",
+  "{channels} clipped on frame {frame}. Lower those exposures.": "第 {frame} 帧的{channels}通道高光被截断。请降低这些通道的曝光。",
+  "{channel} clipped on frame {frame}. Lower the {color} exposure.": "第 {frame} 帧的{channel}通道高光被截断。请降低{color}曝光。",
   "{count} frames need a look": "{count} 个画面需要查看",
   "{count} masks already carry a tone limit, so set one of them to All to limit this one.": "已有 {count} 个蒙版设置了色调限制，因此请将其中一个设为“全部”后再限制此蒙版。",
   "{count} selected": "已选 {count} 个",

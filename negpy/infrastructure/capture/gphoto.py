@@ -125,6 +125,10 @@ _FUJI_DRAIN_BUDGET_S = 2.0
 _OPEN_RETRY_DELAYS_S = (0.5, 1.5)
 
 _PREVIEW_INTERVAL_S = 0.05  # the body tops out near 24 fps; this leaves headroom
+#: How often a waiter for a preview frame looks up to notice a stop; a published frame wakes it at once.
+_PREVIEW_WAIT_TICK_S = 0.05
+#: A body that took a still needs this long after the drain before it takes live view again.
+_LIVE_VIEW_RESUME_S = 1.2
 _SETTINGS_INTERVAL_S = 2.0
 #: Consecutive preview failures before the session is treated as gone. One dropped frame
 #: is normal; three in a row means the camera was unplugged, powered off, or taken away.
@@ -330,7 +334,7 @@ class GphotoCamera:
         # The newest decoded-able JPEG, exposed to computer-vision consumers without touching
         # the filesystem. The sequence guards against handing out the same frame twice; the
         # lock is separate from `_lock` so a waiting reader never blocks the camera session.
-        self._preview_lock = threading.Lock()
+        self._preview_lock = threading.Condition()  # a published frame also wakes a waiting reader
         self._last_preview_jpeg: bytes | None = None
         self._preview_seq = 0
         # Raised while a still is in flight, so the preview thread does not queue another frame
@@ -343,6 +347,15 @@ class GphotoCamera:
         # flag rather than the loop watching `_busy`: a capture can begin and end between two
         # poll ticks, and a missed drain blocks the next preview on Fujifilm.
         self._drain_owed = threading.Event()
+        # Live view stays parked between the stills of one burst: bringing it back costs the next
+        # still a stop, and the body is not ready for it yet (see hold_preview).
+        self._burst = False
+        self._resume_owed = False  # a still parked live view and the burst skipped its resume
+        self._burst_lock = threading.Lock()
+        self._quiet_until = 0.0  # monotonic time before which the body is not ready for live view
+        # False once the body refused a still with live view held across a triplet (CaptureService.capture_triplet).
+        self.burst_hold_ok = True
+        self._start_lock = threading.Lock()
         self._reset_body_state()
 
     def _reset_body_state(self) -> None:
@@ -854,6 +867,7 @@ class GphotoCamera:
             if not drained_async:
                 self._busy.clear()
                 if should_resume and self._alive:
+                    self._quiet_until = time.monotonic() + _LIVE_VIEW_RESUME_S
                     self._resume_preview()
 
         suffix = os.path.splitext(path.name)[1]
@@ -897,12 +911,31 @@ class GphotoCamera:
                 logger.warning("gphoto2 post-shot drain: %s", exc)
             finally:
                 self._busy.clear()
+                self._quiet_until = time.monotonic() + _LIVE_VIEW_RESUME_S
                 if resume_preview:
-                    self._resume_preview()
+                    with self._burst_lock:
+                        held = self._burst
+                        self._resume_owed = held
+                    if not held:
+                        self._resume_preview()
 
         thread = threading.Thread(target=_run, name="gphoto-drain", daemon=True)
         self._post_shot = thread
         thread.start()
+
+    def hold_preview(self, hold: bool) -> None:
+        """Keep live view parked between the stills of one burst, such as a triplet's three.
+
+        The next still would only stop it again, and the body is not ready for it. Release the hold
+        when the burst ends, however it ends: live view then comes back if a still parked it.
+        """
+        with self._burst_lock:
+            self._burst = hold
+            owed = self._resume_owed and not hold
+            if owed:
+                self._resume_owed = False
+        if owed:
+            threading.Thread(target=self._resume_preview, name="gphoto-resume", daemon=True).start()
 
     # ----- live view -------------------------------------------------------------
 
@@ -910,9 +943,10 @@ class GphotoCamera:
         """Bring the parked preview back once the body is out of the still."""
         if not self._alive:
             return
-        time.sleep(1.2)  # let the body finish the scan's teardown before re-entering live view
-        if self._busy.is_set():
-            return
+        # Let the body finish the still's teardown before it re-enters live view.
+        time.sleep(max(0.0, self._quiet_until - time.monotonic()))
+        if not self._alive or self._busy.is_set():
+            return  # a close, or the next still, came while this waited
         self._preview_broken = False
         self._preview_failure_budget = max(_MAX_PREVIEW_FAILURES, 8)
         try:
@@ -927,29 +961,30 @@ class GphotoCamera:
 
     def start(self) -> None:
         self._preview_wanted = True
-        if self.is_running():
-            return
-        self.open()
-        if not self._want_preview:
-            return
-        if self._preview_broken:
-            # A stream already failed on this body while it kept answering. Restarting it turns
-            # one bad preview into a reconnect loop, so refuse until the session is closed. A
-            # reconnect or power cycle clears the flag through _reset_body_state.
-            raise LiveViewUnsupported(self._live_view_refusal())
-        if not self._capabilities.preview:
-            # Refuse instead of letting _preview_loop find out. The body rejects
-            # capture_preview at the device level, and that refusal wedges the PTP session
-            # until the camera is power-cycled (issue #621). Retrying deepens the wedge, so
-            # catch it before the first call.
-            # Publish the settings once on the way out, which is normally the preview loop's
-            # job. Without them the scan window's steppers stay empty and the preset's exposure
-            # cannot resolve to this body's choice indices.
-            self._publish_settings()
-            raise LiveViewUnsupported(self._live_view_refusal())
-        self._stop.clear()
-        self._preview = threading.Thread(target=self._preview_loop, name="gphoto-liveview", daemon=True)
-        self._preview.start()
+        with self._start_lock:  # the resume thread and a caller can arrive together
+            if self.is_running():
+                return
+            self.open()
+            if not self._want_preview:
+                return
+            if self._preview_broken:
+                # A stream already failed on this body while it kept answering. Restarting it turns
+                # one bad preview into a reconnect loop, so refuse until the session is closed. A
+                # reconnect or power cycle clears the flag through _reset_body_state.
+                raise LiveViewUnsupported(self._live_view_refusal())
+            if not self._capabilities.preview:
+                # Refuse instead of letting _preview_loop find out. The body rejects
+                # capture_preview at the device level, and that refusal wedges the PTP session
+                # until the camera is power-cycled (issue #621). Retrying deepens the wedge, so
+                # catch it before the first call.
+                # Publish the settings once on the way out, which is normally the preview loop's
+                # job. Without them the scan window's steppers stay empty and the preset's exposure
+                # cannot resolve to this body's choice indices.
+                self._publish_settings()
+                raise LiveViewUnsupported(self._live_view_refusal())
+            self._stop.clear()
+            self._preview = threading.Thread(target=self._preview_loop, name="gphoto-liveview", daemon=True)
+            self._preview.start()
 
     def _spawn_preview_recovery(self) -> None:
         """Keep trying to bring live view back after a failed resume, without a reconnect."""
@@ -1038,15 +1073,18 @@ class GphotoCamera:
             with self._preview_lock:
                 seq = self._preview_seq
                 data = self._last_preview_jpeg if seq > after_seq else None
+                left = deadline - time.monotonic()
+                if data is None and left > 0 and not self._stop.is_set():
+                    # A published frame wakes this at once; the tick is how a stop gets noticed.
+                    self._preview_lock.wait(min(_PREVIEW_WAIT_TICK_S, left))
+                    continue
             if data is not None:
                 try:
                     frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
                 except Exception:  # noqa: BLE001 — a corrupt frame must not break the wait
                     frame = None
                 return frame, seq
-            if self._stop.is_set() or time.monotonic() >= deadline:
-                return None, seq
-            time.sleep(0.05)
+            return None, seq
 
     def stop(self) -> None:
         self._preview_wanted = False
@@ -1148,6 +1186,7 @@ class GphotoCamera:
         with self._preview_lock:
             self._last_preview_jpeg = data
             self._preview_seq += 1
+            self._preview_lock.notify_all()
         tmp = f"{self._jpeg_path}.part"
         with open(tmp, "wb") as handle:
             handle.write(data)

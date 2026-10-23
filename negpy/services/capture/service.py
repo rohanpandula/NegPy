@@ -32,6 +32,9 @@ logger = get_logger(__name__)
 #: its own (.ARW, .CR3, .NEF) and returns where the file actually landed, so this is only
 #: ever a stem separator.
 _RAW_SUFFIX = ".raw"
+# A still the body refused while live view stayed parked between a triplet's shots is tried once more after this
+# pause, about the drain and resume the shots used to have between them.
+_HELD_BURST_RECOVERY_S = 1.5
 
 ProgressCb = Callable[[float], None]
 LightLevels = tuple[int, int, int, int]  # r, g, b, w
@@ -195,6 +198,11 @@ class CaptureService:
         # Firmware sequencing is opt-in and only for lights that can clock it. It trades the
         # host's settle sleeps for SEQSHOT triggers, which keeps channel timing off the host.
         sequenced = settings.firmware_sync and bool(getattr(self._light, "supports_sequence", False))
+        hold_live_view = getattr(self._camera, "hold_preview", None)
+        if not getattr(self._camera, "burst_hold_ok", True):
+            hold_live_view = None  # this body refused a held still earlier: live view comes back between stills, as before
+        if hold_live_view is not None:
+            hold_live_view(True)  # live view stays parked between the three stills
         try:
             if sequenced:
                 from negpy.services.capture.calibration import shutter_seconds
@@ -248,12 +256,25 @@ class CaptureService:
                 # costs a round trip.
                 first = i == 0
                 same_shutter = not first and settings.shutters is not None and settings.shutters[i] == settings.shutters[i - 1]
-                out_path = self._camera.capture(
-                    stem + _RAW_SUFFIX,
-                    shutter=None if same_shutter else shutter,
-                    iso=settings.iso if first else None,
-                    aperture=settings.aperture if first else None,
-                )
+                try:
+                    out_path = self._camera.capture(
+                        stem + _RAW_SUFFIX,
+                        shutter=None if same_shutter else shutter,
+                        iso=settings.iso if first else None,
+                        aperture=settings.aperture if first else None,
+                    )
+                except Exception as exc:
+                    if hold_live_view is None or first or sequenced:
+                        raise
+                    # Holding live view across the stills is new and unproven on every body. One that refuses a still
+                    # that way gets the old pause and this still once more, and shoots the rest of the session with
+                    # live view between stills again, so a roll never stops on the hold.
+                    logger.warning("capture: %s refused with live view held (%s); retrying with live view between stills", ch.letter, exc)
+                    hold_live_view(False)
+                    hold_live_view = None
+                    setattr(self._camera, "burst_hold_ok", False)
+                    self._sleep(_HELD_BURST_RECOVERY_S)
+                    out_path = self._camera.capture(stem + _RAW_SUFFIX, shutter=shutter)
                 if sequenced and time.perf_counter() - _t1 + settings.inter_exposure_delay_s >= hold:
                     raise CaptureError("Camera exceeded the Dock exposure window; turn off Dock-timed RGB and retry")
                 self._verify_size(out_path, settings)
@@ -279,6 +300,8 @@ class CaptureService:
             paths = _promote_triplet(staged_paths, settings.output_folder)
             ok = True
         finally:
+            if hold_live_view is not None:
+                hold_live_view(False)
             if sequenced:
                 try:
                     self._light.end_sequence()  # type: ignore[attr-defined]

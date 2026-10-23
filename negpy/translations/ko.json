@@ -3256,6 +3256,8 @@
   "{_CUT_NOTICE} on {value} {frames}: up to {worst:.1f} mm of picture lost off the frame tail. Reduce Offset or that frame's own slider, or feed the strip again.": "{value} {frames}: {_CUT_NOTICE}. 프레임 끝에서 최대 {worst:.1f}mm의 사진이 잘립니다. 오프셋이나 그 프레임 자체 슬라이더를 줄이거나 스트립을 다시 넣으세요.",
   "{_active_batch_title} is already running": "{_active_batch_title}이 이미 실행 중입니다.",
   "{caption}, unmixed": "{caption}, 분리됨",
+  "{channels} clipped on frame {frame}. Lower those exposures.": "프레임 {frame}에서 {channels} 채널이 클리핑되었습니다. 해당 노출을 낮추세요.",
+  "{channel} clipped on frame {frame}. Lower the {color} exposure.": "프레임 {frame}에서 {channel} 채널이 클리핑되었습니다. {color} 노출을 낮추세요.",
   "{count} frames need a look": "확인 필요: 프레임 {count}개",
   "{count} masks already carry a tone limit, so set one of them to All to limit this one.": "이미 마스크 {count}개에 톤 제한이 있으므로, 이 마스크를 제한하려면 그중 하나를 모두로 설정하세요.",
   "{count} selected": "{count}개 선택",

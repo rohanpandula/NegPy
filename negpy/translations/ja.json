@@ -3256,6 +3256,8 @@
   "{_CUT_NOTICE} on {value} {frames}: up to {worst:.1f} mm of picture lost off the frame tail. Reduce Offset or that frame's own slider, or feed the strip again.": "{value} {frames} の {_CUT_NOTICE} — フレーム末尾から最大 {worst:.1f} mm の画像が失われます。オフセットまたはそのフレーム自体のスライダーを減らすか、より適切な位置合わせのためにストリップを再フィードします。",
   "{_active_batch_title} is already running": "{_active_batch_title} はすでに実行中です",
   "{caption}, unmixed": "{caption}、分離済み",
+  "{channels} clipped on frame {frame}. Lower those exposures.": "フレーム {frame} で{channels}がクリッピングされました。それらの露光を下げてください。",
+  "{channel} clipped on frame {frame}. Lower the {color} exposure.": "フレーム {frame} で{channel}がクリッピングされました。{color}の露光を下げてください。",
   "{count} frames need a look": "確認が必要：{count} フレーム",
   "{count} masks already carry a tone limit, so set one of them to All to limit this one.": "{count} 個のマスクにすでにトーンリミットがあるため、このマスクを制限するには、そのうちの一つを「すべて」に設定してください。",
   "{count} selected": "{count} 枚選択",

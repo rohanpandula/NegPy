@@ -35,6 +35,11 @@ LIGHT_DELAY_MS = 150
 # CONTHOLD has to be refreshed or the firmware drops the panel after ~60 s.
 HOLD_REFRESH_S = 45.0
 EVENT_POLL_S = 0.4
+# The Dock acknowledges a move before its motor starts. A move waits this long for STATE to report busy.
+MOVE_START_WAIT_S = 0.2
+# Pause between STATE polls while a move runs, and between polls for it to start.
+READY_POLL_S = 0.1
+MOVE_START_POLL_S = 0.02
 
 
 def film_waiting_at_entrance(state: dict) -> bool:
@@ -462,9 +467,29 @@ class LentoDock:
                 reply = self._wait_for(("STATE",), min(1.0, max(0.01, deadline - time.monotonic())))
                 if reply and self.state.get("busy") in ("0", "false"):
                     return
-            time.sleep(0.1)
+            time.sleep(READY_POLL_S)
         self.stop_motion()
         raise RuntimeError("Lento Dock transport did not settle")
+
+    def _wait_motor_start(self) -> None:
+        """Return once STATE reports busy, or after `MOVE_START_WAIT_S` for a move too short to be seen.
+
+        Waiting for the motor to start keeps the first poll of `_wait_ready` from reading the idle
+        state that precedes it.
+        """
+        deadline = time.monotonic() + MOVE_START_WAIT_S
+        while True:
+            with self._lock:
+                self._check_operation()
+                self._drain_input()
+                self._write(b"PING\r\n")
+                reply = self._wait_for(("STATE",), min(1.0, max(0.01, deadline - time.monotonic())))
+                if reply and self.state.get("busy") in ("1", "true"):
+                    return
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(MOVE_START_POLL_S, left))
 
     def _motion(self, command: str, timeout: float = 10.0) -> None:
         with self._moving():
@@ -478,7 +503,7 @@ class LentoDock:
             if reply not in ("OK", command):
                 raise RuntimeError(f"Lento Dock rejected {command}")
             # The ack precedes the motor start; give the Dock time to raise busy before polling.
-            time.sleep(0.2)
+            time.sleep(MOVE_START_WAIT_S)
             self._wait_ready(timeout)
 
     def insert(self) -> None:
@@ -557,7 +582,7 @@ class LentoDock:
                 reply = self._wait_for(("OK", "ERR"), 90.0)
             if reply != "OK":
                 raise RuntimeError(f"Lento Dock rejected a {delta:.2f} mm move")
-            time.sleep(0.2)
+            self._wait_motor_start()
             self._wait_ready()
 
     def nudge_mm(self, delta: float) -> None:
@@ -741,7 +766,7 @@ class LentoDock:
             # An unhomed Dock cannot use WINCLEAR's window coordinates. Once
             # the image gate is empty, its normal eject can release the tail.
             self._request("EJECT", 3.0)
-            time.sleep(0.2)
+            time.sleep(MOVE_START_WAIT_S)
             self._wait_ready(45.0)
             if self.film_present():
                 raise RuntimeError("Dock still reports film after ejecting the tail")

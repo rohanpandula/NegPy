@@ -262,3 +262,21 @@ def test_sequence_overrun_does_not_publish_partial_triplet(tmp_path, monkeypatch
         service.capture_triplet(_settings(tmp_path))
     assert list(tmp_path.glob("*.raw")) == []
     assert light.ends == 1
+
+
+class HoldingCamera(FakeCamera):
+    def __init__(self) -> None:
+        super().__init__()
+        self.holds: list[bool] = []
+
+    def hold_preview(self, hold: bool) -> None:
+        self.holds.append(hold)
+
+
+def test_a_sequenced_triplet_still_parks_live_view_and_releases_it(tmp_path) -> None:
+    # The sequenced branch has a local `hold` of its own, the Dock's hold time in seconds.
+    camera = HoldingCamera()
+
+    CaptureService(FakeSequencedLight(), camera, sleep=lambda _s: None).capture_triplet(_settings(tmp_path))
+
+    assert camera.holds == [True, False]

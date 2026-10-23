@@ -47,6 +47,24 @@ from negpy.services.capture.service import CaptureError, CaptureService, capture
 
 logger = get_logger(__name__)
 
+# Waits on the Auto Roll path, in seconds. Each is the time a part needs to settle: tune it on the rig.
+_LIGHT_SETTLE_S = 0.35  # live view after a change of light colour, before a frame can be trusted
+_NUDGE_SETTLE_S = 0.4  # the film after an Align nudge
+_PREVIEW_START_WAIT_S = 1.5  # live view to start streaming
+_PREVIEW_FRAME_WAIT_S = 1.5  # one live-view frame to arrive
+_HANDOFF_MAX_S = 30.0  # a longer pause between two frames is a pause, not the handoff
+
+
+@dataclass
+class _FrameTimes:
+    """Where one Auto Roll frame spent its seconds, for the summary line in the log."""
+
+    started: float
+    handoff: float = 0.0  # from the last frame's request for this one to its start
+    align: float = 0.0  # the clear-film check and Align
+    exposures: float = 0.0  # the three stills, with the light settles and the Channel Delay
+    advance: float = 0.0  # the film move, its position readings and the film check, on the worker thread
+
 
 @dataclass(frozen=True)
 class CaptureRequest:
@@ -251,6 +269,9 @@ class CaptureWorker(QObject):
     #: session. Always fires, so the sidebar's pending-write gate on Scan cannot stick.
     camera_setting_applied = pyqtSignal(str)
     finished = pyqtSignal(list)  # [red_path, green_path, blue_path]
+    #: A frame's exposure clipped: (RAW paths, frame number, {letter: clipped share of the middle of the frame}).
+    #: Only a frame that clipped reports, and it comes seconds after `finished`.
+    clipping_checked = pyqtSignal(list, int, object)
     cancelled = pyqtSignal()
     error = pyqtSignal(str)
     status = pyqtSignal(str)
@@ -296,6 +317,10 @@ class CaptureWorker(QObject):
         self._strip_frames = 0  # frames scanned on the strip in the gate, since Auto Roll started or the roll last ended
         self._spacing = RollSpacing()
         self._centered = False  # Auto Align centered the frame being shot
+        self._settled_levels: Optional[tuple[int, int, int]] = None  # the light colour live view has already settled on
+        self._times: Optional[_FrameTimes] = None
+        self._scan_asked_at: Optional[float] = None  # when the last frame asked for the next one
+        self._clip_lock = threading.Lock()  # one frame's RAW files are unpacked at a time
         self._autoroll_session = False  # the last capture request ran with Auto Roll on
         self._clear_on_roll_end = True
         self._busy = threading.Event()
@@ -725,14 +750,15 @@ class CaptureWorker(QObject):
                 except Exception:  # noqa: BLE001
                     pass
                 return False
-            deadline = time.monotonic() + 1.5
+            deadline = time.monotonic() + _PREVIEW_START_WAIT_S
             while not camera.is_running() and time.monotonic() < deadline:
                 time.sleep(0.05)
         if not camera.is_running():
             self.status.emit(tr("Align: live view is not available."))
             return False
         light.set_color(r=levels[0], g=levels[1], b=levels[2])
-        time.sleep(0.35)
+        if self._settled_levels != tuple(levels):  # the clear-film check has just settled this colour
+            time.sleep(_LIGHT_SETTLE_S)
         seq = camera.preview_sequence()
 
         def _measure(settle: bool = False):
@@ -740,8 +766,8 @@ class CaptureWorker(QObject):
             if settle:
                 # The first preview after a move can have been exposed while the film still slid,
                 # and it reads as a move that barely happened: measure the one after it.
-                _, seq = camera.wait_preview_frame(seq, timeout=1.5)
-            frame, seq = camera.wait_preview_frame(seq, timeout=1.5)
+                _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+            frame, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
             if frame is None:
                 return None
             self.dock_event.emit("alignment_preview", {"frame": frame})
@@ -760,7 +786,7 @@ class CaptureWorker(QObject):
         # A short known move reveals both the direction and the preview's mm-per-mm response.
         self.status.emit(tr("Align: measuring…"))
         light.nudge_mm(0.8)
-        time.sleep(0.4)
+        time.sleep(_NUDGE_SETTLE_S)
         second = _measure(settle=True)
         if second is None or second.confidence < 0.25:
             light.nudge_mm(-0.8)
@@ -786,7 +812,7 @@ class CaptureWorker(QObject):
                 break
             self._align_moved = True
             light.nudge_mm(delta)
-            time.sleep(0.4)
+            time.sleep(_NUDGE_SETTLE_S)
             measured = _measure(settle=True)
             if measured is None or measured.confidence < 0.25:
                 self._align_slope = None
@@ -836,6 +862,7 @@ class CaptureWorker(QObject):
         advance = getattr(light, "advance", None)
         if advance is None:
             return
+        started = time.perf_counter()
         if req.autoroll and req.expected_frames and self._strip_frames >= req.expected_frames:
             self._end_roll(force=True)
             self.dock_event.emit("roll_end", {})
@@ -873,6 +900,7 @@ class CaptureWorker(QObject):
                         "auto roll: frame %d of %d, scanning on despite the roll-end reading", self._strip_frames, req.expected_frames
                     )
                 logger.info("requesting the next Auto Roll frame")
+                self._scan_asked_at = time.perf_counter()
                 self.scan_requested.emit()
         except Exception as e:
             # A failed advance must not discard RAW files that already landed.
@@ -880,6 +908,8 @@ class CaptureWorker(QObject):
             self.status.emit(tr("Film advance failed: {error}", error=str(e)))
             self.dock_event.emit("advance_failed", {"error": str(e), "stopped": self._cancel.is_set()})
         finally:
+            if self._times is not None:
+                self._times.advance += time.perf_counter() - started
             self.dock_event.emit("transport_idle", {})
 
     @pyqtSlot(CaptureRequest)
@@ -888,6 +918,8 @@ class CaptureWorker(QObject):
         self._busy.set()
         self._roll_ended.clear()
         self._centered = False
+        self._settled_levels = None
+        times = self._times = _FrameTimes(started=_t0, handoff=self._take_handoff(req))
         if req.is_retake:
             self._spacing.break_chain()
         self._clear_on_roll_end = req.clear_on_roll_end
@@ -986,6 +1018,7 @@ class CaptureWorker(QObject):
                 raise CaptureError("Dock capture stopped")
             if req.shutters[0] and hasattr(camera, "prepare_shutter"):
                 camera.prepare_shutter(req.shutters[0])
+            align_started = time.perf_counter()
             if req.autoroll and not req.is_retake and hasattr(camera, "wait_preview_frame") and hasattr(light, "advance"):
                 # Clear leader can still cover the presence sensor. Skip it without
                 # exposing, and let the sensor (or the next picture) decide where to stop.
@@ -999,10 +1032,11 @@ class CaptureWorker(QObject):
                         except LiveViewUnsupported:
                             break
                     light.set_color(r=req.levels[0], g=req.levels[1], b=req.levels[2])
-                    time.sleep(0.35)
+                    time.sleep(_LIGHT_SETTLE_S)
+                    self._settled_levels = tuple(req.levels)
                     # The first JPEG can still show the light/motion transition.
-                    _, seq = camera.wait_preview_frame(camera.preview_sequence(), timeout=1.5)
-                    frame, _ = camera.wait_preview_frame(seq, timeout=1.5)
+                    _, seq = camera.wait_preview_frame(camera.preview_sequence(), timeout=_PREVIEW_FRAME_WAIT_S)
+                    frame, _ = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
                     clear = frame is not None and is_clear_film(frame)
                     logger.info("auto roll clear-film check: %s (preview %s)", clear, "ready" if frame is not None else "unavailable")
                     if not clear:
@@ -1031,6 +1065,7 @@ class CaptureWorker(QObject):
                     # The align moved the film and could not centre it, so the frame would be shot
                     # off-centre: Auto Roll stops for a look instead of saving it.
                     raise CaptureError(f"Frame {req.frame_number} could not be centered. Check the framing, then start Scan to resume.")
+            times.align = time.perf_counter() - align_started
             if _finish_empty_roll():
                 return
             if req.white_mode:  # one broadband white exposure (slide / B&W), no RGB triplet
@@ -1092,6 +1127,7 @@ class CaptureWorker(QObject):
                         )
                     )
                 self._frame_done(req, light)
+                self._check_clipping_later(paths, req.frame_number)
                 self.finished.emit(_with_ir(paths))
                 return
 
@@ -1102,6 +1138,7 @@ class CaptureWorker(QObject):
                 self.channel.emit(letter)
                 self.status.emit(tr("Capturing {value} channel…", value=tr(_names.get(letter, letter))))
 
+            exposures_started = time.perf_counter()
             result = service.capture_triplet(
                 settings,
                 progress=lambda f: self.progress.emit(f * (0.75 if req.infrared else 1.0)),
@@ -1110,8 +1147,11 @@ class CaptureWorker(QObject):
                 before_channel=self._wait_while_paused,
                 end_light=visible_end,
             )
+            times.exposures = time.perf_counter() - exposures_started
 
             self._frame_done(req, light)
+            self._log_frame_times(req)
+            self._check_clipping_later(result.paths, req.frame_number)
             self.finished.emit(_with_ir(result.paths))
         except Exception as e:
             self._cleanup_partial_frame(req)  # keep the folder a clean multiple of 3 for NegPy's grouper
@@ -1124,7 +1164,51 @@ class CaptureWorker(QObject):
             logger.exception("capture failed")
             self.error.emit(str(e))
         finally:
+            self._settled_levels = None
             self._busy.clear()
+
+    def _check_clipping_later(self, paths: list, frame_number: int) -> None:
+        """Check the exposures for clipped highlights on another thread: the unpack must not hold up the next frame."""
+        threading.Thread(target=self._check_clipping, args=(list(paths), frame_number), name="capture-clipping", daemon=True).start()
+
+    def _check_clipping(self, paths: list, frame_number: int) -> None:
+        try:
+            from negpy.services.capture.clipping import clipped_channels
+
+            with self._clip_lock:
+                clipped = clipped_channels(paths)
+        except Exception:  # noqa: BLE001  the check informs the operator and must never end a scan
+            logger.exception("clipping check failed for frame %d", frame_number)
+            return
+        if clipped:
+            logger.warning("frame %d clipped: %s", frame_number, ", ".join(f"{letter} {share:.2%}" for letter, share in clipped.items()))
+            self.clipping_checked.emit(paths, frame_number, clipped)
+
+    def _take_handoff(self, req: CaptureRequest) -> float:
+        """Seconds since the last frame asked for this one. 0 for a first frame, a manual scan or a long pause."""
+        asked, self._scan_asked_at = self._scan_asked_at, None
+        if asked is None or not req.autoroll:
+            return 0.0
+        gap = time.perf_counter() - asked
+        return gap if 0.0 <= gap <= _HANDOFF_MAX_S else 0.0
+
+    def _log_frame_times(self, req: CaptureRequest) -> None:
+        """One line per Auto Roll frame that says where its seconds went."""
+        t = self._times
+        if t is None or not req.autoroll:
+            return
+        total = t.handoff + time.perf_counter() - t.started
+        other = max(0.0, total - t.handoff - t.exposures - t.advance - t.align)
+        logger.info(
+            "auto roll frame %d: exposures %.1f s, advance %.1f s, align %.1f s, handoff %.1f s, other %.1f s, total %.1f s",
+            req.frame_number,
+            t.exposures,
+            t.advance,
+            t.align,
+            t.handoff,
+            other,
+            total,
+        )
 
     def _wait_before_capture(self, delay_s: float) -> None:
         """Hold the first exposure for `delay_s`; Stop ends the wait as a cancellation."""

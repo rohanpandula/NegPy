@@ -2068,3 +2068,274 @@ def test_an_uncentered_frame_ends_the_chain_whatever_its_position_says():
     assert spacing.samples == ()
     spacing.next_advance(75.0, 38.0, True)
     assert spacing.samples == (37.5,)
+
+
+_FRAME_TIMES = (
+    r"auto roll frame (\d+): exposures [\d.]+ s, advance [\d.]+ s, align [\d.]+ s, handoff ([\d.]+) s, other [\d.]+ s, total ([\d.]+) s"
+)
+
+
+def test_each_auto_roll_frame_logs_where_its_seconds_went(qapp, monkeypatch, caplog):
+    import re
+
+    worker = _rig(monkeypatch, _FilmDock(spacing=37.5))
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 1)
+        worker._scan_asked_at -= 2.0  # the sidebar took two seconds to start the frame the first one asked for
+        _roll(worker, 1, first=2)
+
+    first, second = (re.search(_FRAME_TIMES, line) for line in caplog.text.splitlines() if "auto roll frame" in line)
+    assert first and second
+    assert first.group(1) == "1" and float(first.group(2)) == 0.0  # nothing asked for the first frame
+    assert second.group(1) == "2" and float(second.group(2)) == 2.0
+    assert float(second.group(3)) >= 2.0  # the total counts the handoff
+
+
+def test_a_frame_without_auto_roll_logs_no_timing_line(qapp, monkeypatch, caplog):
+    worker = _rig(monkeypatch, _FilmDock(spacing=37.5))
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 1, autoroll=False)
+
+    assert "auto roll frame" not in caplog.text
+
+
+def test_a_pause_between_frames_is_not_a_handoff(qapp, monkeypatch, caplog):
+    import re
+
+    worker = _rig(monkeypatch, _FilmDock(spacing=37.5))
+    _roll(worker, 1)
+    worker._scan_asked_at -= 3600.0  # the next scan came an hour later, by hand
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 1, first=2)
+
+    assert float(re.search(_FRAME_TIMES, caplog.text).group(2)) == 0.0
+
+
+def _align_rig(monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(capture_worker.time, "sleep", sleeps.append)
+    monkeypatch.setattr(capture_worker, "is_clear_film", lambda _frame: False)
+    light = _AlignLight()
+    light.position_mm = 0.0
+    camera = _AlignCamera()
+    camera.light = light
+    worker = CaptureWorker()
+    service = SimpleNamespace(capture_triplet=MagicMock(return_value=SimpleNamespace(paths=["r", "g", "b"])))
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(worker, "_advance_transport", lambda *a: None)
+    monkeypatch.setattr(capture_worker, "CaptureService", lambda *_: service)
+    return worker, sleeps
+
+
+def test_align_does_not_settle_the_light_again_after_the_clear_film_check(qapp, monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    worker, sleeps = _align_rig(monkeypatch)
+
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), autoroll=True, clear_on_roll_end=False))
+
+    # The check lit the same colour and waited; Align then measures a frame of that light.
+    assert sleeps.count(capture_worker._LIGHT_SETTLE_S) == 1
+    assert worker._settled_levels is None  # the exposures change the light, so the next frame settles again
+
+
+def test_align_settles_the_light_itself_when_no_check_came_first(qapp, monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    worker, sleeps = _align_rig(monkeypatch)
+
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), autoroll=False, clear_on_roll_end=False))
+
+    assert sleeps.count(capture_worker._LIGHT_SETTLE_S) == 1
+
+
+class _TimedFilm(_Film):
+    """A Dock-like strip that stamps when each move began and ended, so a test can see what overlapped what."""
+
+    pitch_mm = 38.0
+
+    def __init__(self, move_s=0.05, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.move_s = move_s
+        self.empty_after_move = False  # the sensor reads empty once the film has moved
+        self.began: list[float] = []
+        self.ended: list[float] = []
+        self.rewinds: list[float] = []  # the distances handed to prev()
+
+    def advance(self, distance_mm=None) -> None:
+        self.move_mm(self.pitch_mm if distance_mm is None else distance_mm)
+
+    def prev(self, distance_mm=None) -> None:
+        self.rewinds.append(distance_mm)
+        self.move_mm(-(distance_mm or self.pitch_mm))
+
+    def move_mm(self, delta: float) -> None:
+        self.began.append(time.monotonic())
+        time.sleep(self.move_s)
+        try:
+            super().move_mm(delta)
+        finally:
+            self.ended.append(time.monotonic())
+
+    def film_present(self) -> bool:
+        return not (self.empty_after_move and self.ended)
+
+    def off(self) -> None:
+        pass
+
+
+class _TransferCamera:
+    """Writes each RAW at once, then keeps the blue call open the way the body does while it sends the file."""
+
+    has_exposure_hook = True
+
+    def __init__(self, transfer_s=0.4, fail_after_hook=False, on_blue=None) -> None:
+        self.transfer_s, self.fail_on_blue, self.on_blue = transfer_s, fail_after_hook, on_blue
+        self.hook_at = None
+        self.returns: list[float] = []  # when each call returned; the third is the blue one
+
+    @property
+    def returned_at(self):
+        return self.returns[2]
+
+    def capture(self, out_path, shutter=None, iso=None, aperture=None, on_exposure_start=None):
+        path = os.path.splitext(out_path)[0] + ".ARW"
+        with open(path, "wb") as f:
+            f.write(b"\0" * (9 * 1024 * 1024))
+        if on_exposure_start is not None:
+            self.hook_at = time.monotonic()
+            on_exposure_start()
+        if len(self.returns) % 3 == 2:  # the blue exposure
+            time.sleep(self.transfer_s)  # the file is still on its way
+            if self.on_blue:
+                self.on_blue()
+            if self.fail_on_blue:
+                raise RuntimeError("the body dropped the file")
+        self.returns.append(time.monotonic())
+        return path
+
+
+def _rig_worker(monkeypatch, light, camera):
+    worker = CaptureWorker()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    worker._light, worker._light_port = light, ""
+    return worker
+
+
+def _hear(worker):
+    """What the worker said, in the order it said it. A direct connection keeps a worker thread's signals in line."""
+    from PyQt6.QtCore import Qt
+
+    direct = Qt.ConnectionType.DirectConnection
+    heard = SimpleNamespace(events=[], scans=[], scan_times=[], statuses=[], finished=[], errors=[])
+    worker.dock_event.connect(lambda kind, _fields: heard.events.append(kind), direct)
+    worker.scan_requested.connect(lambda: (heard.scans.append(True), heard.scan_times.append(time.monotonic())), direct)
+    worker.status.connect(heard.statuses.append, direct)
+    worker.finished.connect(heard.finished.append, direct)
+    worker.error.connect(heard.errors.append, direct)
+    return heard
+
+
+def _shoot(worker, tmp_path, frame=1, heard=None, **fields):
+    fields = {"autoalign": False, "autoroll": True, "clear_on_roll_end": False, "settle_s": 0, "shutters": ("1/50",) * 3, **fields}
+    heard = heard or _hear(worker)
+    worker.run_capture(CaptureRequest("Roll", frame, str(tmp_path), (116, 205, 70), **fields))
+    return heard
+
+
+# ---- the clipping check runs beside the capture ------------------------------------------------
+
+
+def _wait_for_checks():
+    import threading
+
+    for thread in threading.enumerate():
+        if thread.name == "capture-clipping":
+            thread.join(5)
+
+
+def _clip_reports(worker):
+    from PyQt6.QtCore import Qt
+
+    reports = []
+    worker.clipping_checked.connect(
+        lambda paths, frame, clipped: reports.append((paths, frame, clipped)), Qt.ConnectionType.DirectConnection
+    )
+    return reports
+
+
+def test_a_clipped_frame_is_reported_while_the_next_one_is_not_held_up(qapp, monkeypatch, tmp_path):
+    import threading
+
+    from negpy.services.capture import clipping
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow_check(paths):
+        started.set()
+        release.wait(5)
+        return {"R": 0.02}
+
+    monkeypatch.setattr(clipping, "clipped_channels", slow_check)
+    worker = _rig_worker(monkeypatch, _TimedFilm(), _TransferCamera(transfer_s=0.0))
+    reports = _clip_reports(worker)
+
+    heard = _shoot(worker, tmp_path, frame=12)  # the check is still waiting, and the capture has finished
+
+    assert started.wait(2) and reports == [] and len(heard.finished) == 1
+    release.set()
+    _wait_for_checks()
+    paths, frame, clipped = reports[0]
+    assert frame == 12 and clipped == {"R": 0.02}
+    assert [os.path.basename(p) for p in paths] == ["Roll_Frame012_R.ARW", "Roll_Frame012_G.ARW", "Roll_Frame012_B.ARW"]
+
+
+def test_a_clean_frame_reports_nothing(qapp, monkeypatch, tmp_path):
+    from negpy.services.capture import clipping
+
+    monkeypatch.setattr(clipping, "clipped_channels", lambda paths: {})
+    worker = _rig_worker(monkeypatch, _TimedFilm(), _TransferCamera(transfer_s=0.0))
+    reports = _clip_reports(worker)
+
+    _shoot(worker, tmp_path)
+    _wait_for_checks()
+
+    assert reports == []
+
+
+def test_a_check_that_fails_leaves_the_scan_alone(qapp, monkeypatch, tmp_path, caplog):
+    from negpy.services.capture import clipping
+
+    def broken(paths):
+        raise MemoryError("no room for the unpack")
+
+    monkeypatch.setattr(clipping, "clipped_channels", broken)
+    worker = _rig_worker(monkeypatch, _TimedFilm(), _TransferCamera(transfer_s=0.0))
+    reports = _clip_reports(worker)
+
+    heard = _shoot(worker, tmp_path)
+    _wait_for_checks()
+
+    assert len(heard.finished) == 1 and not heard.errors and reports == []
+    assert "clipping check failed for frame 1" in caplog.text
+
+
+def test_re_shot_exposures_are_checked_and_a_single_file_frame_is_not(qapp, monkeypatch, tmp_path):
+    from negpy.services.capture import clipping
+
+    checked = []
+    monkeypatch.setattr(clipping, "clipped_channels", lambda paths: checked.append([os.path.basename(p) for p in paths]) or {})
+    worker = _rig_worker(monkeypatch, _TimedFilm(), _TransferCamera(transfer_s=0.0))
+
+    _shoot(worker, tmp_path, autoroll=False, channels=("G", "B"))
+    _shoot(worker, tmp_path, frame=2, autoroll=False, single_capture=True)
+    _wait_for_checks()
+
+    assert checked == [["Roll_Frame001_G.ARW", "Roll_Frame001_B.ARW"]]
