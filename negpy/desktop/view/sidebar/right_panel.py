@@ -388,6 +388,11 @@ class RightPanel(QWidget):
             for attr in section_attrs:
                 self._section_tab_index[attr] = i
 
+        from negpy.desktop.view.widgets.frame_flags import FrameFlagNote
+
+        self.frame_flag_note = FrameFlagNote(self.controller)
+        page_layout.addWidget(self.frame_flag_note)
+        self.frame_flag_note.sync()
         page_layout.addWidget(self.switcher)
         page_layout.addWidget(self.stack, 1)
 

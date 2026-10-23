@@ -333,6 +333,10 @@ class PreviewLoadTask:
     )
     # A cache warm also reads the frame's clear base with this config; None skips the read.
     base_settings: Optional[WorkspaceConfig] = None
+    # Score the frame's focus off the preview this load leaves (services/rendering/sharpness.py). Set for a whole frame
+    # with no score stored yet; the rect is where the picture is in the buffer, from its crop, or None for the middle.
+    measure_sharpness: bool = False
+    sharpness_rect: tuple[float, float, float, float] | None = None
 
 
 class RenderWorker(QObject):
@@ -1263,11 +1267,25 @@ class PreviewLoadWorker(QObject):
     # (file_path, message): the error carries no path, so badge attribution needs this
     load_failed = pyqtSignal(str, str)
     prefetch_finished = pyqtSignal(int, str)
+    # (file_hash, score): a frame's focus, measured off the preview its load left. NaN: nothing in the picture to judge.
+    sharpness_measured = pyqtSignal(str, float)
 
     def __init__(self, preview_service, state: PreviewLoadState | None = None) -> None:
         super().__init__()
         self._preview_service = preview_service
         self._state = state or PreviewLoadState()
+
+    def _measure_sharpness(self, task: PreviewLoadTask, buffer: Any) -> None:
+        """Score the frame the load just left, when the task asks for it. Runs after the buffer has been handed on, so it
+        costs the open nothing, and on the buffer itself, whether that came from a decode, a stored preview or the cache."""
+        if not (task.measure_sharpness and task.file_hash and not task.full_resolution):
+            return
+        from negpy.services.rendering.sharpness import sharpness_score
+
+        try:
+            self.sharpness_measured.emit(task.file_hash, sharpness_score(buffer, task.sharpness_rect))
+        except Exception:
+            logger.exception("Sharpness score failed: %s", task.file_path)
 
     def _is_current(self, task: PreviewLoadTask) -> bool:
         return self._state.is_current(task.generation)
@@ -1312,7 +1330,7 @@ class PreviewLoadWorker(QObject):
                 )
             # Outside the memory gate: the read holds no decode memory, and a foreground decode
             # of this file must not wait on it.
-            if task.base_settings is not None and self._prefetch_is_current(task):
+            if (task.base_settings is not None or task.measure_sharpness) and self._prefetch_is_current(task):
                 cached = self._preview_service.peek_linear_preview(
                     task.file_path,
                     task.workspace_color_space,
@@ -1328,7 +1346,9 @@ class PreviewLoadWorker(QObject):
                 )
                 if cached is not None:
                     buffer, _dims, metadata = cached
-                    read_source_base(buffer, task.base_settings, task.file_hash, metadata.get("orientation", 1))
+                    if task.base_settings is not None:
+                        read_source_base(buffer, task.base_settings, task.file_hash, metadata.get("orientation", 1))
+                    self._measure_sharpness(task, buffer)
         except InterruptedError:
             pass
         except Exception as error:
@@ -1482,6 +1502,7 @@ class PreviewLoadWorker(QObject):
                     metadata.get("detect_preview"),
                     task.generation,
                 )
+                self._measure_sharpness(task, raw)
                 return
             if task.use_splash and not task.full_resolution:
                 # Open the file once; get splash + linear in a single pass.
@@ -1553,6 +1574,7 @@ class PreviewLoadWorker(QObject):
                 metadata.get("detect_preview"),
                 task.generation,
             )
+            self._measure_sharpness(task, raw)
         except InterruptedError:
             return
         except Exception as e:

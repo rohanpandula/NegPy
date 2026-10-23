@@ -160,6 +160,8 @@ Right-click a frame, or use the shortcuts, to **Keep** it (a check) or **Reject*
 
 A mark in the bottom-left corner means the frame is built from several files (a stitch, HDR merge, Trichrome or half frame); hover it for the name. An exclamation mark means the file did not open (click to retry); a small amber dot means the thumbnail is out of date.
 
+A round mark in the top-right corner with an amber dot in a ring means the frame is clearly softer than the rest of its capture roll. NegPy reads each frame's preview once, and compares the frames of one roll as soon as four have been read: a frame under 70% of the roll's typical sharpness is marked. It sees blur wider than about a pixel of the 1600 px preview, so a slight miss of focus does not show. Open the frame and check it, then click **Focus Is Fine** in the Frame tab to remove the mark; no later check puts it back.
+
 The right-click menu also copies, pastes and resets settings, applies them to other frames, shows the file in its folder, and moves files to the Trash (the edit stays).
 
 ### Stitch and HDR
