@@ -289,16 +289,18 @@ def test_a_frame_far_from_the_roll_gets_the_roll_centre_and_a_flag(ctl):
     assert _flags(ctl.state.config) == (True, None) and geometry.crop_from_roll is True
 
 
-def test_a_confident_frame_of_the_rolls_size_is_stored_as_found(ctl):
+def test_a_confident_frame_near_the_rolls_size_takes_it_exactly_and_keeps_its_place(ctl):
     _tight_roll(ctl)
     found = _rect(0.845, 0.752, 0.52, 0.47)
 
     with patch("negpy.desktop.controller.QTimer.singleShot") as later:
         _freeze(ctl, found, weak=False)
 
-    assert ctl.state.config.geometry.crop_rect == found
+    stored = ctl.state.config.geometry.crop_rect
+    assert (stored[2] - stored[0], stored[3] - stored[1]) == pytest.approx((0.84, 0.75), abs=0.002)
+    assert ((stored[0] + stored[2]) / 2, (stored[1] + stored[3]) / 2) == pytest.approx((0.52, 0.47))
     assert _flags(ctl.state.config) == (False, None) and ctl.state.config.geometry.crop_from_roll is False
-    later.assert_not_called()
+    later.assert_called_once()  # the resized crop is not what the render painted
 
 
 def test_a_frame_that_found_no_rect_takes_the_roll_crop_flagged(ctl):

@@ -6,7 +6,14 @@ from dataclasses import replace
 import pytest
 
 from negpy.domain.models import WorkspaceConfig
-from negpy.features.geometry.logic import autocrop_detection_key, place_on_roll, roll_crop, roll_crop_for, target_aspect
+from negpy.features.geometry.logic import (
+    autocrop_detection_key,
+    map_rect_between_orientations,
+    place_on_roll,
+    roll_crop,
+    roll_crop_for,
+    target_aspect,
+)
 
 W, H, CX, CY = 0.84, 0.75, 0.50, 0.46
 
@@ -103,10 +110,17 @@ def test_the_size_tolerance_stays_at_the_floor_however_the_roll_spreads():
 # --- Placing a frame -------------------------------------------------------------------------------------------------
 
 
-def test_a_confident_frame_of_the_rolls_size_stands_wherever_it_sits():
+def test_a_confident_frame_near_the_rolls_size_takes_it_exactly_and_keeps_its_place():
+    roll = tight()
     own = rect(W + 0.01, H - 0.01, 0.55, 0.40)  # within 0.012 in size, far off in centre
 
-    assert place_on_roll(own, False, tight()) == (own, False, False)
+    placed = place_on_roll(own, False, roll)
+
+    assert size(placed.rect) == pytest.approx((roll.width, roll.height))
+    assert centre(placed.rect) == pytest.approx((0.55, 0.40))
+    assert not placed.from_roll and not placed.flagged
+    same = rect(roll.width + 0.001, roll.height)
+    assert place_on_roll(same, False, roll).rect == same  # the same crop: no resize, so no second render
 
 
 def test_a_wrong_size_frame_takes_the_roll_size_around_its_own_centre_unflagged():
@@ -179,9 +193,6 @@ def test_a_capture_frame_reads_its_roll_from_the_frames_crop_donor_would_accept(
 
 
 STRAYS = {
-    "rotation": lambda: frame(4, rect(), rotation=2),
-    "flip-h": lambda: frame(4, rect(), flip_horizontal=True),
-    "flip-v": lambda: frame(4, rect(), flip_vertical=True),
     "ratio": lambda: frame(4, rect(), autocrop_ratio="4:3"),
     "trim": lambda: frame(4, rect(), autocrop_rebate_trim=0.5),
     "roll": lambda: frame(4, rect(), roll="Other"),
@@ -197,6 +208,32 @@ def test_a_frame_of_another_setup_or_roll_or_a_flagged_or_stale_one_is_no_sample
     me = frame(9, None)
 
     assert roll_crop_for(me, [*roll_frames()[:3], STRAYS[stray]()]) is None
+
+
+@pytest.mark.parametrize(
+    "turned",
+    [dict(rotation=2), dict(flip_horizontal=True), dict(flip_vertical=True), dict(rotation=1)],
+    ids=["half-turn", "flip-h", "flip-v", "quarter-turn"],
+)
+def test_a_turned_or_mirrored_frame_is_the_same_film(turned):
+    # 35 mm film has one frame size: a frame shown another way round carries its crop into this frame's orientation.
+    there = (turned.get("rotation", 0), turned.get("flip_horizontal", False), turned.get("flip_vertical", False))
+    moved = map_rect_between_orientations(rect(), (0, False, False), there)
+
+    roll = roll_crop_for(frame(9, None), [*roll_frames()[:3], frame(4, moved, **turned)])
+
+    assert roll is not None
+    assert (roll.width, roll.height, roll.center_x, roll.center_y) == pytest.approx((W, H, CX, CY), abs=0.002)
+
+
+def test_a_rect_carried_between_orientations_lands_on_the_same_film():
+    r = (0.1, 0.2, 0.5, 0.6)
+
+    assert map_rect_between_orientations(r, (0, False, False), (2, False, False)) == pytest.approx((0.5, 0.4, 0.9, 0.8))
+    assert map_rect_between_orientations(r, (0, False, False), (2, True, True)) == pytest.approx(r)  # a half turn is both mirrors
+    for there in [(1, False, False), (3, True, False), (2, False, True)]:
+        back = map_rect_between_orientations(map_rect_between_orientations(r, (0, False, False), there), there, (0, False, False))
+        assert back == pytest.approx(r)
 
 
 def test_the_roll_does_not_learn_from_crops_it_placed_itself():
@@ -260,14 +297,13 @@ def test_with_no_auto_sample_a_hand_drawn_crop_is_judged_by_the_target_shape():
     assert roll_crop([], crops) is None
 
 
-def test_a_roll_reads_the_hand_drawn_crops_of_its_own_setup_only():
+def test_a_roll_reads_the_hand_drawn_crops_of_its_own_film_in_any_orientation():
     me = frame(9, None)
     owner = shaped(0.80)
 
     assert roll_crop_for(me, [*roll_frames(), drawn(5, owner)]).width == pytest.approx(0.80)
-    assert roll_crop_for(me, [*roll_frames(), drawn(6, owner, rotation=2), drawn(7, owner, roll="Other")]).width == pytest.approx(
-        W, abs=0.002
-    )
+    assert roll_crop_for(me, [*roll_frames(), drawn(6, owner, rotation=2)]).width == pytest.approx(0.80)
+    assert roll_crop_for(me, [*roll_frames(), drawn(7, owner, roll="Other")]).width == pytest.approx(W, abs=0.002)
 
 
 def test_target_aspect_is_the_crop_shape_in_normalized_units():

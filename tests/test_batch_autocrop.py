@@ -1042,25 +1042,44 @@ def test_a_hand_drawn_crop_of_another_setup_teaches_nothing() -> None:
     assert all(crop.crop_rect == pytest.approx((0.1, 0.1, 0.9, 0.9)) for crop in resolved)
 
 
-def test_frames_of_different_setups_do_not_share_a_roll() -> None:
+def _setup(rotation=0, roll="R", horizontal=False, vertical=False) -> tuple:
+    """A frame's logic.roll_setup: capture roll, rotation, mirrors, ratio, mode and rebate trim."""
+    return (roll, rotation, horizontal, vertical, "3:2", "image", 1.0)
+
+
+def test_a_turned_frame_shares_its_rolls_crop_and_another_roll_does_not() -> None:
     evidence = [*_agreeing_roll(), _edgeless()]
-    groups = {item.key: ("R", 0) for item in evidence}
-    groups["edgeless"] = ("R", 2)  # another rotation: its own roll has no crops
+    groups = {item.key: _setup() for item in evidence}
 
-    assert "edgeless" not in {c.key for c in resolve_roll_crops(evidence, safety_border=0.0, groups=groups)}
-    assert "edgeless" in {c.key for c in resolve_roll_crops(evidence, safety_border=0.0, groups={**groups, "edgeless": ("R", 0)})}
+    turned = {c.key: c for c in resolve_roll_crops(evidence, safety_border=0.0, groups={**groups, "edgeless": _setup(rotation=2)})}
+    other = {c.key for c in resolve_roll_crops(evidence, safety_border=0.0, groups={**groups, "edgeless": _setup(roll="S")})}
+
+    assert turned["edgeless"].crop_rect == pytest.approx((0.1, 0.1, 0.9, 0.9))  # centred, so half a turn leaves it in place
+    assert "edgeless" not in other
 
 
-def test_each_setup_is_judged_by_its_own_roll_when_the_selection_mixes_them() -> None:
+def test_a_portrait_frame_takes_the_rolls_size_a_quarter_turn_round() -> None:
+    # Turned to portrait, the frame crops on its own and missed the roll's size; it is the same film, turned.
+    portrait = _evidence("portrait", roi=None, fallback_roi=(130, 870, 80, 940), reason="unsupported_orientation")
+    groups = {**{e.key: _setup() for e in _agreeing_roll()}, "portrait": _setup(rotation=1)}
+
+    crop = {c.key: c for c in resolve_roll_crops([*_agreeing_roll(), portrait], safety_border=0.0, groups=groups)}["portrait"]
+
+    width, height = crop.crop_rect[2] - crop.crop_rect[0], crop.crop_rect[3] - crop.crop_rect[1]
+    assert (width, height) == pytest.approx((0.8, 0.8))  # the roll's 0.8 by 0.8, turned
+    assert crop.from_roll is True
+
+
+def test_a_roll_pools_every_orientation_carried_into_each_frames_own() -> None:
     upright = [_evidence(f"up-{i}", roi=(60, 860, 100, 900)) for i in range(5)]
-    turned = [_evidence(f"turned-{i}", roi=(140, 940, 100, 900)) for i in range(5)]  # the film sits lower in this setup
+    turned = [_evidence(f"turned-{i}", roi=(140, 940, 100, 900)) for i in range(2)]  # the same film, shown half a turn round
     evidence = [*upright, *turned, _edgeless("edgeless")]
-    groups = {**{e.key: ("R", 0) for e in upright}, **{e.key: ("R", 2) for e in turned}, "edgeless": ("R", 2)}
+    groups = {**{e.key: _setup() for e in upright}, **{e.key: _setup(rotation=2) for e in turned}, "edgeless": _setup(rotation=2)}
 
     resolved = {c.key: c for c in resolve_roll_crops(evidence, safety_border=0.0, groups=groups)}
 
+    # Two turned frames are no roll of their own; carried over, the upright five make one.
     assert resolved["edgeless"].crop_rect == pytest.approx((0.1, 0.14, 0.9, 0.94))
-    assert build_roll_template(evidence).top_mad > 0.01  # pooled across setups, the template is not tight
 
 
 def test_the_roll_does_not_place_a_frame_whose_angle_it_overrode() -> None:

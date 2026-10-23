@@ -17,8 +17,6 @@ from negpy.domain.types import ROI, ImageBuffer
 from negpy.features.geometry.logic import (
     BORDER_SIDES,
     AutocropDetection,
-    _ROLL_MAX_MAD,
-    _ROLL_MIN_SAMPLES,
     _TRUSTED_CONFIDENCE,
     _closest_standard_ratio,
     _detection_luma,
@@ -31,8 +29,12 @@ from negpy.features.geometry.logic import (
     enforce_roi_aspect_ratio,
     measure_film_border,
     measure_film_edges,
+    RollCrop,
+    film_key,
+    map_rect_between_orientations,
     place_on_roll,
     roll_crop,
+    setup_orientation,
     target_aspect,
 )
 from negpy.features.geometry.models import FINE_ROTATION_LIMIT
@@ -128,7 +130,6 @@ class RollCropTemplate:
     width_mad: float
     center_mad: float
     top_mad: float
-    height_mad: float
     angle_mad: float
     confidence: float
     sample_count: int
@@ -138,12 +139,6 @@ class RollCropTemplate:
     # Built from threshold boxes because no frame in the roll found a film box. The rect it
     # carries is close to the whole frame, so only the border inset makes a crop of it.
     from_fallback: bool = False
-
-    @property
-    def tight(self) -> bool:
-        """Measured film boxes, enough of them and none spread wide: the template may place frames (logic.roll_crop)."""
-        spread = max(self.width_mad, self.height_mad, self.center_mad, self.top_mad)
-        return not self.from_fallback and self.sample_count >= _ROLL_MIN_SAMPLES and spread <= _ROLL_MAX_MAD
 
 
 @dataclass(frozen=True)
@@ -565,7 +560,6 @@ def build_roll_template(evidence: Sequence[CropEvidence]) -> RollCropTemplate | 
         width_mad=_mad(widths),
         center_mad=_mad(centers),
         top_mad=_mad(tops),
-        height_mad=_mad(heights),
         angle_mad=_mad(angles),
         confidence=float(np.median([item.confidence for item in kept_items])),
         sample_count=len(kept_items),
@@ -845,30 +839,45 @@ def _follow_the_roll(
     groups: Mapping[str, tuple],
     hand_crops: Sequence[tuple[tuple, tuple[float, float, float, float]]],
 ) -> list[ResolvedCrop]:
-    """Place each roll's frames by its crop (logic.place_on_roll) once the roll is tight. A roll is the frames of one group
-    and ratio whose own template is tight; its samples are their confident crops and the fitting hand-drawn ones.
-    *recentred* names weak frames the template re-centred, *held* the frames left as resolved."""
+    """Place each roll's frames by its crop (logic.place_on_roll) once the roll is tight. A roll is the frames of one
+    capture roll, ratio, mode and rebate trim however each is turned: their confident crops and the fitting hand-drawn
+    ones, carried into each frame's orientation. *recentred* names weak frames the template re-centred, *held* the frames
+    left as resolved."""
     by_key = {crop.key: crop for crop in results}
     rolls: dict[tuple, list[CropEvidence]] = {}
     for item in evidence:
-        if item.reason != "unsupported_orientation":
-            rolls.setdefault((groups.get(item.key, ()), item.target_ratio), []).append(item)
+        # A portrait frame is the same film a quarter-turn round, so it shares the roll; it takes no part in the template.
+        rolls.setdefault((film_key(groups.get(item.key, ())), item.target_ratio), []).append(item)
     placed: dict[str, ResolvedCrop] = {}
-    for (group, ratio), frames in rolls.items():
-        template, own = templates.get(ratio), build_roll_template(frames)
-        if template is None or own is None or not own.tight:
+    for (film, ratio), frames in rolls.items():
+        template = templates.get(ratio)
+        # Boxes that all came from the threshold fallback agree on a near-whole-frame crop, which places nothing.
+        if template is None or template.from_fallback:
             continue
-        height, width = frames[0].canvas_shape
         frames = [f for f in frames if f.key not in held]
-        roll = roll_crop(
-            [by_key[f.key].crop_rect for f in frames if f.key in by_key and not by_key[f.key].uncertain],
-            [rect for hand_group, rect in hand_crops if hand_group == group],
-            target_aspect(ratio, (width, height)),
-        )
-        if roll is None:
-            continue
+        # Measurements only: a crop the template widened or re-centred agrees with the roll because the template made it.
+        samples = [
+            (setup_orientation(groups.get(f.key, ())), by_key[f.key].crop_rect)
+            for f in frames
+            if f.key in by_key and not by_key[f.key].uncertain and not by_key[f.key].calibrated
+        ]
+        drawn = [(setup_orientation(group), rect) for group, rect in hand_crops if film_key(group) == film]
+        roll_by_orientation: dict[tuple, RollCrop | None] = {}
         for frame in frames:
+            here = setup_orientation(groups.get(frame.key, ()))
+            if here not in roll_by_orientation:
+                height, width = frame.canvas_shape
+                roll_by_orientation[here] = roll_crop(
+                    [map_rect_between_orientations(rect, there, here) for there, rect in samples],
+                    [map_rect_between_orientations(rect, there, here) for there, rect in drawn],
+                    target_aspect(ratio, (width, height)),
+                )
+            roll = roll_by_orientation[here]
+            if roll is None:
+                continue
             crop = by_key.get(frame.key)
+            if crop is None and frame.reason == "unsupported_orientation":
+                continue  # the template's angle was fitted on landscape frames, so it gives a portrait one none
             if crop is None:
                 placed[frame.key] = ResolvedCrop(
                     key=frame.key,
@@ -882,7 +891,7 @@ def _follow_the_roll(
                 continue
             rect, from_roll, flagged = place_on_roll(crop.crop_rect, crop.uncertain, roll)
             uncertain = flagged or (crop.uncertain and frame.key in recentred)
-            if from_roll or uncertain != crop.uncertain:
+            if rect != crop.crop_rect or uncertain != crop.uncertain:
                 placed[frame.key] = replace(
                     crop, crop_rect=rect, calibrated=crop.calibrated or from_roll, uncertain=uncertain, from_roll=from_roll
                 )

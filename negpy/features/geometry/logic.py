@@ -2426,6 +2426,8 @@ _ROLL_MAX_MAD = 0.01
 # detection noise moves it. Its centre moves with the transport, so that tolerance widens to this many of the roll's MADs.
 _ROLL_TOL_FLOOR = 0.012
 _ROLL_TOL_MADS = 4.0
+# Sizes this close are the same crop; resizing one would only cost a second render.
+_ROLL_SAME_SIZE = 0.002
 # A hand-drawn crop teaches the roll only when shaped like its frames and near their size, so an artistic crop does not.
 _HAND_ASPECT_TOL = 0.02
 _HAND_SIZE_TOL = 0.10
@@ -2526,29 +2528,72 @@ def _rect_at(center_x: float, center_y: float, width: float, height: float) -> T
 
 def place_on_roll(rect: Optional[Tuple[float, float, float, float]], weak: bool, roll: RollCrop) -> RollPlacement:
     """Where a tight *roll* puts a frame with crop *rect* (None: it has none), *weak* when its edges read only weakly.
-    A confident rect of the roll's size stands. Any other takes the roll's size and keeps its own centre where that is
-    within tolerance, else the roll's. Only a centre the roll supplied is flagged; a frame with no rect takes the roll's."""
+    Every frame takes the roll's size: 35 mm film has one frame size, so the crops of a roll should not differ by the
+    detector's noise. A confident rect near that size keeps its own centre and counts as measured. Any other keeps its
+    own centre where that is within tolerance, else takes the roll's. Only a centre the roll supplied is flagged; a frame
+    with no rect takes the roll's."""
     if rect is None:
         return RollPlacement(_rect_at(roll.center_x, roll.center_y, roll.width, roll.height), True, True)
     tol_w, tol_h, tol_x, tol_y = roll.tol
     w, h = rect[2] - rect[0], rect[3] - rect[1]
-    if not weak and abs(w - roll.width) <= tol_w and abs(h - roll.height) <= tol_h:
-        return RollPlacement(rect, False, False)
     cx, cy = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
+    if not weak and abs(w - roll.width) <= tol_w and abs(h - roll.height) <= tol_h:
+        if abs(w - roll.width) <= _ROLL_SAME_SIZE and abs(h - roll.height) <= _ROLL_SAME_SIZE:
+            return RollPlacement(rect, False, False)
+        return RollPlacement(_rect_at(cx, cy, roll.width, roll.height), False, False)
     on_x, on_y = abs(cx - roll.center_x) <= tol_x, abs(cy - roll.center_y) <= tol_y
     placed = _rect_at(cx if on_x else roll.center_x, cy if on_y else roll.center_y, roll.width, roll.height)
     return RollPlacement(placed, True, not (on_x and on_y))
 
 
+def film_key(setup: tuple) -> tuple:
+    """roll_setup less the orientation: the frames of one capture roll that share a frame size, however each is turned."""
+    return (setup[0], *setup[4:]) if setup else ()
+
+
+def setup_orientation(setup: tuple) -> Tuple[int, bool, bool]:
+    """The rotation and mirrors in a roll_setup."""
+    return (setup[1], setup[2], setup[3]) if setup else (0, False, False)
+
+
+def map_rect_between_orientations(
+    rect: Tuple[float, float, float, float], src: Tuple[int, bool, bool], dst: Tuple[int, bool, bool]
+) -> Tuple[float, float, float, float]:
+    """*rect*, on a frame shown turned and mirrored as *src* (rotation, flip_horizontal, flip_vertical), where it falls on
+    one shown as *dst*. The pipeline turns, then mirrors, so src comes off in reverse order before dst goes on. Exact
+    for the quarter-turns and mirrors; a frame's own fine rotation or keystone is left out."""
+    if src == dst:
+        return rect
+    rotation, horizontal, vertical = src
+    if vertical:
+        rect = mirror_normalized_rect(rect, False)
+    if horizontal:
+        rect = mirror_normalized_rect(rect, True)
+    rect = rotate_normalized_rect(rect, dst[0] - rotation)
+    if dst[1]:
+        rect = mirror_normalized_rect(rect, True)
+    if dst[2]:
+        rect = mirror_normalized_rect(rect, False)
+    return rect
+
+
 def roll_crop_for(config: "WorkspaceConfig", frames: Iterable["WorkspaceConfig"], aspect: Optional[float] = None) -> Optional[RollCrop]:
-    """The tight crop config's capture roll agrees on, from the saved edits of *frames*. Its auto samples are the frames
-    crop_donor accepts, less the roll's own placements; its hand-drawn ones are the roll's drawn crops of the same setup."""
+    """The tight crop config's capture roll agrees on, from the saved edits of *frames*. Its samples are the roll's measured
+    auto crops, less its own placements, and its drawn crops, of every orientation: a turned or mirrored frame is the
+    same film, so its crop is carried into config's orientation rather than starting a roll of its own."""
     if not config.metadata.capture_roll:
         return None
     setup = roll_setup(config)
-    peers = [f for f in frames if roll_setup(f) == setup]
-    autos = [f.geometry.crop_rect for f in peers if _measured_crop(f) and not f.geometry.crop_from_roll]
-    drawn = [f.geometry.crop_rect for f in peers if has_manual_crop(f.geometry)]
+    film, here = film_key(setup), setup_orientation(setup)
+    autos, drawn = [], []
+    for f in frames:
+        theirs = roll_setup(f)
+        if film_key(theirs) != film:
+            continue
+        if _measured_crop(f) and not f.geometry.crop_from_roll:
+            autos.append(map_rect_between_orientations(f.geometry.crop_rect, setup_orientation(theirs), here))
+        elif has_manual_crop(f.geometry):
+            drawn.append(map_rect_between_orientations(f.geometry.crop_rect, setup_orientation(theirs), here))
     return roll_crop(autos, drawn, aspect)
 
 
