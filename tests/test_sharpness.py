@@ -234,3 +234,10 @@ def test_the_files_that_use_it_import_it_inside_their_functions():
 
 def test_the_score_version_is_stored_beside_the_scores():
     assert isinstance(sharpness.SCORE_VERSION, int) and sharpness.SCORE_VERSION >= 1
+
+
+def test_a_roll_can_set_its_own_soft_ratio():
+    # The redesign's Soft Below roll setting arrives as this ratio.
+    scores = {1: 1.0, 2: 1.0, 3: 1.0, 4: 0.8}
+    assert soft_frames(scores) == set()
+    assert soft_frames(scores, ratio=0.85) == {4}
