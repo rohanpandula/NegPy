@@ -89,6 +89,17 @@ def test_the_tolerance_is_a_floor_until_four_mads_is_wider():
     assert wide is not None and wide.tol[2] == pytest.approx(0.016) and wide.tol[3] == 0.012
 
 
+def test_the_size_tolerance_stays_at_the_floor_however_the_roll_spreads():
+    # Crop All Frames trims each frame's border on its own, and on a real roll that spread the widths to a MAD of 0.005,
+    # which let frames 2% off stand. The gate does not change size between frames, so they take the roll's.
+    noisy = roll_crop([rect(w=W + d) for d in (-0.01, -0.005, 0.0, 0.005, 0.01, 0.0)])  # width MAD 0.005
+
+    assert noisy is not None and noisy.tol[:2] == (0.012, 0.012)
+    placed = place_on_roll(rect(w=W - 0.018), False, noisy)
+    assert placed.from_roll and not placed.flagged
+    assert placed.rect[2] - placed.rect[0] == pytest.approx(noisy.width)
+
+
 # --- Placing a frame -------------------------------------------------------------------------------------------------
 
 

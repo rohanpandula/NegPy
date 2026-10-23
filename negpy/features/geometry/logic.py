@@ -2422,7 +2422,8 @@ def crop_donor(config: "WorkspaceConfig", frames: Iterable["WorkspaceConfig"]) -
 _ROLL_MIN_SAMPLES = 4
 # A roll whose crops spread wider than this (MAD, any dimension) is one the Dock did not hold, and places nothing.
 _ROLL_MAX_MAD = 0.01
-# A frame matches the roll in a dimension within the larger of this floor and this many MADs.
+# A frame matches the roll's size within this floor: the size is the camera's gate, the same on every frame, so only
+# detection noise moves it. Its centre moves with the transport, so that tolerance widens to this many of the roll's MADs.
 _ROLL_TOL_FLOOR = 0.012
 _ROLL_TOL_MADS = 4.0
 # A hand-drawn crop teaches the roll only when shaped like its frames and near their size, so an artistic crop does not.
@@ -2511,7 +2512,7 @@ def roll_crop(
         return None
     median = np.median(dims, axis=0)
     width, height = np.median(_extent(taught)[:, :2], axis=0) if taught else median[:2]
-    tol = tuple(max(_ROLL_TOL_FLOOR, _ROLL_TOL_MADS * s) for s in spread)
+    tol = (_ROLL_TOL_FLOOR, _ROLL_TOL_FLOOR, *(max(_ROLL_TOL_FLOOR, _ROLL_TOL_MADS * s) for s in spread[2:]))
     return RollCrop(float(width), float(height), float(median[2]), float(median[3]), tol)
 
 
