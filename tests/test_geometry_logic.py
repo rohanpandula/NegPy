@@ -1110,6 +1110,26 @@ def test_toggle_flip_mirrors_crop_rect():
     assert toggle_flip(flipped_h, horizontal=True).crop_rect == approx(geo.crop_rect)
 
 
+def test_a_turn_or_a_mirror_keeps_a_current_auto_crop_current():
+    # The moved rect is the detection carried exactly, so Auto Crop must not detect again and land elsewhere.
+    from dataclasses import replace
+
+    from negpy.features.geometry.logic import autocrop_detection_key
+
+    geo = GeometryConfig(crop_rect=(0.1, 0.2, 0.7, 0.6), crop_from_auto=True)
+    geo = replace(geo, crop_detect_key=autocrop_detection_key(geo))
+    turned, _ = rotate_geometry_and_analysis(geo, None, 1)
+    for moved in (turned, toggle_flip(geo, horizontal=True), toggle_flip(geo, horizontal=False)):
+        assert moved.crop_detect_key == autocrop_detection_key(moved) != geo.crop_detect_key
+
+
+def test_a_turn_leaves_a_stale_or_drawn_crop_as_it_was():
+    stale = GeometryConfig(crop_rect=(0.1, 0.2, 0.7, 0.6), crop_from_auto=True, crop_detect_key="old")
+    drawn = GeometryConfig(crop_rect=(0.1, 0.2, 0.7, 0.6), crop_from_auto=False, crop_detect_key="")
+    assert rotate_geometry_and_analysis(stale, None, 1)[0].crop_detect_key == "old"
+    assert rotate_geometry_and_analysis(drawn, None, 1)[0].crop_detect_key == ""
+
+
 # ── rotate/flip fan-out (geometry + analysis rect, no WorkspaceConfig) ───
 
 

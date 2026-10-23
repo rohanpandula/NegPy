@@ -2892,7 +2892,7 @@ def rotate_geometry_and_analysis(
     if geo.crop_rect is not None:
         new_geo = replace(new_geo, crop_rect=rotate_normalized_rect(geo.crop_rect, direction))
     new_rect = rotate_normalized_rect(analysis_rect, direction) if analysis_rect is not None else None
-    return new_geo, new_rect
+    return _carry_auto_crop(geo, new_geo), new_rect
 
 
 def toggle_flip(geo: GeometryConfig, horizontal: bool) -> GeometryConfig:
@@ -2913,7 +2913,16 @@ def toggle_flip(geo: GeometryConfig, horizontal: bool) -> GeometryConfig:
         new_geo = replace(new_geo, fine_rotation=-geo.fine_rotation)
     if geo.crop_rect is not None:
         new_geo = replace(new_geo, crop_rect=mirror_normalized_rect(geo.crop_rect, horizontal))
-    return new_geo
+    return _carry_auto_crop(geo, new_geo)
+
+
+def _carry_auto_crop(before: GeometryConfig, after: GeometryConfig) -> GeometryConfig:
+    """*after*, with a current auto crop's detection key moved to it. A quarter-turn or a mirror carries the rect exactly
+    with the picture, so it is still what detection finds. Left on the old key, the next render detected again on the
+    turned frame and the crop landed somewhere else."""
+    if before.crop_from_auto and before.crop_rect is not None and before.crop_detect_key == autocrop_detection_key(before):
+        return replace(after, crop_detect_key=autocrop_detection_key(after))
+    return after
 
 
 def flip_geometry_and_analysis(
