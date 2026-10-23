@@ -1271,6 +1271,15 @@ class AppController(QObject):
         self.poll_light_temp_requested.connect(self.capture_worker.poll_light_temp)
         self.capture_worker.light_temp_polled.connect(self.light_temp_polled.emit)
 
+        from negpy.desktop.alert_listener import AlertListener
+
+        self._alert_listener = AlertListener(self.session)
+        # Not capture_cancelled: a lost Dock cancels the capture too, and its alert must still post.
+        self.capture_requested.connect(self._alert_listener.started)
+        self.capture_finished.connect(self._alert_listener.finished)
+        self.capture_error.connect(self._alert_listener.failed)
+        self.capture_dock_event.connect(self._alert_listener.dock_event)
+
         self.session.active_file_changing.connect(self._update_thumbnail_from_state)
         self.session.session_emptied.connect(self._render_memo.clear)
         self.session.session_emptied.connect(self._strip_memo.clear)
@@ -7169,6 +7178,8 @@ class AppController(QObject):
     def capture_transport(self, action: str, port: str = "") -> None:
         """Insert/eject/stop film on a Lento Dock."""
         self._ensure_capture_thread()
+        if action in ("stop", "rollarm off"):
+            self._alert_listener.stopped_by_owner()
         if action == "stop":
             self.capture_worker.cancel()
             return
@@ -7183,6 +7194,7 @@ class AppController(QObject):
         self.capture_requested.emit(req)
 
     def cancel_capture(self) -> None:
+        self._alert_listener.stopped_by_owner()
         self.capture_worker.cancel()
 
     def start_live_view(self, req: LiveViewRequest) -> None:

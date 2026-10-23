@@ -56,7 +56,7 @@ from PyQt6.QtWidgets import (
 
 from negpy.kernel.system.text import count_of
 from negpy.desktop.controller import AppController
-from negpy.desktop.session import AppState, composite_kind, needs_a_look
+from negpy.desktop.session import AppState, composite_kind, flagged_count
 from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
 from negpy.desktop.view.confirm import (
     prompt_delete_scene,
@@ -1924,7 +1924,7 @@ class FileBrowser(QWidget):
 
     def _flagged_count(self) -> int:
         """How many loaded frames need a look, whichever filter shows them."""
-        return sum(1 for f in self.session.state.uploaded_files if needs_a_look(f))
+        return flagged_count(self.session.state.uploaded_files)
 
     def _update_review(self) -> None:
         """The count of frames that need a look and its arrows, which show while a frame needs one or Needs You is on."""

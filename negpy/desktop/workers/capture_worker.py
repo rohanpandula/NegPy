@@ -878,6 +878,7 @@ class CaptureWorker(QObject):
             # A failed advance must not discard RAW files that already landed.
             self._spacing.break_chain()
             self.status.emit(tr("Film advance failed: {error}", error=str(e)))
+            self.dock_event.emit("advance_failed", {"error": str(e), "stopped": self._cancel.is_set()})
         finally:
             self.dock_event.emit("transport_idle", {})
 
