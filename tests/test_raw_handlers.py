@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -12,7 +12,7 @@ import tifffile
 
 from negpy.infrastructure.loaders.factory import LoaderFactory
 from negpy.infrastructure.loaders.rawpy_loader import RawpyLoader, _streaming_linearraw_memory_estimate
-from negpy.services.rendering.prefetch_policy import decide_prefetch
+from negpy.services.rendering.prefetch_policy import decide_prefetch, triplet_estimate
 from negpy.services.rendering.preview_cache import PreviewCacheUsage
 from negpy.infrastructure.loaders.tiff_loader import NonStandardFileWrapper
 from negpy.features.process.models import DemosaicMode
@@ -258,6 +258,32 @@ def test_libraw_dng_prefetch_uses_the_whole_decode_estimate():
 
         factory = LoaderFactory()
         assert factory.estimate_linear_preview_prefetch_memory(path, 1600) == factory.estimate_preview_memory(path, 1600)
+
+
+def test_a_libraw_file_with_no_header_size_is_sized_from_its_sensor(tmp_path):
+    path = tmp_path / "scan.raf"
+    path.write_bytes(b"x" * 1024)
+
+    def sensor(width, height):
+        raw = MagicMock()
+        raw.__enter__.return_value = raw
+        raw.sizes = SimpleNamespace(raw_width=width, raw_height=height)
+        return patch("negpy.infrastructure.loaders.rawpy_loader.rawpy.imread", return_value=raw)
+
+    factory = LoaderFactory()
+    with sensor(11808, 8754):
+        large = factory.estimate_linear_preview_prefetch_memory(str(path), 1600)
+        explicit = factory.estimate_linear_preview_prefetch_memory(str(path), 1600, auto_demosaic=False)
+    with sensor(7752, 5176):
+        small = factory.estimate_linear_preview_prefetch_memory(str(path), 1600)
+
+    assert large.source_dimensions == (11808, 8754)
+    assert large.temporary_bytes == 11808 * 8754 * 16  # a Bayer sensor decodes at half size
+    assert small.temporary_bytes == 7752 * 5176 * 40  # a sensor this small may be X-Trans, which decodes at full size
+    assert explicit.source_dimensions is None  # an explicit demosaic decodes at full size: the whole-decode estimate stands
+    free = PreviewCacheUsage(0, 0, 8, 1_200_000_000, 0, 0)
+    assert decide_prefetch(large, free, 4 * 1024**3, integrated_gpu=False).allowed
+    assert decide_prefetch(triplet_estimate([large] * 3), free, 8 * 1024**3, integrated_gpu=False).allowed
 
 
 def test_large_segmented_linearraw_uses_bounded_memory_estimate():

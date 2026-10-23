@@ -48,8 +48,9 @@ logger = get_logger(__name__)
 
 
 class _DecodeGate:
-    """One native decode at a time, so codec buffers never overlap. A foreground preview may run
-    beside a prefetch of another file: LibRaw's unpack cannot stop mid-read. Each kind is one thread."""
+    """One decode task at a time, so codec buffers never pile up. A triplet task holds the gate for its three
+    exposures, which decode together. A foreground preview may run beside a prefetch of another file: LibRaw's
+    unpack cannot stop mid-read. Each kind is one thread."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
@@ -1307,6 +1308,7 @@ class PreviewLoadWorker(QObject):
                     bake_camera_wb=task.bake_camera_wb,
                     lens_corrections=task.lens_corrections,
                     lens_flatfield=task.lens_flatfield,
+                    rgbscan=task.rgbscan,
                 )
             # Outside the memory gate: the read holds no decode memory, and a foreground decode
             # of this file must not wait on it.
@@ -1322,6 +1324,7 @@ class PreviewLoadWorker(QObject):
                     bake_camera_wb=task.bake_camera_wb,
                     lens_corrections=task.lens_corrections,
                     lens_flatfield=task.lens_flatfield,
+                    rgbscan=task.rgbscan,
                 )
                 if cached is not None:
                     buffer, _dims, metadata = cached
@@ -1447,6 +1450,7 @@ class PreviewLoadWorker(QObject):
                     file_hash=task.file_hash,
                     demosaic=task.demosaic,
                     should_cancel=cancelled,
+                    together=True,
                 )
                 if not self._is_current(task):
                     return

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from negpy.infrastructure.loaders.memory import PreviewMemoryEstimate
@@ -18,6 +19,18 @@ class PrefetchDecision:
     required_ram_bytes: int
 
 
+def triplet_estimate(exposures: Sequence[PreviewMemoryEstimate]) -> PreviewMemoryEstimate:
+    """The estimate for a triplet, from the estimates of its exposures with red first. A prefetch decodes the
+    three exposures in turn, so its peak is the largest one; the cache keeps the red decode and the merge."""
+    red = exposures[0]
+    return PreviewMemoryEstimate(
+        cached_bytes=red.cached_bytes * 2,
+        temporary_bytes=max(e.temporary_bytes for e in exposures),
+        source_dimensions=red.source_dimensions,
+        cached_entries=2,
+    )
+
+
 def decide_prefetch(
     estimate: PreviewMemoryEstimate,
     cache: PreviewCacheUsage,
@@ -26,7 +39,7 @@ def decide_prefetch(
     integrated_gpu: bool,
 ) -> PrefetchDecision:
     """Admit a prefetch only when safe LRU eviction and RAM margins can hold it."""
-    if cache.entries_remaining + cache.reclaimable_entries < 1:
+    if cache.entries_remaining + cache.reclaimable_entries < estimate.cached_entries:
         return PrefetchDecision(False, "preview cache entry budget is full", 0)
     if estimate.cached_bytes > cache.bytes_remaining + cache.reclaimable_bytes:
         return PrefetchDecision(False, "preview cache byte budget is full", 0)

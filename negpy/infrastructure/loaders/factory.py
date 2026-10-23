@@ -104,15 +104,21 @@ class LoaderFactory:
             profile = "scan"
         return estimate_preview_memory(file_path, max_edge, profile)
 
-    def estimate_linear_preview_prefetch_memory(self, file_path: str, max_edge: int) -> PreviewMemoryEstimate:
+    def estimate_linear_preview_prefetch_memory(
+        self, file_path: str, max_edge: int, *, auto_demosaic: bool = True
+    ) -> PreviewMemoryEstimate:
         """Estimate a neighbor decode before pixel decode: the segmented LinearRaw path where
-        it applies, else the loader's whole-decode working set."""
+        it applies, else the loader's whole-decode working set. A LibRaw file with no size in its
+        header is sized from its sensor when the Auto demosaic decodes it."""
         loader = self._select_loader(file_path)
         if loader is self._rawpy:
             streamed = loader.estimate_cancellable_linear_preview_memory(file_path, max_edge)
             if streamed is not None:
                 return streamed
-        return self.estimate_preview_memory(file_path, max_edge)
+        estimate = self.estimate_preview_memory(file_path, max_edge)
+        if loader is self._rawpy and auto_demosaic and estimate.source_dimensions is None:
+            return loader.estimate_libraw_preview_memory(file_path, max_edge) or estimate
+        return estimate
 
 
 # Global instance for shared use

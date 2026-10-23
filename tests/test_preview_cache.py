@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
+from negpy.domain.models import WorkspaceConfig
 from negpy.infrastructure.loaders.memory import PreviewMemoryEstimate
 from negpy.services.rendering.prefetch_policy import decide_prefetch
 from negpy.services.rendering.preview_cache import PreviewBufferCache, PreviewCacheKey
@@ -323,6 +325,90 @@ def test_rgb_preview_cache_invalidates_when_companion_content_changes(tmp_path) 
     pm.load_linear_preview_rgb(*args, file_hash="same-red-hash")
 
     assert pm.load_linear_preview.call_count == 6
+
+
+def test_a_parallel_triplet_decodes_its_exposures_together_and_cancels_cleanly(tmp_path) -> None:
+    import threading
+
+    paths = [tmp_path / name for name in ("r.dng", "g.dng", "b.dng")]
+    for path in paths:
+        path.write_bytes(b"x")
+    levels = {str(paths[0]): 0.2, str(paths[1]): 0.4, str(paths[2]): 0.6}
+    rgbscan = RgbScanConfig(enabled=True, green_path=str(paths[1]), blue_path=str(paths[2]), align=False)
+
+    def manager() -> PreviewManager:
+        together = threading.Barrier(3, timeout=10)  # a decode returns only once all three have started
+        pm = PreviewManager()
+
+        def decode(path, *_args, should_cancel, **_kwargs):
+            together.wait()
+            if should_cancel():
+                raise InterruptedError("preview load cancelled")
+            return np.full((4, 4, 3), levels[path], dtype=np.float32), (4, 4), {}
+
+        pm.load_linear_preview = MagicMock(side_effect=decode)
+        return pm
+
+    pm = manager()
+    merged, _, _ = pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: False, together=True)
+    assert np.allclose(merged[0, 0], [0.2, 0.4, 0.6])
+
+    threads = threading.active_count()
+    pm = manager()
+    with pytest.raises(InterruptedError):
+        pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: True, together=True)
+    assert pm.load_linear_preview.call_count == 3
+    assert threading.active_count() == threads
+
+
+def test_a_prefetched_triplet_cannot_replace_the_active_frame(tmp_path) -> None:
+    paths = [tmp_path / name for name in ("r.dng", "g.dng", "b.dng")]
+    for path in paths:
+        path.write_bytes(b"x")
+    rgbscan = RgbScanConfig(enabled=True, green_path=str(paths[1]), blue_path=str(paths[2]), align=False)
+    cfg = _small_cfg()
+    cfg.preview_cache_max_entries = 1
+    pm = PreviewManager()
+    pm._cache = PreviewBufferCache(cfg)
+    pm.load_linear_preview = MagicMock(return_value=(np.zeros((4, 4, 3), dtype=np.float32), (4, 4), {}))
+    active = PreviewCacheKey("active", False, "Adobe RGB", False)
+    pm._cache.put(active, np.zeros((2, 2, 3), dtype=np.float32), (2, 2), {})
+
+    pm.load_linear_preview_rgb(
+        str(paths[0]),
+        rgbscan,
+        "Adobe RGB",
+        file_hash="neighbor",
+        cache_protected_file_hashes=frozenset({"active"}),
+        cache_preserve_full_resolution=True,
+    )
+
+    assert pm._cache.get(active) is not None
+    assert all(call.kwargs["cache_protected_file_hashes"] == frozenset({"active"}) for call in pm.load_linear_preview.call_args_list)
+
+
+def test_a_triplet_prefetch_reaches_the_manager_with_its_exposures() -> None:
+    service = MagicMock()
+    service.peek_linear_preview.return_value = None
+    worker = PreviewLoadWorker(service)
+    rgbscan = RgbScanConfig(enabled=True, green_path="/g.raf", blue_path="/b.raf")
+    worker._state.expect_generation(1)
+
+    worker.process(
+        PreviewLoadTask(
+            file_path="/r.raf",
+            workspace_color_space="Adobe RGB",
+            use_camera_wb=False,
+            generation=1,
+            for_cache_warm=True,
+            file_hash="hash",
+            rgbscan=rgbscan,
+            base_settings=WorkspaceConfig(),
+        )
+    )
+
+    assert service.prefetch_linear_preview.call_args.kwargs["rgbscan"] == rgbscan
+    assert service.peek_linear_preview.call_args.kwargs["rgbscan"] == rgbscan
 
 
 def test_hdr_preview_resamples_a_rounding_difference_but_rejects_a_different_aspect(tmp_path) -> None:
