@@ -54,6 +54,21 @@ def _shrunk(f32: np.ndarray, megapixels: int) -> np.ndarray:
     return f32 if edge is None else _downsample_to_long_edge(f32, edge)
 
 
+def _reads_back(path: str) -> bool:
+    """The JPEG is on disk and decodes. JPEG only trashes the RAW files on the strength of it, so an export
+    that reported no error is still checked."""
+    try:
+        if not path or os.path.getsize(path) == 0:
+            return False
+        from PIL import Image
+
+        with Image.open(path) as image:
+            image.verify()
+        return True
+    except Exception:  # noqa: BLE001 — any failure to read it back means the RAW files stay
+        return False
+
+
 def _discard(paths: List[str]) -> None:
     """Remove outputs this task wrote, so a frame that fails leaves nothing but its exposures."""
     for path in paths:
@@ -173,4 +188,8 @@ class FrameMergeWorker(QObject):
         )
         if self._exporter is None:
             self._exporter = ExportWorker(self._processor)
-        return self._exporter.export_one(replace(export, export_settings=settings))
+        path, error = self._exporter.export_one(replace(export, export_settings=settings))
+        if not error and not _reads_back(path):
+            error = f"{os.path.basename(path) or 'the JPEG'} did not read back"
+            _discard([path] if path else [])  # ours, and unusable: the frame stays a plain triplet
+        return path, error

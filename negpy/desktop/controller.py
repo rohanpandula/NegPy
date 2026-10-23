@@ -6616,6 +6616,11 @@ class AppController(QObject):
         stuck = 0
         for r in results:
             primary = r.asset["path"]
+            if not (r.jpeg_path and os.path.isfile(r.jpeg_path)):
+                # The worker read the JPEG back; it has since gone, and it is the only copy left.
+                logger.warning("Keep found no JPEG for %s; its RAW files stay", r.asset["name"])
+                stuck += 1
+                continue
             for path in (primary, *part_files(r.asset, "rgb"), sidecar_path_for(primary)):
                 if os.path.exists(path) and (error := move_to_trash(path)):
                     stuck += 1

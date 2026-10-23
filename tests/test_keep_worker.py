@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import tifffile
+from PIL import Image
 
 from negpy.desktop.workers.export import ExportTask, ExportWorker
 from negpy.desktop.workers.frame_merge import FrameMergeTask, FrameMergeWorker
@@ -114,8 +115,9 @@ def _only_the_exposures(folder):
 class _Exporter:
     """Stands in for the export code: records the task and writes a JPEG, or fails."""
 
-    def __init__(self, folder, error="", on_export=None):
+    def __init__(self, folder, error="", on_export=None, unreadable=False):
         self.folder, self.error, self.on_export, self.tasks = folder, error, on_export, []
+        self.unreadable = unreadable
 
     def export_one(self, task):
         self.tasks.append(task)
@@ -124,8 +126,11 @@ class _Exporter:
         if self.error:
             return "", self.error
         path = str(self.folder / "Roll001_Frame001_R.jpg")
-        with open(path, "wb") as f:
-            f.write(b"jpeg")
+        if self.unreadable:
+            with open(path, "wb") as f:
+                f.write(b"not a jpeg")
+        else:
+            Image.new("RGB", (4, 4)).save(path, "JPEG")
         return path, ""
 
 
@@ -220,6 +225,13 @@ def test_jpeg_only_writes_no_tiff(tmp_path):
 def test_a_jpeg_that_fails_writes_no_tiff_and_leaves_the_exposures(tmp_path):
     results, aborted = _run(_worker(exporter=_Exporter(tmp_path, error="disk full")), _task(tmp_path, jpeg=True))
     assert not aborted and "disk full" in results[0].error
+    assert _only_the_exposures(tmp_path)
+
+
+def test_a_jpeg_that_does_not_read_back_is_a_failure_and_leaves_the_exposures(tmp_path):
+    # JPEG only trashes the RAW files on the strength of the JPEG, so an export that wrote garbage must not pass.
+    results, aborted = _run(_worker(exporter=_Exporter(tmp_path, unreadable=True)), _task(tmp_path, tiff=False, jpeg=True))
+    assert not aborted and "did not read back" in results[0].error
     assert _only_the_exposures(tmp_path)
 
 
