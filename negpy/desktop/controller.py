@@ -73,7 +73,7 @@ from negpy.desktop.workers.library import LibrarySearchTask, LibrarySearchWorker
 from negpy.desktop.workers.hdr import HdrTask, HdrWorker
 from negpy.desktop.workers.stitch import StitchTask, StitchWorker
 from negpy.desktop.workers.chart_fit import ChartSource
-from negpy.desktop.workers.frame_merge import FrameMergeTask, FrameMergeWorker
+from negpy.desktop.workers.frame_merge import FrameMergeTask, FrameMergeWorker, source_stamps
 from negpy.features.hdr.models import ANCHOR_EV_UNSET, hdr_frame_paths, hdr_hash, hdr_name
 from negpy.features.process.capture_color import apply_camera_matrix, camera_to_working_matrix, lightbox_level, wb_only_cam_xyz
 from negpy.features.process.logic import (
@@ -256,6 +256,9 @@ logger = get_logger(__name__)
 # Busy toasts are cleared when the frame lands; the timeout is only a backstop for a
 # render that dies without reaching _on_render_finished.
 _BUSY_TOAST_MS = 30000
+# A scanned frame waits this long in the Film Strip before Keep exports its JPEG, so the capture's Auto Crop (1.5 s after
+# the shot) and its first render land in the edit the JPEG reads.
+_KEEP_SETTLE_S = 6.0
 # Batch owners that share norm_thread (and its CPU) with the background thumbnail
 # refresh — the only ones a running refresh actually needs to get out of the way of.
 _NORM_THREAD_BATCH_OWNERS = frozenset({"autocrop", "normalization"})
@@ -613,6 +616,9 @@ class AppController(QObject):
     contact_sheet_requested = pyqtSignal(object)  # ContactSheetJob
     hdr_requested = pyqtSignal(object)
     frame_merge_requested = pyqtSignal(list)
+    keep_requested = pyqtSignal(list)  # [FrameMergeTask] for the Keep worker, one scanned frame at a time
+    keep_pending_changed = pyqtSignal(int)  # scanned frames waiting for, or in, their TIFF and JPEG
+    keep_source_measured = pyqtSignal(int)  # the camera's pixel count, read off a decoded frame
     thumbnail_requested = pyqtSignal(list)
     thumbnail_cancel_requested = pyqtSignal()
     thumbnail_update_requested = pyqtSignal(ThumbnailUpdateTask)
@@ -738,6 +744,13 @@ class AppController(QObject):
         # (roll id, pushing frame, pushed cards, their roll fields before the push)
         self._roll_push_undo: Optional[tuple] = None
         self._frame_merge_trash = True
+        # Keep and Size (Scan tab): scanned Trichrome frames become TIFFs and JPEGs in the background, one at a time.
+        self._keep_mode = "raw"
+        self._keep_megapixels = 0
+        self._keep_expected: List[str] = []  # captured, not yet in the Film Strip: the red file's _capture_import_key
+        self._keep_queue: List[tuple[str, float]] = []  # (red file, when it entered the Film Strip), oldest first
+        self._keep_busy = False  # the Keep worker has a frame
+        self._keep_ready: List[Any] = []  # FrameMergeResults whose frames wait for the Film Strip to be free
         self._discovery_running = False
         self._auto_open_after_discovery = False
         self._replace_after_discovery = False
@@ -828,6 +841,10 @@ class AppController(QObject):
         self.hdr_worker.moveToThread(self.export_thread)
         self.frame_merge_worker = FrameMergeWorker()
         self.frame_merge_worker.moveToThread(self.export_thread)
+        # Keep's frames never take the batch lane, so a scan and its import never wait for one. This thread
+        # runs them one at a time, with the exports, and decodes each triplet in turn to keep the memory peak low.
+        self.keep_worker = FrameMergeWorker(decode_in_turn=True)
+        self.keep_worker.moveToThread(self.export_thread)
         self.export_thread.start()
 
         self.thumb_thread = QThread()
@@ -1107,6 +1124,8 @@ class AppController(QObject):
         self.frame_merge_requested.connect(self.frame_merge_worker.run)
         self.frame_merge_worker.progress.connect(self._on_batch_progress)
         self.frame_merge_worker.finished.connect(self._on_frame_merge_finished)
+        self.keep_requested.connect(self.keep_worker.run)
+        self.keep_worker.finished.connect(self._on_keep_finished)
 
         self.hdr_requested.connect(self.hdr_worker.run)
         self.hdr_worker.progress.connect(self._on_batch_progress)
@@ -1672,6 +1691,8 @@ class AppController(QObject):
         self.batch_finished.emit()
         if self._pending_asset_discoveries and not self._discovery_running:
             QTimer.singleShot(0, self._start_next_asset_discovery)
+        if self._keep_ready:
+            QTimer.singleShot(0, self._commit_kept)
         return True
 
     def _on_batch_progress(self, current: int, total: int, name: str) -> None:
@@ -2615,6 +2636,7 @@ class AppController(QObject):
                 idx = ordered[0] if ordered else 0
             self.session.select_file(idx)
             self.refresh_thumbnails_for(captured_hashes)
+            self._queue_kept_frames(active_discovery_keys)
             self._start_next_asset_discovery()
             return
 
@@ -2656,6 +2678,7 @@ class AppController(QObject):
                 self._pending_capture_imports.pop(pending_key, None)
                 self._pending_scanned_file = None
         self.refresh_thumbnails_for(captured_hashes)
+        self._queue_kept_frames(active_discovery_keys)
         self._start_next_asset_discovery()
 
     def _file_hash_for_path(self, file_path: str) -> Optional[str]:
@@ -6432,6 +6455,193 @@ class AppController(QObject):
         self._frame_merge_trash = trash
         self.frame_merge_requested.emit(tasks)
 
+    # --- Keep and Size ---------------------------------------------------------------
+    # A scanned Trichrome frame becomes a TIFF, a JPEG or both, one frame at a time on the Keep worker. That work holds
+    # no batch lane: the lane defers a capture's import and its Auto Crop, and refuses Crop All Frames and exports.
+    # Only the quick swap into the Film Strip waits for the lane to be free.
+
+    def set_keep(self, keep: str, megapixels: int) -> None:
+        """From the Keep and Size menus. Choosing RAW files drops the waiting frames and stops the one in progress,
+        so no file changes after the owner changed their mind."""
+        self._keep_mode, self._keep_megapixels = keep, megapixels
+        if keep == "raw":
+            self._keep_expected.clear()
+            self._keep_queue.clear()
+            self.keep_worker.cancel()
+            self._discard_kept(self._keep_ready)
+            self._keep_ready = []
+        self._keep_changed()
+
+    def _expect_keep(self, path: str) -> None:
+        """A captured triplet joins the queue once its import has put it in the Film Strip."""
+        key = _capture_import_key(path)
+        if self._keep_mode != "raw" and key not in self._keep_expected:
+            self._keep_expected.append(key)
+
+    def _queue_kept_frames(self, requested: frozenset[str]) -> None:
+        """Queues the captured frames that a discovery has put in the Film Strip. One the discovery
+        left out (it asked for the frame's file or folder, *requested*) is let go."""
+        if not self._keep_expected:
+            return
+        present = {_capture_import_key(f["path"]): f["path"] for f in self.state.uploaded_files if composite_kind(f) == "rgb"}
+        queued = {path for path, _since in self._keep_queue}
+        for key in list(self._keep_expected):
+            if key in present:
+                self._keep_expected.remove(key)
+                if present[key] not in queued:
+                    self._keep_queue.append((present[key], time.monotonic()))
+            elif key in requested or os.path.dirname(key) in requested:
+                self._keep_expected.remove(key)
+        try:
+            self._pump_keep()
+        except Exception:
+            # Part of the import, so a fault here must not stop the next scan from loading.
+            logger.exception("Keep could not start a scanned frame")
+
+    def _pump_keep(self) -> None:
+        """Starts the oldest queued frame when the worker is free. A frame that makes a JPEG first waits for the
+        capture's Auto Crop to land in its edit."""
+        from negpy.infrastructure.capture.settings import KeepMode
+
+        keep = KeepMode(self._keep_mode)
+        while keep is not KeepMode.RAW and self._keep_queue and not self._keep_busy and not self._cleaned_up:
+            path, since = self._keep_queue[0]
+            wait = _KEEP_SETTLE_S - (time.monotonic() - since) if keep.writes_jpeg else 0.0
+            if wait > 0:
+                QTimer.singleShot(int(wait * 1000) + 50, self._pump_keep)
+                break
+            del self._keep_queue[0]
+            index = next((i for i, f in enumerate(self.state.uploaded_files) if f["path"] == path), None)
+            if index is None:
+                continue  # the frame left the Film Strip
+            mergeable, skipped = self.frame_merge_plan([index])
+            if not mergeable:
+                if skipped:
+                    self.set_status(tr("{message}. The RAW files stay.", message=skipped[0]), 8000, kind="warning")
+                continue
+            self._keep_busy = True
+            self.keep_worker.arm()
+            self.keep_requested.emit([self._keep_task(self.state.uploaded_files[index], keep)])
+        self._keep_changed()
+
+    def _keep_task(self, f: dict, keep: Any) -> FrameMergeTask:
+        """The work for one scanned frame, with its edit as it stands now."""
+        self.session.save_active_edit()
+        params = self._batch_params_for(f)
+        return FrameMergeTask(
+            asset=dict(f),
+            params=params,
+            out_path=merged_path_for(f["path"], "rgb") if keep.writes_tiff else "",
+            compression=self.state.config.export.tiff_compression,
+            kind="rgb",
+            megapixels=self._keep_megapixels,
+            jpeg=self._keep_export_task(f, params) if keep.writes_jpeg else None,
+        )
+
+    def _keep_export_task(self, f: dict, params: WorkspaceConfig) -> ExportTask:
+        """The JPEG as the Export tab would make it, with its destination, file name, quality and color. The Export
+        tab's destination also keeps a JPEG out of the roll folder, where discovery would load it as a frame."""
+        export = replace(self.state.config.export, icc_input_path=self.effective_input_icc(), icc_output_path=self.state.icc_output_path)
+        bounds_override = None
+        if f["hash"] == self.state.current_file_hash:
+            with self.state.metrics_lock:
+                bounds_override = self.state.last_metrics.get("log_bounds")
+        return ExportTask(
+            file_info=dict(f),
+            params=replace(params, export=export),
+            export_settings=preset_from_export_config(export),
+            gpu_enabled=self.state.gpu_enabled,
+            bounds_override=bounds_override,
+            source_exif=self.state.source_exif.get(f["hash"]),
+            metadata_config=params.metadata,
+            working_color_space=self.state.workspace_color_space,
+        )
+
+    def _on_keep_finished(self, results: list, aborted: bool) -> None:
+        """A frame that failed keeps its RAW files and says so in a status line. A cancelled one has no result."""
+        self._keep_busy = False
+        if self._keep_mode == "raw" or self._cleaned_up:
+            self._discard_kept(results)  # the owner chose RAW files, or quit, while this frame was made
+            self._keep_changed()
+            return
+        for r in results:
+            if r.pixels:
+                self.keep_source_measured.emit(r.pixels)
+            if r.error:
+                logger.warning("Keep failed for %s: %s", r.asset["name"], r.error)
+                self.set_status(
+                    tr("Could not convert {name}: {reason}. The RAW files stay.", name=r.asset["name"], reason=r.error),
+                    8000,
+                    kind="warning",
+                )
+            else:
+                self._keep_ready.append(r)
+        self._pump_keep()
+        self._commit_kept()
+
+    def _commit_kept(self) -> None:
+        """Swaps each finished frame into the Film Strip and trashes its RAW files, once no batch or import is
+        changing the strip. The end of that work comes back here (_end_batch)."""
+        if not self._keep_ready or self._cleaned_up:
+            return
+        if self._active_batch is not None or self._discovery_running or self._pending_asset_discoveries:
+            return
+        ready, self._keep_ready = self._keep_ready, []
+        ready = [r for r in ready if self._exposures_unchanged(r)]
+        if tiffs := [r for r in ready if r.out_path]:
+            self._apply_frame_merges(tiffs, False, True, quiet=True)
+        self._finish_jpeg_only([r for r in ready if not r.out_path])
+        self._keep_changed()
+
+    def _exposures_unchanged(self, r: Any) -> bool:
+        """False, with the outputs removed, for a frame whose exposures a Retake rewrote while it waited to be swapped in:
+        the new files must not go to the Trash in place of the old."""
+        try:
+            if source_stamps([r.asset["path"], *part_files(r.asset, "rgb")]) == r.stamps:
+                return True
+        except OSError:
+            pass
+        self._discard_kept([r])
+        self.set_status(tr("{name} changed before it was converted. The RAW files stay.", name=r.asset["name"]), 8000, kind="warning")
+        return False
+
+    def _finish_jpeg_only(self, results: list) -> None:
+        """JPEG only: the JPEG is on disk, so the RAW files go to the Trash. The frame leaves the Film Strip, because
+        nothing is left to open, and its edit stays in the database."""
+        if not results:
+            return
+        self.session.save_active_edit()
+        index_by_path = {f["path"]: i for i, f in enumerate(self.state.uploaded_files)}
+        gone: list[int] = []
+        stuck = 0
+        for r in results:
+            primary = r.asset["path"]
+            for path in (primary, *part_files(r.asset, "rgb"), sidecar_path_for(primary)):
+                if os.path.exists(path) and (error := move_to_trash(path)):
+                    stuck += 1
+                    logger.warning("Keep could not move %s to the Trash: %s", path, error)
+            if primary in index_by_path:
+                gone.append(index_by_path[primary])
+        self.session.remove_files(gone)
+        if stuck:
+            self.set_status(tr("{value} could not go to the Trash", value=count_of(stuck, "file")), 8000, kind="warning")
+
+    @staticmethod
+    def _discard_kept(results: list) -> None:
+        """Remove the outputs of frames that will not be swapped in, so each stays a plain triplet."""
+        for r in results:
+            if r.error:
+                continue  # the worker removed what it wrote; that path may belong to someone else
+            for path in (r.out_path, r.jpeg_path):
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError as e:
+                        logger.warning("Keep could not remove %s: %s", path, e)
+
+    def _keep_changed(self) -> None:
+        self.keep_pending_changed.emit(len(self._keep_queue) + len(self._keep_ready) + int(self._keep_busy))
+
     def _already_merged_to(self, r) -> Optional[str]:
         """The earlier negative this frame merged to, if still on disk; the new duplicate is then deleted.
         A re-merge writes the same bytes, so it lands on the same content hash."""
@@ -6445,9 +6655,12 @@ class AppController(QObject):
         return existing
 
     def _on_frame_merge_finished(self, results: list, aborted: bool) -> None:
-        """Trashing the sources replaces the frame; keeping them adds the TIFF beside it.
-        A frame whose edit did not move keeps its sources."""
         self._end_batch("frame_merge")
+        self._apply_frame_merges(results, aborted, self._frame_merge_trash)
+
+    def _apply_frame_merges(self, results: list, aborted: bool, trash: bool, quiet: bool = False) -> None:
+        """Trashing the sources replaces the frame; keeping them adds the TIFF beside it.
+        A frame whose edit did not move keeps its sources. *quiet* says only what went wrong."""
         self.session.save_active_edit()
         repo = self.session.repo
         index_by_path = {f["path"]: i for i, f in enumerate(self.state.uploaded_files) if composite_kind(f)}
@@ -6477,14 +6690,14 @@ class AppController(QObject):
             try:
                 config = repo.load_file_settings(old_hash) or self.session.config_for_asset({**r.asset, "hash": old_hash})
                 # Only a trashed source leaves its roll; a kept one is still a frame there.
-                keep = not self._frame_merge_trash
+                keep = not trash
                 carry_edit(repo, old_hash, primary, r.new_hash, r.out_path, [] if keep else parts, config, r.kind, keep)
                 carry_sidecar(primary, r.out_path, config, r.kind)
             except Exception as e:
                 failed += 1
                 logger.warning("Merge to TIFF Negative could not move the edit of %s: %s", r.asset["name"], e)
                 continue
-            if r.kind == "stitch" and self._frame_merge_trash:
+            if r.kind == "stitch" and trash:
                 # Discovery re-attaches parts from this record, which outlives the file list.
                 forget_composite(repo, primary)
             new_asset = {
@@ -6499,17 +6712,19 @@ class AppController(QObject):
             self._apply_roll_forks([new_asset])
             if primary in index_by_path:
                 replacements[index_by_path[primary]] = new_asset
-            if self._frame_merge_trash:
+            if trash:
                 for path in (primary, *parts, *sidecars):
                     if os.path.exists(path) and (error := move_to_trash(path)):
                         kept += 1
                         logger.warning("Merge to TIFF Negative could not move %s to the Trash: %s", path, error)
-        if self._frame_merge_trash:
+        if trash:
             self.session.replace_assets(replacements)
         else:
             self.session.insert_assets(replacements)
         self.generate_missing_thumbnails()
 
+        if quiet and not (aborted or already or failed or kept):
+            return
         merged = len(results) - failed - len(already)
         parts_msg = [tr("Merged {value} to TIFF negatives", value=count_of(merged, "frame"))]
         if aborted:
@@ -6961,6 +7176,7 @@ class AppController(QObject):
             if all(os.path.exists(p) for p in siblings):
                 forget_triplets(self.session.repo, [siblings[0]])
                 extra = [p for p in paths if p not in siblings]
+                self._expect_keep(siblings[0])
                 self._discover_scanned(siblings + extra, siblings[0], as_roll, {siblings[0]: siblings[1:]})
             else:
                 self._discover_scanned(list(paths), main[0], as_roll, None, select=False)
@@ -7026,6 +7242,8 @@ class AppController(QObject):
         # re-derive one it already knows. Deriving it can only refuse a frame it should
         # have kept: a blank or untextured frame gives the content test nothing to match.
         triplet = {main[0]: [main[1], main[2]]} if rgb and not white and len(main) == 3 else None
+        if triplet:
+            self._expect_keep(main[0])
         self._discover_scanned(list(paths), main[0], as_roll, triplet, select=self._follow_capture_selection)
         # Crop to the film frame after the scan has loaded; uncovered rebate looks like a
         # bad photo and pollutes the histogram.
@@ -9321,10 +9539,15 @@ class AppController(QObject):
             self.render_thread.wait()
         # A long batch runs inside its slot, so quit() alone would wait for all of it.
         if self.export_thread.isRunning():
-            for worker in (self.export_worker, self.stitch_worker, self.hdr_worker, self.frame_merge_worker):
+            # Frames Keep has not swapped in stay as RAW files: the queue is not saved.
+            self._keep_expected.clear()
+            self._keep_queue.clear()
+            for worker in (self.export_worker, self.stitch_worker, self.hdr_worker, self.frame_merge_worker, self.keep_worker):
                 worker.cancel()
             self.export_thread.quit()
             self.export_thread.wait()
+            self._discard_kept(self._keep_ready)
+            self._keep_ready = []
         if self.thumb_thread.isRunning():
             self.thumb_worker.cancel_pending()
             self.embedding_worker.cancel()

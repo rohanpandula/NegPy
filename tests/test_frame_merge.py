@@ -240,6 +240,7 @@ def _finish(tmp_path, monkeypatch, results, trash=True):
     # A real config, not a mock: merged_edit runs on it.
     ctrl.session.config_for_asset = lambda asset: WorkspaceConfig()
     ctrl._already_merged_to = lambda r: AppController._already_merged_to(ctrl, r)
+    ctrl._apply_frame_merges = lambda *a, **k: AppController._apply_frame_merges(ctrl, *a, **k)
     return ctrl, trashed, AppController._on_frame_merge_finished
 
 

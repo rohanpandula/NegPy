@@ -480,6 +480,7 @@ class RightPanel(QWidget):
         output_layout.setSpacing(THEME.space_md)
         output_layout.addWidget(self.scan_output)
         output_layout.addWidget(scan.output_body)
+        output_layout.addWidget(cam.output_body)
         self.scan_output_section = make_section(repo, tr("Output"), "scan_output", output_body, "fa5s.folder-open", True)
 
         cards = QWidget()
@@ -553,6 +554,7 @@ class RightPanel(QWidget):
         ):
             section.setVisible(owned and not body.isHidden())
         scan.output_body.setVisible(film)
+        cam.output_body.setVisible(not film)
         scan.footer.setVisible(film)
         cam.footer.setVisible(not film)
 

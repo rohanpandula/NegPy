@@ -9,6 +9,7 @@ aligns + merges + inverts them.
 """
 
 from negpy.kernel.system.i18n import mark, tr
+from negpy.kernel.system.text import count_of
 
 import json
 import logging
@@ -61,7 +62,7 @@ from negpy.desktop.view.widgets.sliders import CompactSlider, LogSlider, SliderG
 from negpy.desktop.view.widgets.step_combo import StepCombo
 from negpy.infrastructure import simulated
 from negpy.infrastructure.capture.gphoto import default_settings_path
-from negpy.infrastructure.capture.settings import ScanlightSettings, WhiteCaptureMode
+from negpy.infrastructure.capture.settings import KeepMode, ScanlightSettings, WhiteCaptureMode
 from negpy.features.exposure.analysis import output_histogram
 from negpy.services.capture.focus_meter import FocusMeter, focus_peaking
 from negpy.services.capture.live_stats import clip_masks
@@ -251,6 +252,7 @@ class ScanlightSidebar(QWidget):
         # Preset-exposure writes still in flight on the worker. Scan stays gated until each is
         # confirmed, so a capture cannot race the body's async programming.
         self._pending_exposure_writes = 0
+        self._last_shot: dict[str, int] = {}  # roll folder -> the frame number last shot there, since the app started
 
         self.lv_window = LiveViewWindow(self, repo=self.controller.session.repo)
         self.lv_window.closed.connect(self._on_live_view_window_closed)
@@ -306,6 +308,7 @@ class ScanlightSidebar(QWidget):
         self._init_ui()
         self._connect_signals()
         self._reload_presets()
+        self.controller.set_keep(self._settings.keep.value, self._settings.size_mp)
 
     def _load_settings(self) -> ScanlightSettings:
         data = self.controller.session.repo.get_global_setting("scanlight_settings", default={})
@@ -515,6 +518,36 @@ class ScanlightSidebar(QWidget):
         rgb.addWidget(self.inter_exposure_delay_slider)
         layout.addWidget(self.light_body)
 
+        # What a scanned frame leaves on disk. The Scan tab puts this body in the Output card.
+        self.output_body = QWidget()
+        keep = QVBoxLayout(self.output_body)
+        keep.setContentsMargins(0, 0, 0, 0)
+        keep.setSpacing(THEME.space_md)
+        choices = (
+            (KeepMode.RAW, tr("RAW files"), tr("Keep the three RAW files of each frame.")),
+            (KeepMode.TIFF, tr("TIFF negative"), tr("Merge the three RAW files into one 16-bit TIFF and move them to the Trash.")),
+            (KeepMode.TIFF_JPEG, tr("TIFF negative + JPEG"), tr("Make the TIFF, and also save the finished picture as a JPEG.")),
+            (KeepMode.JPEG, tr("JPEG only"), tr("Save just the finished picture as a JPEG and move the RAW files to the Trash.")),
+        )
+        self.keep_combo = StepCombo.of(
+            [label for _mode, label, _tip in choices],
+            tr(
+                "What each frame leaves on disk: a full-size TIFF is about 30% bigger than the three RAW files and takes about 12 s to merge."
+            ),
+            [mode.value for mode, _label, _tip in choices],
+        )
+        for i, (_mode, _label, tip) in enumerate(choices):
+            self.keep_combo.set_item_tooltip(i, wrap_tooltip(tip))
+        keep.addLayout(field_row(tr("Keep"), self.keep_combo))
+        self.size_combo = StepCombo.of([], "")
+        keep.addLayout(field_row(tr("Size"), self.size_combo))
+        self.keep_hint = hint_label("")
+        keep.addWidget(self.keep_hint)
+        self.keep_queue_label = hint_label("")
+        self.keep_queue_label.setVisible(False)
+        keep.addWidget(self.keep_queue_label)
+        layout.addWidget(self.output_body)
+
         self.footer = QWidget()
         foot = QVBoxLayout(self.footer)
         foot.setContentsMargins(0, 0, 0, 0)
@@ -709,6 +742,10 @@ class ScanlightSidebar(QWidget):
         self.goto_btn.clicked.connect(lambda: self._on_transport(f"goto {self.goto_spin.value()}"))
         self.format_combo.activated.connect(lambda _i: self._on_transport(f"format {self.format_combo.currentText()}"))
         self.preset_combo.activated.connect(self._on_preset_selected)
+        self.keep_combo.activated.connect(self._on_keep_picked)
+        self.size_combo.activated.connect(self._on_size_picked)
+        self.controller.keep_pending_changed.connect(self._on_keep_pending)
+        self.controller.keep_source_measured.connect(self._on_keep_source)
         self.capture_btn.currentIndexChanged.connect(lambda _i: self._push_light())
         self.preset_save_btn.clicked.connect(self._on_preset_save)
         self.preset_del_btn.clicked.connect(self._on_preset_delete)
@@ -2329,6 +2366,8 @@ class ScanlightSidebar(QWidget):
         # next free number and a retake overwrites the last one. The service creates the subfolder
         # before writing.
         last = self._last_frame_number(roll_folder, roll)
+        if s.keep is KeepMode.JPEG:  # the folder no longer holds the frames it trashed
+            last = max(last, self._last_shot.get(roll_folder, 0))
         frame_number = max(1, last if retake else last + 1)
         rgb = self._rgb_mode
         single = rgb and not s.white_mode and s.single_capture
@@ -2512,6 +2551,8 @@ class ScanlightSidebar(QWidget):
     def _on_finished(self, paths: list) -> None:
         shot = self._capturing
         self.set_scanning(False)
+        if paths and (number := re.search(r"_Frame(\d+)", os.path.basename(paths[0]))):
+            self._last_shot[os.path.dirname(paths[0])] = int(number.group(1))
         if self._at_roll_end or not paths:
             self.lv_window.clear_progress()
             return
@@ -2857,6 +2898,7 @@ class ScanlightSidebar(QWidget):
         self.capture_btn.setEnabled(editable)
         self.capture_mode_row.setVisible(not self._settings.white_mode)
         self.inter_exposure_delay_slider.setEnabled(not self._settings.single_capture)
+        self._refresh_keep_ui()
         for slider in (self.r_slider, self.g_slider, self.b_slider):
             slider.setEnabled(editable)
         self.w_slider.setEnabled(False)  # the Scanlight can't light white with RGB → a manual RGB preset keeps W off
@@ -2876,6 +2918,67 @@ class ScanlightSidebar(QWidget):
             if name in _BUILTIN_PRESETS
             else tr("Delete the selected preset")
         )
+
+    def _refresh_keep_ui(self) -> None:
+        """Keep and Size need Trichrome scans, and Size also needs a Keep that makes a TIFF or a JPEG. Size offers
+        only the sizes below the camera's own pixel count."""
+        from negpy.services.export.scan_keep import size_choices
+
+        if not hasattr(self, "size_combo"):
+            return
+        s = self._settings
+        sizes = size_choices(s.source_pixels)
+        if s.size_mp not in (0, *sizes):  # the camera cannot reach the size saved earlier
+            self._settings = s = replace(s, size_mp=0)
+            self._save_settings()
+            self.controller.set_keep(s.keep.value, 0)
+        self.keep_combo.setCurrentIndex(max(self.keep_combo.findData(s.keep.value), 0))
+        self.size_combo.set_choices([tr("Full"), *(tr("{value} MP", value=mp) for mp in sizes)], [0, *sizes])
+        self.size_combo.setCurrentIndex(max(self.size_combo.findData(s.size_mp), 0))
+        applies = self._rgb_mode and not (s.white_mode or s.single_capture)
+        sized = applies and s.keep is not KeepMode.RAW
+        self.keep_combo.setEnabled(applies)
+        self.size_combo.setEnabled(sized)
+        self.size_combo.setToolTip(
+            wrap_tooltip(
+                tr("Shrink the TIFF and the JPEG to this many megapixels; a 25 MP TIFF is about 105 MB.")
+                if sized
+                else tr("Size shrinks the TIFF and the JPEG, so it needs a Keep choice that makes one.")
+            )
+        )
+        if not applies:
+            self.keep_hint.setText(tr("Keep and Size apply to Trichrome scans."))
+        elif s.keep is KeepMode.JPEG:
+            self.keep_hint.setText(tr("JPEG only moves the RAW files to the Trash, so the negative cannot be edited again."))
+        set_hint_kind(self.keep_hint, "muted" if not applies else "warning")
+        self.keep_hint.setVisible(not applies or s.keep is KeepMode.JPEG)
+
+    def _set_keep(self, keep: KeepMode, size_mp: int) -> None:
+        self._settings = replace(self._settings, keep=keep, size_mp=size_mp)
+        self._save_settings()
+        self.controller.set_keep(keep.value, size_mp)
+        self._refresh_keep_ui()
+
+    @pyqtSlot(int)
+    def _on_keep_picked(self, _index: int) -> None:
+        self._set_keep(KeepMode(self.keep_combo.currentData()), self._settings.size_mp)
+
+    @pyqtSlot(int)
+    def _on_size_picked(self, _index: int) -> None:
+        self._set_keep(self._settings.keep, int(self.size_combo.currentData() or 0))
+
+    @pyqtSlot(int)
+    def _on_keep_pending(self, count: int) -> None:
+        self.keep_queue_label.setText(tr("Converting {value}…", value=count_of(count, "frame")) if count else "")
+        self.keep_queue_label.setVisible(count > 0)
+
+    @pyqtSlot(int)
+    def _on_keep_source(self, pixels: int) -> None:
+        """The first kept frame tells the camera's own pixel count, which the Size menu is cut to."""
+        if pixels > 0 and pixels != self._settings.source_pixels:
+            self._settings = replace(self._settings, source_pixels=pixels)
+            self._save_settings()
+            self._refresh_keep_ui()
 
     def _refresh_light_channels(self) -> None:
         """Adapt the light controls to the connected Scanlight. An RGB-only body (v1-v3, no white

@@ -809,12 +809,20 @@ Shown while a Scanlight or Lento Dock is connected. The LED levels, the camera e
 <!-- panel:scan_output -->
 ### Output
 
-Shared by both scanners.
+Folder and roll are shared by both scanners. Keep and Size are for the camera.
 
 *   **Folder**: where scans are saved.
 *   **Scan as Roll**: the folder opens as a roll, and frames load as they are saved.
 *   **Folder as Roll**: scans go into the folder itself. Off writes into a **Roll** subfolder, and a new Roll name starts a new roll. **+** beside Roll steps to the next name (`Roll001` to `Roll002`).
 *   **Format** and **Filename** (film scanner): TIFF, or TIFF (mono) for B&W, and the file name pattern (`{{ date }}`, `{{ seq }}`).
+*   **Keep** (camera, Trichrome): what each scanned frame leaves on disk.
+    *   **RAW files**: the three RAW files, as shot.
+    *   **TIFF negative**: one 16-bit TIFF. The RAW files go to the Trash.
+    *   **TIFF negative + JPEG**: the TIFF, and the finished picture as a JPEG.
+    *   **JPEG only**: the JPEG alone. The RAW files go to the Trash, so the negative cannot be edited again, and the frame leaves the Film Strip.
+*   **Size** (camera, Trichrome): shrinks the TIFF and the JPEG to 50, 25 or 12 megapixels. It lists only sizes below your camera's own and never enlarges. **Full** keeps every pixel. It waits for a Keep choice that makes a TIFF or a JPEG.
+
+NegPy converts one frame at a time in the background, so Scan and Auto Roll never wait. The JPEG follows the Export tab: its folder, file name, quality and color. If a conversion fails, the RAW files stay. Frames still waiting when you quit stay as RAW files.
 
 <!-- panel:scan_strip -->
 ### Strip preview
