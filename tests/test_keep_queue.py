@@ -453,6 +453,107 @@ def test_a_failed_frame_keeps_its_files_and_says_so_in_a_status_line(keep):
     assert len(keep.tasks) == 2, "the failure does not stop the queue"
 
 
+# --- a failure stays with its frame, and Try Again runs it once more ---------------------------------------------------
+
+
+def test_a_failed_frame_is_flagged_with_its_reason_and_a_later_success_clears_the_flag(keep):
+    keep.controller.set_keep("tiff_jpeg", 0)
+    _paths, asset = keep.scan()
+    repo = keep.session.repo
+
+    keep.controller._on_keep_finished([FrameMergeResult(asset, "", kind="rgb", error="export folder is read-only.\n", pixels=1)], False)
+
+    repo.save_convert_failure.assert_called_once_with(asset["hash"], "export folder is read-only")  # the note adds its own full stop
+    keep.session.sync_frame_flags.assert_called_once_with([asset["hash"]])
+    repo.clear_convert_failure.assert_not_called()
+
+    keep.controller._apply_frame_merges = MagicMock()
+    keep.controller._on_keep_finished([keep.result(asset)], False)
+    repo.clear_convert_failure.assert_called_once_with(asset["hash"])
+    assert keep.session.sync_frame_flags.call_args.args == ([asset["hash"]],)
+
+
+@pytest.mark.parametrize("colon", [": ", "：", " : "])
+def test_a_frame_that_cannot_merge_is_flagged_with_the_reason_and_not_the_name_the_refusal_opens_with(keep, colon):
+    keep.controller.set_keep("tiff", 0)
+    paths = keep.capture()
+    name = os.path.basename(paths[0])
+    keep.controller.frame_merge_plan = lambda indices: ([], [f"{name}{colon}a source file is missing"])  # as a translation words it
+
+    keep.import_frame(paths)
+
+    keep.session.repo.save_convert_failure.assert_called_once_with(keep.asset(paths)["hash"], "a source file is missing")
+    assert keep.tasks == [] and "The RAW files stay." in keep.statuses[-1][0]
+
+
+def test_try_again_puts_the_frame_back_in_the_queue_and_the_flag_stays_until_the_conversion_ends(keep):
+    keep.controller.set_keep("tiff", 0)
+    _paths, asset = keep.scan()
+    keep.controller._on_keep_finished([FrameMergeResult(asset, "", kind="rgb", error="disk full")], False)
+    assert len(keep.tasks) == 1 and not keep.controller._keep_busy
+    keep.state.selected_file_idx = 0
+
+    keep.controller.retry_conversion()
+
+    assert len(keep.tasks) == 2 and keep.tasks[1].asset["path"] == asset["path"] and keep.controller._keep_busy
+    assert keep.tasks[1].kind == "rgb" and keep.tasks[1].out_path.endswith("Roll001_Frame001_R_RGB.tif")
+    keep.session.repo.clear_convert_failure.assert_not_called()
+    assert keep.statuses[-1][0] == f"Converting {asset['name']} again."
+
+
+def test_try_again_waits_its_turn_behind_the_frame_in_progress_and_a_second_click_adds_nothing(keep):
+    keep.controller.set_keep("tiff", 0)
+    _p1, first = keep.scan()
+    keep.controller._on_keep_finished([FrameMergeResult(first, "", kind="rgb", error="disk full")], False)
+    _p2, second = keep.scan()
+    keep.state.selected_file_idx = 0
+
+    keep.controller.retry_conversion()
+    keep.controller.retry_conversion()
+
+    assert len(keep.tasks) == 2 and [path for path, _since in keep.controller._keep_queue] == [first["path"]]
+    keep.controller._apply_frame_merges = MagicMock()
+    keep.controller._on_keep_finished([keep.result(second, jpeg=False)], False)
+    assert len(keep.tasks) == 3 and keep.tasks[2].asset["path"] == first["path"]
+
+
+def test_a_retried_jpeg_does_not_wait_for_the_captures_auto_crop(keep, monkeypatch):
+    keep.controller.set_keep("tiff_jpeg", 0)
+    _paths, asset = keep.scan()
+    keep.controller._on_keep_finished([FrameMergeResult(asset, "", kind="rgb", error="disk full")], False)
+    timers: list = []
+    monkeypatch.setattr(controller_module, "_KEEP_SETTLE_S", 6.0)
+    monkeypatch.setattr(controller_module, "QTimer", SimpleNamespace(singleShot=lambda ms, fn: timers.append(ms)))
+    keep.state.selected_file_idx = 0
+
+    keep.controller.retry_conversion()
+
+    assert len(keep.tasks) == 2 and timers == []
+
+
+def test_try_again_with_raw_files_chosen_converts_nothing_and_says_what_to_do(keep):
+    keep.controller.set_keep("tiff", 0)
+    _paths, asset = keep.scan()
+    keep.controller._on_keep_finished([FrameMergeResult(asset, "", kind="rgb", error="disk full")], False)
+    keep.controller.set_keep("raw", 0)
+    keep.state.selected_file_idx = 0
+
+    keep.controller.retry_conversion()
+
+    assert len(keep.tasks) == 1 and keep.controller._keep_queue == []
+    message, kind = keep.statuses[-1]
+    assert message == "Keep is set to RAW files. Choose another Keep setting, then try again." and kind == "warning"
+
+
+def test_try_again_with_no_frame_open_does_nothing(keep):
+    keep.controller.set_keep("tiff", 0)
+    keep.state.selected_file_idx = -1
+
+    keep.controller.retry_conversion()
+
+    assert keep.tasks == [] and keep.controller._keep_queue == [] and keep.statuses == []
+
+
 def test_choosing_raw_files_drops_the_queue_stops_the_frame_and_removes_finished_outputs(keep):
     keep.controller.set_keep("tiff_jpeg", 0)
     _p1, first = keep.scan()

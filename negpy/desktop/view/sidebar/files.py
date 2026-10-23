@@ -113,7 +113,7 @@ class _ThumbnailDelegate(QStyledItemDelegate):
     decode-failure badge, else a small dot saying the bitmap shown predates a settings
     change (a bulk apply reaches the file before a render reaches its thumbnail).
     The top-right badges are amber, one for each flag the frame carries (marks.FRAME_BADGES): Auto Crop read its edges
-    weakly, its roll finds it soft, or an exposure clipped at capture."""
+    weakly, its roll finds it soft, an exposure clipped at capture, or Keep could not convert it."""
 
     _RADIUS = 4  # = button border-radius (modern_dark.qss)
     _COMPOSITE_GLYPH = with_alpha(THEME.mark_photo, 235)

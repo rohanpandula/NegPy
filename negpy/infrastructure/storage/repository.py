@@ -115,9 +115,16 @@ class StorageRepository(IRepository):
                 )
             """)
 
-            # One more fact about a scanned frame that is not an edit: undo, presets and the edit that Keep copies to a TIFF
-            # never reach it. A row says the user passed the exposures that clipped at capture; their colours stay in the
-            # edit, as capture_clipped.
+            # Two facts about a scanned frame that are not edits: undo, presets and the edit that Keep copies to a TIFF never
+            # reach them. A convert_failures row holds why Keep could not convert the frame, and clearing the flag deletes
+            # it. A clip_dismissals row says the user passed the exposures that clipped at capture; their colours stay in
+            # the edit, as capture_clipped.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS convert_failures (
+                    file_hash TEXT PRIMARY KEY,
+                    reason TEXT NOT NULL
+                )
+            """)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS clip_dismissals (
                     file_hash TEXT PRIMARY KEY
@@ -408,6 +415,27 @@ class StorageRepository(IRepository):
                 "INSERT OR IGNORE INTO clip_dismissals (file_hash) SELECT ? WHERE EXISTS (SELECT 1 FROM clip_dismissals WHERE file_hash = ?)",
                 (new_hash, old_hash),
             )
+
+    def save_convert_failure(self, file_hash: str, reason: str) -> None:
+        """Keep could not convert the frame. A later failure replaces the reason."""
+        with self._connect(self.edits_db_path) as conn:
+            conn.execute("INSERT OR REPLACE INTO convert_failures (file_hash, reason) VALUES (?, ?)", (file_hash, reason))
+
+    def clear_convert_failure(self, file_hash: str) -> None:
+        """The frame converted, or the user passed the failure."""
+        with self._connect(self.edits_db_path) as conn:
+            conn.execute("DELETE FROM convert_failures WHERE file_hash = ?", (file_hash,))
+
+    def convert_failures(self, hashes: List[str]) -> dict[str, str]:
+        """The reason Keep could not convert each of *hashes* that has a failure on record."""
+        out: dict[str, str] = {}
+        with self._connect(self.edits_db_path) as conn:
+            for start in range(0, len(hashes), 500):
+                chunk = hashes[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                cursor = conn.execute(f"SELECT file_hash, reason FROM convert_failures WHERE file_hash IN ({placeholders})", chunk)
+                out.update((str(file_hash), str(reason)) for file_hash, reason in cursor.fetchall())
+        return out
 
     def saved_hashes(self, hashes: List[str]) -> set[str]:
         """The hashes among *hashes* that hold a saved edit, without parsing any of them."""

@@ -164,7 +164,9 @@ A round mark in the top-right corner with an amber dot in a ring means the frame
 
 A round mark in the top-right corner with a half-filled amber circle means a color clipped when the camera scanned the frame: its exposure was too bright for the sensor. The Frame tab names the colors, such as "Clipped: red, blue." Check the highlights, then click **Looks Right** in the Frame tab to remove the mark for good.
 
-Frames with an amber mark need a look. While any frame has one, the toolbar's Roll row shows **Needs You** with their number. Click it to show only those frames. Its arrows, `Alt+Left` and `Alt+Right`, open the previous and next frame that needs a look. **Looks Right** (Crop card, or Frame tab for clipping) and **Focus Is Fine** (Frame tab) clear a mark and open the next one.
+A round mark in the top-right corner with an amber exclamation point means NegPy could not convert the frame to the TIFF or JPEG that **Keep** asks for (Scan tab, Output card). The Frame tab gives the reason, such as "Conversion failed: disk full. The RAW files stay." Click **Try Again** to convert the frame again. The mark stays until the conversion ends. **Dismiss** removes the mark and leaves the frame as RAW files.
+
+Frames with an amber mark need a look. While any frame has one, the toolbar's Roll row shows **Needs You** with their number. Click it to show only those frames. Its arrows, `Alt+Left` and `Alt+Right`, open the previous and next frame that needs a look. **Looks Right** (Crop card, or Frame tab for clipping), **Focus Is Fine** and **Dismiss** (Frame tab) clear a mark and open the next one.
 
 The right-click menu also copies, pastes and resets settings, applies them to other frames, shows the file in its folder, and moves files to the Trash (the edit stays).
 
@@ -828,7 +830,7 @@ Folder and roll are shared by both scanners. Keep and Size are for the camera.
     *   **JPEG only**: the JPEG alone. The RAW files go to the Trash, so the negative cannot be edited again, and the frame leaves the Film Strip.
 *   **Size** (camera, Trichrome): shrinks the TIFF and the JPEG to 50, 25 or 12 megapixels. It lists only sizes below your camera's own and never enlarges. **Full** keeps every pixel. It waits for a Keep choice that makes a TIFF or a JPEG.
 
-NegPy converts one frame at a time in the background, so Scan and Auto Roll never wait. The JPEG follows the Export tab: its folder, file name, quality and color. If a conversion fails, the RAW files stay. Frames still waiting when you quit stay as RAW files.
+NegPy converts one frame at a time in the background, so Scan and Auto Roll never wait. The JPEG follows the Export tab: its folder, file name, quality and color. If a conversion fails, the RAW files stay and the frame gets an amber mark in the Film Strip. Frames still waiting when you quit stay as RAW files.
 
 <!-- panel:scan_strip -->
 ### Strip preview

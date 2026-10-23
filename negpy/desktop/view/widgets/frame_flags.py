@@ -1,4 +1,4 @@
-"""A note over the Frame tabs when the open frame carries a flag its thumbnail also shows, with the action that clears it."""
+"""A note over the Frame tabs when the open frame carries a flag its thumbnail also shows, with the actions that clear it."""
 
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -55,26 +55,37 @@ class FrameFlagNote(QWidget):
         )
         self.clipped_row = _row(self.clipped_hint, self.looks_right_btn)
 
-        for row in (self.soft_row, self.clipped_row):
+        self.failed_hint = hint_label("", "warning")
+        self.try_again_btn = labeled_action("fa5s.redo", tr("Try Again"), tr("Convert this frame again."))
+        self.dismiss_btn = labeled_action(
+            "fa5s.times", tr("Dismiss"), tr("Leave this frame as RAW files and remove the amber mark from its thumbnail.")
+        )
+        self.failed_row = _row(self.failed_hint, self.try_again_btn, self.dismiss_btn)
+
+        for row in (self.soft_row, self.clipped_row, self.failed_row):
             layout.addWidget(row)
 
         self.focus_is_fine_btn.clicked.connect(self.controller.focus_is_fine)
         self.looks_right_btn.clicked.connect(self.controller.clipping_looks_right)
+        self.try_again_btn.clicked.connect(self.controller.retry_conversion)
+        self.dismiss_btn.clicked.connect(self.controller.dismiss_conversion)
         self.controller.config_updated.connect(self.sync)
-        # A flag can move with no edit: a clip result can come in while the frame is open.
+        # A flag can move with no edit: a clip result, or a conversion that ends while the frame is open.
         self.controller.session.frame_flags_changed.connect(self.sync)
         self.hide()  # until the panel has it in a layout: showing a widget with no parent opens it as a window
 
     def sync(self) -> None:
-        """Show a row for each flag the open frame carries. The flags, and the colours a note names, live on the strip's
-        assets (sync_frame_flags)."""
+        """Show a row for each flag the open frame carries. The flags, and the colours or reason a note names, live on the
+        strip's assets (sync_frame_flags)."""
         state = self.controller.state
         files, index = state.uploaded_files, state.selected_file_idx
         asset = files[index] if 0 <= index < len(files) else {}
-        letters = asset.get("clipped")
+        letters, reason = asset.get("clipped"), asset.get("convert_failed")
         if letters:
             self.clipped_hint.setText(clipped_note(letters))
-        rows = ((self.soft_row, asset.get("soft")), (self.clipped_row, letters))
+        if reason:
+            self.failed_hint.setText(tr("Conversion failed: {reason}. The RAW files stay.", reason=reason))
+        rows = ((self.soft_row, asset.get("soft")), (self.clipped_row, letters), (self.failed_row, reason))
         for row, flagged in rows:
             row.setVisible(bool(flagged))
         self.setVisible(any(flagged for _, flagged in rows))

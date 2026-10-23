@@ -80,6 +80,14 @@ class ConvertError(Exception):
         self.pixels = pixels
 
 
+def _words(error: Exception) -> str:
+    """What went wrong, in words. rawpy gives its messages as bytes, which str() shows as b'...', and some errors have none:
+    an empty message would read as no error at all."""
+    first = error.args[0] if len(error.args) == 1 else None
+    text = first.decode(errors="replace") if isinstance(first, bytes) else str(error)
+    return text or type(error).__name__
+
+
 @dataclass(frozen=True)
 class ConvertedFrame:
     """What convert_scanned_frame verified on disk. Nothing is trashed yet; that is the caller's step."""
@@ -157,4 +165,4 @@ def convert_scanned_frame(
         raise
     except Exception as e:
         discard_outputs(written)
-        raise ConvertError(str(e), pixels) from e
+        raise ConvertError(_words(e), pixels) from e

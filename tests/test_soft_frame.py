@@ -200,7 +200,7 @@ def test_the_soft_badge_is_amber_on_a_neutral_chip_and_the_strip_reads_each_flag
 
     assert _amber_in(image, 30, 60, 0, 24)
     assert not _amber_in(image, 0, 60, 24, 40), "the bottom right belongs to the triage badge"
-    assert [key for key, _ in FRAME_BADGES] == ["crop_uncertain", "soft", "clipped"]
+    assert [key for key, _ in FRAME_BADGES] == ["crop_uncertain", "soft", "clipped", "convert_failed"]
 
 
 # --- the Frame tab -----------------------------------------------------------------------------------------------

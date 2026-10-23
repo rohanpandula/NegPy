@@ -71,10 +71,19 @@ def draw_clipped_badge(painter: QPainter, img_rect: QRect | QRectF, slot: int = 
     painter.setBrush(Qt.BrushStyle.NoBrush)
 
 
+def draw_convert_failed_badge(painter: QPainter, img_rect: QRect | QRectF, slot: int = 0) -> None:
+    """Keep could not convert this frame and left its RAW files: an amber exclamation mark on the neutral chip."""
+    cx, cy = _flag_chip(painter, img_rect, slot)
+    painter.setPen(QPen(QColor(THEME.warn_amber), 2, cap=Qt.PenCapStyle.RoundCap))
+    painter.drawLine(cx, cy - 5, cx, cy + 1)
+    painter.drawPoint(cx, cy + 5)
+
+
 # Each flag a frame can carry: its key on the asset (DesktopSessionManager.sync_frame_flags sets it) and its badge. The
 # strip draws those a frame has side by side, in this order, from the top right corner in.
 FRAME_BADGES = (
     ("crop_uncertain", draw_crop_badge),
     ("soft", draw_soft_badge),
     ("clipped", draw_clipped_badge),
+    ("convert_failed", draw_convert_failed_badge),
 )

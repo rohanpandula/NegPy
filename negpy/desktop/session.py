@@ -1038,15 +1038,16 @@ class DesktopSessionManager(QObject):
 
     def sync_frame_flags(self, hashes: Optional[Collection[str]] = None) -> None:
         """Copy each loaded frame's saved flags onto its asset, which the strip's badges read: a weak crop from its saved
-        edit (crop_uncertain), a soft frame from its focus check (soft), the colours that clipped at capture (clipped).
-        A flag's value is True, or what its note says. *hashes* limits the frames read. Another flag is one more entry
-        here and in widgets.marks.FRAME_BADGES."""
+        edit (crop_uncertain), a soft frame from its focus check (soft), the colours that clipped at capture (clipped)
+        and the reason Keep could not convert it (convert_failed). A flag's value is True, or what its note says.
+        *hashes* limits the frames read. Another flag is one more entry here and in widgets.marks.FRAME_BADGES."""
         files = [f for f in self.state.uploaded_files if hashes is None or f["hash"] in hashes]
         ids = [f["hash"] for f in files]
         flags = {
             "crop_uncertain": dict.fromkeys(self.repo.crop_uncertain_hashes(ids), True),
             "soft": dict.fromkeys(self.repo.soft_hashes(ids), True),
             "clipped": self.repo.clipped_letters(ids),
+            "convert_failed": self.repo.convert_failures(ids),
         }
         changed = []
         for f in files:
