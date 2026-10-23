@@ -287,11 +287,12 @@ class _PendingCaptureImport:
 def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport) -> WorkspaceConfig:
     if pending.process_mode is not None:
         config = with_process_mode(config, pending.process_mode)
-    if pending.view_turns or pending.view_mirror:
-        # The scan starts the way the live view showed it, before auto crop reads the frame.
-        # The view turns clockwise and np.rot90 turns counterclockwise, hence 4 - turns.
-        geometry = replace(config.geometry, rotation=(4 - pending.view_turns) % 4, flip_horizontal=pending.view_mirror)
-        config = replace(config, geometry=geometry)
+    # The scan starts the way the live view showed it, before auto crop reads the frame. The view's turns and mirror
+    # say all of it, so an orientation the sticky settings carried over from an earlier frame must not stack on top: a
+    # leftover vertical flip under a 180 degree, mirrored view cancelled the turn. The view turns clockwise and np.rot90
+    # turns counterclockwise, hence 4 - turns.
+    geometry = replace(config.geometry, rotation=(4 - pending.view_turns) % 4, flip_horizontal=pending.view_mirror, flip_vertical=False)
+    config = replace(config, geometry=geometry)
     if pending.crop_ratio:
         config = with_auto_crop(
             replace(
