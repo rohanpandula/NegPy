@@ -195,6 +195,9 @@ class CaptureService:
         # Firmware sequencing is opt-in and only for lights that can clock it. It trades the
         # host's settle sleeps for SEQSHOT triggers, which keeps channel timing off the host.
         sequenced = settings.firmware_sync and bool(getattr(self._light, "supports_sequence", False))
+        hold_live_view = getattr(self._camera, "hold_preview", None)
+        if hold_live_view is not None:
+            hold_live_view(True)  # live view stays parked between the three stills
         try:
             if sequenced:
                 from negpy.services.capture.calibration import shutter_seconds
@@ -279,6 +282,8 @@ class CaptureService:
             paths = _promote_triplet(staged_paths, settings.output_folder)
             ok = True
         finally:
+            if hold_live_view is not None:
+                hold_live_view(False)
             if sequenced:
                 try:
                     self._light.end_sequence()  # type: ignore[attr-defined]

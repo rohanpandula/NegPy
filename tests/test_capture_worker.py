@@ -2068,3 +2068,88 @@ def test_an_uncentered_frame_ends_the_chain_whatever_its_position_says():
     assert spacing.samples == ()
     spacing.next_advance(75.0, 38.0, True)
     assert spacing.samples == (37.5,)
+
+
+_FRAME_TIMES = (
+    r"auto roll frame (\d+): exposures [\d.]+ s, advance [\d.]+ s, align [\d.]+ s, handoff ([\d.]+) s, other [\d.]+ s, total ([\d.]+) s"
+)
+
+
+def test_each_auto_roll_frame_logs_where_its_seconds_went(qapp, monkeypatch, caplog):
+    import re
+
+    worker = _rig(monkeypatch, _FilmDock(spacing=37.5))
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 1)
+        worker._scan_asked_at -= 2.0  # the sidebar took two seconds to start the frame the first one asked for
+        _roll(worker, 1, first=2)
+
+    first, second = (re.search(_FRAME_TIMES, line) for line in caplog.text.splitlines() if "auto roll frame" in line)
+    assert first and second
+    assert first.group(1) == "1" and float(first.group(2)) == 0.0  # nothing asked for the first frame
+    assert second.group(1) == "2" and float(second.group(2)) == 2.0
+    assert float(second.group(3)) >= 2.0  # the total counts the handoff
+
+
+def test_a_frame_without_auto_roll_logs_no_timing_line(qapp, monkeypatch, caplog):
+    worker = _rig(monkeypatch, _FilmDock(spacing=37.5))
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 1, autoroll=False)
+
+    assert "auto roll frame" not in caplog.text
+
+
+def test_a_pause_between_frames_is_not_a_handoff(qapp, monkeypatch, caplog):
+    import re
+
+    worker = _rig(monkeypatch, _FilmDock(spacing=37.5))
+    _roll(worker, 1)
+    worker._scan_asked_at -= 3600.0  # the next scan came an hour later, by hand
+
+    with caplog.at_level("INFO"):
+        _roll(worker, 1, first=2)
+
+    assert float(re.search(_FRAME_TIMES, caplog.text).group(2)) == 0.0
+
+
+def _align_rig(monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(capture_worker.time, "sleep", sleeps.append)
+    monkeypatch.setattr(capture_worker, "is_clear_film", lambda _frame: False)
+    light = _AlignLight()
+    light.position_mm = 0.0
+    camera = _AlignCamera()
+    camera.light = light
+    worker = CaptureWorker()
+    service = SimpleNamespace(capture_triplet=MagicMock(return_value=SimpleNamespace(paths=["r", "g", "b"])))
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: camera)
+    monkeypatch.setattr(worker, "_ensure_light", lambda _: light)
+    monkeypatch.setattr(worker, "_advance_transport", lambda *a: None)
+    monkeypatch.setattr(capture_worker, "CaptureService", lambda *_: service)
+    return worker, sleeps
+
+
+def test_align_does_not_settle_the_light_again_after_the_clear_film_check(qapp, monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    worker, sleeps = _align_rig(monkeypatch)
+
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), autoroll=True, clear_on_roll_end=False))
+
+    # The check lit the same colour and waited; Align then measures a frame of that light.
+    assert sleeps.count(capture_worker._LIGHT_SETTLE_S) == 1
+    assert worker._settled_levels is None  # the exposures change the light, so the next frame settles again
+
+
+def test_align_settles_the_light_itself_when_no_check_came_first(qapp, monkeypatch):
+    from negpy.desktop.workers import capture_worker
+
+    worker, sleeps = _align_rig(monkeypatch)
+
+    worker.run_capture(CaptureRequest("Roll", 1, "", (116, 205, 70), autoroll=False, clear_on_roll_end=False))
+
+    assert sleeps.count(capture_worker._LIGHT_SETTLE_S) == 1

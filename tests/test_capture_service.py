@@ -298,3 +298,33 @@ def test_single_exposures_leave_the_end_light_lit(tmp_path, shoot):
 
     assert not light.off_called
     assert light.colors[-1] == (0, 0, 0, 120)
+
+
+class HoldingCamera(FakeCamera):
+    """A body that can keep live view parked, recording when it was asked to."""
+
+    def __init__(self, fail_on=None):
+        super().__init__()
+        self.holds: list[tuple[bool, int]] = []  # (hold, stills taken so far)
+        self.fail_on = fail_on
+
+    def hold_preview(self, hold):
+        self.holds.append((hold, len(self.captured)))
+
+    def capture(self, out_path, shutter=None, iso=None, aperture=None):
+        if self.fail_on is not None and len(self.captured) + 1 == self.fail_on:
+            raise RuntimeError("the body refused the shot")
+        return super().capture(out_path, shutter, iso, aperture)
+
+
+def test_a_triplet_keeps_live_view_parked_for_all_three_stills(tmp_path):
+    cam = HoldingCamera()
+    CaptureService(FakeLight(), cam, sleep=lambda _s: None).capture_triplet(_settings(tmp_path))
+    assert cam.holds == [(True, 0), (False, 3)]
+
+
+def test_a_failed_triplet_still_releases_live_view(tmp_path):
+    cam = HoldingCamera(fail_on=2)
+    with pytest.raises(RuntimeError):
+        CaptureService(FakeLight(), cam, sleep=lambda _s: None).capture_triplet(_settings(tmp_path))
+    assert cam.holds == [(True, 0), (False, 1)]
