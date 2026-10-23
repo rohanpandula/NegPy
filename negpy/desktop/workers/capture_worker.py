@@ -1018,7 +1018,13 @@ class CaptureWorker(QObject):
 
             if _finish_empty_roll():
                 return
+            from negpy.desktop.file_manager import move_to_trash
+            from negpy.services.capture import service as capture_service
+
             service = CaptureService(light, camera)
+            if isinstance(service, capture_service.CaptureService):
+                # A re-shot or rescanned frame's previous files go to the Trash, so a rescan of the wrong frame is undoable.
+                service.trash = move_to_trash
             # Only the frame's last exposure leaves the light lit; an earlier one hands straight to the next.
             visible_end = None if req.infrared else req.end_light
 

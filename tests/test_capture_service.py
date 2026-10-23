@@ -362,3 +362,28 @@ def test_a_failed_triplet_still_releases_live_view(tmp_path):
     with pytest.raises(RuntimeError):
         CaptureService(FakeLight(), cam, sleep=lambda _s: None).capture_triplet(_settings(tmp_path))
     assert cam.holds == [(True, 0), (False, 1)]
+
+
+def _shoot_twice(tmp_path, trash):
+    """The same frame shot twice into one folder, as a Retake or a Rescan does."""
+    first = CaptureService(FakeLight(), FakeCamera(), sleep=lambda _s: None).capture_triplet(_settings(tmp_path))
+    CaptureService(FakeLight(), FakeCamera(), sleep=lambda _s: None, trash=trash).capture_triplet(_settings(tmp_path))
+    return [os.path.basename(p) for p in (first.red_path, first.green_path, first.blue_path)]
+
+
+def test_a_re_shot_frame_sends_its_previous_files_to_the_trash_under_their_own_names(tmp_path):
+    trashed = []
+    names = _shoot_twice(tmp_path, lambda path: trashed.append((os.path.basename(path), os.path.exists(path))) or "")
+    assert trashed == [(name, True) for name in sorted(names)]
+    assert not os.path.exists(tmp_path / ".replaced")
+
+
+def test_a_previous_file_the_trash_refuses_is_kept_beside_the_scans(tmp_path):
+    names = _shoot_twice(tmp_path, lambda _path: "the Trash is full")
+    kept = sorted(os.listdir(tmp_path / ".replaced"))
+    assert len(kept) == 3 and all(any(k.startswith(os.path.splitext(n)[0]) for n in names) for k in kept)
+
+
+def test_without_a_trash_a_re_shot_frame_replaces_its_files_as_before(tmp_path):
+    _shoot_twice(tmp_path, None)
+    assert not os.path.exists(tmp_path / ".replaced")

@@ -163,10 +163,13 @@ class CaptureService:
         camera: Camera,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        trash: Optional[Callable[[str], str]] = None,
     ) -> None:
         self._light = light
         self._camera = camera
         self._sleep = sleep
+        # Moves a file to the Trash, returning "" or why it could not. Given, a re-shot frame's previous files go there.
+        self.trash = trash
 
     def set_light(self, r: int, g: int, b: int) -> None:
         """Live light control for the RGB sliders (no capture)."""
@@ -299,6 +302,7 @@ class CaptureService:
                 raise CaptureError("capture cancelled")
             paths = _promote_triplet(staged_paths, settings.output_folder)
             ok = True
+            self._trash_replaced(staging_dir, settings.output_folder)
         finally:
             if hold_live_view is not None:
                 hold_live_view(False)
@@ -316,6 +320,34 @@ class CaptureService:
             green_path=paths[Channel.GREEN],
             blue_path=paths[Channel.BLUE],
         )
+
+    def _trash_replaced(self, staging_dir: str, output_folder: str) -> None:
+        """Send a re-shot frame's previous files to the Trash under their own names, instead of away with the staging
+        folder. A Rescan winds the strip back by count and spacing, with nothing to prove the right frame is in the gate,
+        so the files it replaced must stay recoverable. One the Trash refuses is kept in a hidden .replaced folder beside
+        the scans. Without a trash function the previous files go with the staging folder, as before."""
+        if self.trash is None:
+            return
+        try:
+            backups = sorted(entry for entry in os.listdir(staging_dir) if entry.startswith(".previous-"))
+            for entry in backups:
+                name = entry[len(".previous-") :]
+                named_dir = os.path.join(staging_dir, "replaced")
+                os.makedirs(named_dir, exist_ok=True)
+                named = os.path.join(named_dir, name)
+                os.replace(os.path.join(staging_dir, entry), named)
+                error = self.trash(named)
+                if not error:
+                    continue
+                keep_dir = os.path.join(output_folder, ".replaced")
+                os.makedirs(keep_dir, exist_ok=True)
+                stem, ext = os.path.splitext(name)
+                kept = os.path.join(keep_dir, f"{stem}-{time.strftime('%Y%m%d-%H%M%S')}{ext}")
+                os.replace(named, kept)
+                logger.warning("capture: the Trash refused the replaced %s (%s); kept it at %s", name, error, kept)
+        except OSError:
+            # The new files are in place; a backup that cannot be moved must not fail the frame.
+            logger.exception("capture: could not keep a re-shot frame's previous files")
 
     def capture_rgb_single(
         self, settings: CaptureSettings, cancel: Optional[threading.Event] = None, end_light: Optional[LightLevels] = None
