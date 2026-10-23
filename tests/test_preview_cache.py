@@ -350,13 +350,13 @@ def test_a_parallel_triplet_decodes_its_exposures_together_and_cancels_cleanly(t
         return pm
 
     pm = manager()
-    merged, _, _ = pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: False, parallel=True)
+    merged, _, _ = pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: False, together=True)
     assert np.allclose(merged[0, 0], [0.2, 0.4, 0.6])
 
     threads = threading.active_count()
     pm = manager()
     with pytest.raises(InterruptedError):
-        pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: True, parallel=True)
+        pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: True, together=True)
     assert pm.load_linear_preview.call_count == 3
     assert threading.active_count() == threads
 

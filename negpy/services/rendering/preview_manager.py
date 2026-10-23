@@ -239,7 +239,7 @@ class PreviewManager:
                 # In turn, not together: a click can start a parallel triplet while this one is mid-unpack, which
                 # cannot be cancelled. Six decodes at once came to about 9 GB on a machine that had just run out of
                 # memory; in turn the overlap stays near four, and the neighbor is still warm in about 7.5 s.
-                parallel=False,
+                together=False,
                 cache_protected_file_hashes=protected_hashes,
                 cache_preserve_full_resolution=True,
             )
@@ -790,7 +790,7 @@ class PreviewManager:
         file_hash: str | None = None,
         demosaic: str = DemosaicMode.AUTO,
         should_cancel: Optional[Callable[[], bool]] = None,
-        parallel: bool = False,
+        together: bool = False,
         cache_protected_file_hashes: frozenset[str] = frozenset(),
         cache_preserve_full_resolution: bool = False,
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
@@ -807,7 +807,7 @@ class PreviewManager:
         ``use_camera_wb`` still scopes the cache key, since callers pass it through
         unconditionally alongside the other preview paths.
 
-        ``parallel`` decodes the three exposures at once, which needs the memory of three decodes. A
+        ``together`` decodes the three exposures at once, which needs the memory of three decodes. A
         caller that already decodes several frames at once, and a full-resolution load, decode them in turn."""
         green_path, blue_path, align = rgbscan.green_path, rgbscan.blue_path, rgbscan.align
         merged_key = _rgb_preview_key(
@@ -833,7 +833,7 @@ class PreviewManager:
 
         # Only the red exposure is cached on its own, under the frame's hash.
         exposures = ((red_path, file_hash), (green_path, None), (blue_path, None))
-        if parallel and not full_resolution:
+        if together and not full_resolution:
             # Leaving the pool waits for every decode, so a cancel or an error surfaces with no thread left running.
             with ThreadPoolExecutor(max_workers=len(exposures)) as pool:
                 decoded = list(pool.map(lambda exposure: decode(*exposure), exposures))

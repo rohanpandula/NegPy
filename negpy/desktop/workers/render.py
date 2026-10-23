@@ -1450,7 +1450,7 @@ class PreviewLoadWorker(QObject):
                     file_hash=task.file_hash,
                     demosaic=task.demosaic,
                     should_cancel=cancelled,
-                    parallel=True,
+                    together=True,
                 )
                 if not self._is_current(task):
                     return
