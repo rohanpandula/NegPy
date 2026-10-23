@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -278,6 +279,30 @@ class PreferencesDialog(QDialog):
         self._add_toggles(grid, row, self.shortcut_hints_box)
         row += 1
 
+        alerts = _alerts()
+        alerts_on = self.repo.get_global_setting(alerts.SETTING_ALERTS, False) is True
+        self.alerts_box = labeled_toggle("fa5s.bell", tr("Alerts"), alerts_on, tr("Send a notification when a roll finishes or stops."))
+        self.alerts_box.setObjectName("pref_alerts")
+        self.alerts_box.toggled.connect(self._on_alerts_changed)
+        self._add_toggles(grid, row, self.alerts_box)
+        row += 1
+
+        saved_push = self.repo.get_global_setting(alerts.SETTING_PUSH, "")
+        self.alert_push_edit = QLineEdit(saved_push if isinstance(saved_push, str) else "")
+        self.alert_push_edit.setObjectName("pref_alert_push")
+        self.alert_push_edit.setPlaceholderText(tr("Push address"))
+        self.alert_push_edit.setToolTip(tr("Also send the same message to this https address for a phone push."))
+        self.alert_push_edit.setEnabled(alerts_on)
+        self.alert_push_edit.textChanged.connect(self._on_alert_push_changed)
+        grid.addWidget(field_label(tr("Phone push")), row, 0)
+        grid.addWidget(self.alert_push_edit, row, 1)
+        row += 1
+        self.alert_push_warning = hint_label(tr("Enter an https address."), "warning")
+        self.alert_push_warning.setObjectName("pref_alert_push_warning")
+        grid.addWidget(self.alert_push_warning, row, 1)
+        self.alert_push_warning.setVisible(self._alert_push_is_wrong(self.alert_push_edit.text()))
+        row += 1
+
         interface_row, _ = _button_row(
             (
                 (tr("Customize Shortcuts…"), "fa5s.keyboard", tr("Change the keys for each action"), self._open_shortcut_editor),
@@ -492,6 +517,19 @@ class PreferencesDialog(QDialog):
         self.session.set_sticky_settings_enabled(checked)
         self._persistent_settings_button.setEnabled(checked)
 
+    def _on_alerts_changed(self, checked: bool) -> None:
+        self.repo.save_global_setting(_alerts().SETTING_ALERTS, bool(checked))
+        self.alert_push_edit.setEnabled(bool(checked))
+
+    def _on_alert_push_changed(self, text: str) -> None:
+        self.repo.save_global_setting(_alerts().SETTING_PUSH, text.strip())
+        self.alert_push_warning.setVisible(self._alert_push_is_wrong(text))
+
+    @staticmethod
+    def _alert_push_is_wrong(text: str) -> bool:
+        """True while the entry holds text that is not an https address. An empty entry is fine: the push is off."""
+        return bool(text.strip()) and not _alerts().is_https(text)
+
     def _on_canvas_bg_changed(self, index: int) -> None:
         self.session.set_canvas_bg(index)
         canvas = getattr(self.controller, "canvas", None)
@@ -598,6 +636,13 @@ def _canvas_colors():
     from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
 
     return CANVAS_COLORS
+
+
+def _alerts():
+    # Deferred: a fork-only service, loaded when a row needs it.
+    from negpy.services import alerts
+
+    return alerts
 
 
 def open_preferences(parent, controller: AppController) -> None:

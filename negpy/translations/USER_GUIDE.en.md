@@ -852,7 +852,14 @@ Shows the whole strip, to place and pick the frames before the scan. **Apply Fra
 *   **Canvas background**: from black to white. Mid gray is best for judging a print.
 *   **Sticky Zoom**: keeps the zoom when you change frames. **Reverse Scroll Zoom**: scroll up zooms out.
 *   **Shortcut Hints** (on at first): after you use a control with the mouse, a toast on the canvas shows its keyboard shortcut, once per session.
+*   **Alerts** (off at first): shows a Mac notification when Auto Roll finishes a roll, and when it stops and needs you. A Stop that you press shows nothing.
+*   **Phone push**: also sends the same text to your phone. It needs **Alerts** on and an `https` address.
 *   **Customize Shortcuts…**, **Edit Toolbar…** and **Reset Panel Layout**.
+
+To get alerts on a phone:
+
+1.  On the phone, install the ntfy app and subscribe to a topic name that nobody can guess.
+2.  In **Phone push**, paste `https://ntfy.sh/<topic>`, with your topic name in place of `<topic>`.
 
 ### Accessibility
 

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from PyQt6.QtWidgets import QDialog
+from PyQt6.QtWidgets import QDialog, QLabel, QLineEdit, QPushButton
 
 from negpy.desktop.view.widgets.preferences_dialog import NUMBER_ROWS, PreferencesDialog, default_for
 from tests.conftest import FakeController, FakeRepo
@@ -150,6 +150,88 @@ class TestPreferencesDialog(unittest.TestCase):
             with self.subTest(row.key):
                 self.assertGreaterEqual(default_for(row.key) // row.scale, row.minimum)
                 self.assertLessEqual(default_for(row.key) // row.scale, row.maximum)
+
+
+class TestAlertRows(unittest.TestCase):
+    PUSH = "https://ntfy.sh/my-topic"
+
+    def test_alerts_start_off_with_an_empty_phone_push_that_is_grayed_out(self):
+        dlg = _dlg()
+        self.assertFalse(dlg.alerts_box.isChecked())
+        self.assertEqual(dlg.alert_push_edit.text(), "")
+        self.assertFalse(dlg.alert_push_edit.isEnabled())
+        self.assertTrue(dlg.alert_push_warning.isHidden())
+        self.assertNotIn("lab_alerts", dlg.repo.data, "opening the dialog saves nothing")
+        self.assertNotIn("lab_alert_push", dlg.repo.data)
+
+    def test_the_rows_carry_the_spec_names_and_words(self):
+        dlg = _dlg()
+        self.assertIs(dlg.findChild(QPushButton, "pref_alerts"), dlg.alerts_box)
+        self.assertIs(dlg.findChild(QLineEdit, "pref_alert_push"), dlg.alert_push_edit)
+        self.assertIs(dlg.findChild(QLabel, "pref_alert_push_warning"), dlg.alert_push_warning)
+        self.assertEqual(dlg.alerts_box.text().strip(), "Alerts")
+        self.assertEqual(dlg.alert_push_edit.placeholderText(), "Push address")
+        self.assertEqual(dlg.alert_push_edit.toolTip(), "Also send the same message to this https address for a phone push.")
+        self.assertEqual(dlg.alert_push_warning.text(), "Enter an https address.")
+        self.assertEqual(dlg.alert_push_warning.property("hint"), "warning")
+        self.assertIn("Phone push", [label.text() for label in dlg.findChildren(QLabel)])
+
+    def test_turning_alerts_on_saves_it_and_wakes_phone_push(self):
+        dlg = _dlg()
+        dlg.alerts_box.setChecked(True)
+        self.assertIs(dlg.repo.data["lab_alerts"], True)
+        self.assertTrue(dlg.alert_push_edit.isEnabled())
+
+        dlg.alerts_box.setChecked(False)
+        self.assertIs(dlg.repo.data["lab_alerts"], False)
+        self.assertFalse(dlg.alert_push_edit.isEnabled())
+
+    def test_phone_push_is_saved_as_it_changes_without_the_spaces_around_it(self):
+        dlg = _dlg(lab_alerts=True)
+        dlg.alert_push_edit.setText(f"  {self.PUSH} ")
+        self.assertEqual(dlg.repo.data["lab_alert_push"], self.PUSH)
+
+        dlg.alert_push_edit.setText("")
+        self.assertEqual(dlg.repo.data["lab_alert_push"], "")
+
+    def test_both_settings_come_back_when_the_dialog_opens_again(self):
+        dlg = _dlg(lab_alerts=True, lab_alert_push=self.PUSH)
+        self.assertTrue(dlg.alerts_box.isChecked())
+        self.assertTrue(dlg.alert_push_edit.isEnabled())
+        self.assertEqual(dlg.alert_push_edit.text(), self.PUSH)
+        self.assertTrue(dlg.alert_push_warning.isHidden())
+
+        later = PreferencesDialog(FakeController(dlg.repo), None, pinned_keys=set())
+        self.assertTrue(later.alerts_box.isChecked())
+        self.assertEqual(later.alert_push_edit.text(), self.PUSH)
+
+    def test_a_saved_value_that_is_not_a_setting_reads_as_off_and_empty(self):
+        dlg = _dlg(lab_alerts=1, lab_alert_push=7)
+        self.assertFalse(dlg.alerts_box.isChecked())
+        self.assertEqual(dlg.alert_push_edit.text(), "")
+
+    def test_text_that_is_not_an_https_address_shows_the_warning_beside_the_entry(self):
+        dlg = _dlg(lab_alerts=True)
+        for text, wrong in (
+            ("http://ntfy.sh/my-topic", True),
+            ("ntfy.sh/my-topic", True),
+            (self.PUSH, False),
+            ("", False),
+            ("   ", False),
+            ("https://", True),
+        ):
+            with self.subTest(text):
+                dlg.alert_push_edit.setText(text)
+                self.assertEqual(not dlg.alert_push_warning.isHidden(), wrong)
+
+    def test_a_saved_address_that_is_not_https_shows_the_warning_when_the_dialog_opens(self):
+        dlg = _dlg(lab_alerts=True, lab_alert_push="http://ntfy.sh/my-topic")
+        self.assertFalse(dlg.alert_push_warning.isHidden())
+
+    def test_the_warning_does_not_wait_for_the_toggle(self):
+        dlg = _dlg()
+        dlg.alert_push_edit.setText("http://ntfy.sh/my-topic")
+        self.assertFalse(dlg.alert_push_warning.isHidden())
 
 
 if __name__ == "__main__":
