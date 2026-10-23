@@ -31,6 +31,12 @@ _PREVIEW_SEGMENT_MAX_BYTES = 64 * 1024 * 1024
 _EMBEDDED_PREVIEW_MAX_BYTES = 64 * 1024 * 1024
 _NORMALIZED_SEGMENT_WORKING_MULTIPLIER = 16
 _CONVERTED_SEGMENT_WORKING_MULTIPLIER = 6
+# Peak bytes per sensor pixel of a LibRaw preview decode: the raw plane, the demosaic buffers and the float copy.
+# A Bayer sensor decodes at half size. A 6x6 CFA (X-Trans) decodes at full size, and only an unpack shows the CFA.
+_LIBRAW_HALF_SIZE_BYTES_PER_PIXEL = 16
+_LIBRAW_FULL_SIZE_BYTES_PER_PIXEL = 40
+# No X-Trans sensor is larger, so a larger sensor is Bayer.
+_XTRANS_MAX_PIXELS = 45_000_000
 
 
 def _find_linearraw_page(tif: "tifffile.TiffFile", samples: int) -> Optional[Any]:
@@ -476,6 +482,26 @@ class RawpyLoader(IImageLoader):
                 )
         except Exception:
             return None
+
+    @staticmethod
+    def estimate_libraw_preview_memory(file_path: str, max_edge: int) -> Optional[PreviewMemoryEstimate]:
+        """Estimate a LibRaw preview decode from the sensor size in the file header. No pixel is read."""
+        try:
+            with rawpy.imread(file_path) as raw:
+                width, height = int(raw.sizes.raw_width), int(raw.sizes.raw_height)
+        except Exception:
+            return None
+        if width <= 0 or height <= 0:
+            return None
+        scale = min(1.0, max(1, int(max_edge)) / max(width, height))
+        preview_bytes = max(1, round(width * scale)) * max(1, round(height * scale)) * 3 * np.dtype(np.float32).itemsize
+        per_pixel = _LIBRAW_HALF_SIZE_BYTES_PER_PIXEL if width * height > _XTRANS_MAX_PIXELS else _LIBRAW_FULL_SIZE_BYTES_PER_PIXEL
+        # The cached preview and its dust-detection plane. A LibRaw decode has no IR plane.
+        return PreviewMemoryEstimate(
+            cached_bytes=preview_bytes * 2,
+            temporary_bytes=width * height * per_pixel,
+            source_dimensions=(width, height),
+        )
 
     def load(
         self,
