@@ -475,6 +475,27 @@ def test_convert_raises_with_nothing_left_when_an_exposure_changes_meanwhile(tmp
     assert sorted(os.listdir(tmp_path)) == sorted(f"Roll001_Frame001_{c}.ARW" for c in "RGB")
 
 
+@pytest.mark.parametrize(
+    ("error", "words"),
+    [
+        (MemoryError(), "MemoryError"),  # an empty error reads as a success to the controller, so a failure must say something
+        (ValueError(b"Input/output error"), "Input/output error"),  # rawpy gives its messages as bytes
+        (OSError(28, "No space left on device"), "[Errno 28] No space left on device"),
+        (ValueError("a", "b"), "('a', 'b')"),
+    ],
+)
+def test_a_failure_says_what_failed_in_words(tmp_path, error, words):
+    from negpy.services.export.scan_keep import ConvertError
+
+    def broken(width, height):
+        raise error
+
+    with pytest.raises(ConvertError) as failed:
+        _convert(tmp_path, export_jpeg=broken)
+    assert str(failed.value) == words
+    assert _only_the_exposures(tmp_path)
+
+
 def test_convert_stops_before_writing_once_cancelled(tmp_path):
     from negpy.services.export.frame_merge import MergeCancelled
 

@@ -127,9 +127,9 @@ def test_the_next_roll_posts_again():
 
 
 def test_the_count_is_the_one_the_roll_row_shows_and_follows_a_flag_registered_later(monkeypatch):
-    files = [{"soft": True}, {"clipped": True}, {}]
+    files = [{"soft": True}, {"later_flag": True}, {}]
     assert flagged_count(files) == sum(needs_a_look(f) for f in files) == 1
-    monkeypatch.setattr(marks, "FRAME_BADGES", (*marks.FRAME_BADGES, ("clipped", marks.draw_soft_badge)))
+    monkeypatch.setattr(marks, "FRAME_BADGES", (*marks.FRAME_BADGES, ("later_flag", marks.draw_soft_badge)))
     rig = Rig(files=files)
     rig.frame(1)
 

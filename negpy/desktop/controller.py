@@ -5976,14 +5976,43 @@ class AppController(QObject):
     def focus_is_fine(self) -> None:
         """Focus Is Fine: the user checked a frame the roll found soft. The score stays and the mark and the hint go; no later
         verdict brings them back. The pixels are untouched, so no render."""
+        self._pass_flag(self.session.repo.dismiss_soft)
+
+    def clipping_looks_right(self) -> None:
+        """Looks Right on a clipped frame: the user checked its highlights. The colours stay in its edit; the mark and the
+        note go for good. The pixels are untouched, so no render."""
+        self._pass_flag(self.session.repo.dismiss_clipping)
+
+    def dismiss_conversion(self) -> None:
+        """Dismiss: the user leaves a frame that Keep could not convert as RAW files. The mark and the note go."""
+        self._pass_flag(self.session.repo.clear_convert_failure)
+
+    def _pass_flag(self, clear: Callable[[str], None]) -> None:
+        """Clear one flag of the open frame with *clear*, repaint its mark and note, and open the next frame that needs a look."""
         file_hash = self.state.current_file_hash
         if not file_hash:
             return
         next_up = self.session.flagged_neighbor(self.state.selected_file_idx, 1)
-        self.session.repo.dismiss_soft(file_hash)
+        clear(file_hash)
         self.session.sync_frame_flags([file_hash])
         self.config_updated.emit()
         self._review_next(next_up)
+
+    def retry_conversion(self) -> None:
+        """Try Again: put the open frame, which Keep could not convert, back in the Keep queue. Its mark stays until the
+        conversion ends: a success clears it and a failure writes the new reason."""
+        index = self.state.selected_file_idx
+        if not 0 <= index < len(self.state.uploaded_files):
+            return
+        asset = self.state.uploaded_files[index]
+        if self._keep_mode == "raw":
+            self.set_status(tr("Keep is set to RAW files. Choose another Keep setting, then try again."), 6000, kind="warning")
+            return
+        if all(path != asset["path"] for path, _since in self._keep_queue):
+            # The capture's Auto Crop landed long ago, so a JPEG has no settling time to wait for.
+            self._keep_queue.append((asset["path"], time.monotonic() - _KEEP_SETTLE_S))
+        self.set_status(tr("Converting {name} again.", name=asset["name"]), 4000)
+        self._pump_keep()
 
     def _edit_card(self, card_key: str, section_name: str, persist: bool, readback_metrics: bool, changes: dict) -> None:
         """A card edit on the active frame. Preview ticks (persist=False) keep the cached
@@ -6625,15 +6654,28 @@ class AppController(QObject):
             index = next((i for i, f in enumerate(self.state.uploaded_files) if f["path"] == path), None)
             if index is None:
                 continue  # the frame left the Film Strip
+            asset = self.state.uploaded_files[index]
             mergeable, skipped = self.frame_merge_plan([index])
             if not mergeable:
                 if skipped:
                     self.set_status(tr("{message}. The RAW files stay.", message=skipped[0]), 8000, kind="warning")
+                    # The refusal opens with the file name and a colon, which the note beside the frame does not need.
+                    self._record_keep_failure(asset, re.sub(rf"^{re.escape(asset['name'])}\s*[:：]\s*", "", skipped[0]))
                 continue
             self._keep_busy = True
             self.keep_worker.arm()
-            self.keep_requested.emit([self._keep_task(self.state.uploaded_files[index], keep)])
+            self.keep_requested.emit([self._keep_task(asset, keep)])
         self._keep_changed()
+
+    def _record_keep_failure(self, asset: dict, reason: Optional[str]) -> None:
+        """Keep's verdict on a frame, stored with it: why Keep could not convert it, or None once it did. The frame then
+        needs a look after the status line is gone."""
+        repo = self.session.repo
+        if reason is None:
+            repo.clear_convert_failure(asset["hash"])
+        else:
+            repo.save_convert_failure(asset["hash"], " ".join(reason.split()).rstrip("."))
+        self.session.sync_frame_flags([asset["hash"]])
 
     def _keep_task(self, f: dict, keep: Any) -> FrameMergeTask:
         """The work for one scanned frame, with its edit as it stands now."""
@@ -6669,7 +6711,7 @@ class AppController(QObject):
         )
 
     def _on_keep_finished(self, results: list, aborted: bool) -> None:
-        """A frame that failed keeps its RAW files and says so in a status line. A cancelled one has no result."""
+        """A frame that failed keeps its RAW files, says so in a status line and is flagged. A cancelled one has no result."""
         self._keep_busy = False
         if self._keep_mode == "raw" or self._cleaned_up:
             self._discard_kept(results)  # the owner chose RAW files, or quit, while this frame was made
@@ -6685,7 +6727,9 @@ class AppController(QObject):
                     8000,
                     kind="warning",
                 )
+                self._record_keep_failure(r.asset, r.error)
             else:
+                self._record_keep_failure(r.asset, None)
                 self._keep_ready.append(r)
         self._pump_keep()
         self._commit_kept()
@@ -6828,6 +6872,7 @@ class AppController(QObject):
                 "process_mode": r.asset.get("process_mode", ""),
             }
             self._apply_roll_forks([new_asset])
+            repo.carry_clip_dismissal(r.asset["hash"], new_asset["hash"])  # the edit carries the clipped colours; Looks Right goes too
             if primary in index_by_path:
                 replacements[index_by_path[primary]] = new_asset
             if trash:
@@ -7420,6 +7465,7 @@ class AppController(QObject):
             self.session.update_config(updated, persist=True, render=False, record_history=False)
         else:
             self.session.repo.save_file_settings(asset["hash"], updated, file_path=asset["path"])
+            self.session.sync_frame_flags([asset["hash"]])  # saving another frame's edit raises no signal, so tell the strip
 
     def effective_output_icc(self) -> Optional[str]:
         """Profile the *export* converts to and tags with: a custom override, else the

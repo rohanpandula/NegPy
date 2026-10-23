@@ -162,7 +162,11 @@ A mark in the bottom-left corner means the frame is built from several files (a 
 
 A round mark in the top-right corner with an amber dot in a ring means the frame is clearly softer than the rest of its capture roll. NegPy reads each frame's preview once, and compares the frames of one roll as soon as four have been read: a frame under 70% of the roll's typical sharpness is marked. It sees blur wider than about a pixel of the 1600 px preview, so a slight miss of focus does not show. Open the frame and check it, then click **Focus Is Fine** in the Frame tab to remove the mark; no later check puts it back.
 
-Frames with an amber mark need a look. While any frame has one, the toolbar's Roll row shows **Needs You** with their number. Click it to show only those frames. Its arrows, `Alt+Left` and `Alt+Right`, open the previous and next frame that needs a look. **Looks Right** (Crop) and **Focus Is Fine** (Frame tab) clear a mark and open the next one.
+A round mark in the top-right corner with a half-filled amber circle means a color clipped when the camera scanned the frame: its exposure was too bright for the sensor. The Frame tab names the colors, such as "Clipped: red, blue." Check the highlights, then click **Looks Right** in the Frame tab to remove the mark for good.
+
+A round mark in the top-right corner with an amber exclamation point means NegPy could not convert the frame to the TIFF or JPEG that **Keep** asks for (Scan tab, Output card). The Frame tab gives the reason, such as "Conversion failed: disk full. The RAW files stay." Click **Try Again** to convert the frame again. The mark stays until the conversion ends. **Dismiss** removes the mark and leaves the frame as RAW files.
+
+Frames with an amber mark need a look. While any frame has one, the toolbar's Roll row shows **Needs You** with their number. Click it to show only those frames. Its arrows, `Alt+Left` and `Alt+Right`, open the previous and next frame that needs a look. **Looks Right** (Crop card, or Frame tab for clipping), **Focus Is Fine** and **Dismiss** (Frame tab) clear a mark and open the next one.
 
 The right-click menu also copies, pastes and resets settings, applies them to other frames, shows the file in its folder, and moves files to the Trash (the edit stays).
 
@@ -819,7 +823,7 @@ Folder and roll are shared by both scanners. Keep and Size are for the camera.
 *   **Scan as Roll**: the folder opens as a roll, and frames load as they are saved.
 *   **Folder as Roll**: scans go into the folder itself. Off writes into a **Roll** subfolder, and a new Roll name starts a new roll. **+** beside Roll steps to the next name (`Roll001` to `Roll002`).
 *   **Insert** on the Lento Dock starts the next roll after a roll end or an eject. **Roll** goes up by one (`Roll 7` to `Roll 8`, `Summer` to `Summer 2`) with its own folder, and frames count from 1. Keep, Size, camera, lens and film stock carry over. Rename **Roll** before you scan if needed. Any other **Insert** keeps the roll.
-*   **Rescan** (right-click a frame, or the button by Retake) shoots a frame of this roll again and keeps its edit. It clears the flags that the old files gave. The Dock winds back to the frame. If its strip is out, insert it and press **Scan**.
+*   **Rescan** (right-click a frame, or beside Retake) winds the Dock back and shoots a frame of this roll again, keeping its edit. If its strip is out, insert it and press **Scan**.
 *   **Format** and **Filename** (film scanner): TIFF, or TIFF (mono) for B&W, and the file name pattern (`{{ date }}`, `{{ seq }}`).
 *   **Keep** (camera, Trichrome): what each scanned frame leaves on disk.
     *   **RAW files**: the three RAW files, as shot.
@@ -828,7 +832,7 @@ Folder and roll are shared by both scanners. Keep and Size are for the camera.
     *   **JPEG only**: the JPEG alone. The RAW files go to the Trash, so the negative cannot be edited again, and the frame leaves the Film Strip.
 *   **Size** (camera, Trichrome): shrinks the TIFF and the JPEG to 50, 25 or 12 megapixels. It lists only sizes below your camera's own and never enlarges. **Full** keeps every pixel. It waits for a Keep choice that makes a TIFF or a JPEG.
 
-NegPy converts one frame at a time in the background, so Scan and Auto Roll never wait. The JPEG follows the Export tab: its folder, file name, quality and color. If a conversion fails, the RAW files stay. Frames still waiting when you quit stay as RAW files.
+NegPy converts one frame at a time in the background, so Scan and Auto Roll never wait. The JPEG follows the Export tab: its folder, file name, quality and color. If a conversion fails, the RAW files stay and the frame gets an amber mark in the Film Strip. Frames still waiting when you quit stay as RAW files.
 
 <!-- panel:scan_strip -->
 ### Strip preview
