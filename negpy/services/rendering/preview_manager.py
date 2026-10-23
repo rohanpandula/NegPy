@@ -1,7 +1,9 @@
 import os
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace as dc_replace
 from typing import Any, Optional, Sequence, Tuple
 
 import cv2
@@ -139,13 +141,63 @@ def _rgb_preview_key(
     )
 
 
+_STORES: dict[tuple, Any] = {}
+_STORES_LOCK = threading.Lock()
+
+
+def _default_store() -> Optional[Any]:
+    """The on-disk store every manager in this process shares, so a decode on one serves the rest; None when its cap is 0.
+    The salt names the decoder, so a stored preview from another version, LibRaw or preview size is never read."""
+    cap = int(getattr(APP_CONFIG, "preview_store_max_bytes", 0) or 0)
+    if cap <= 0:
+        return None
+    from negpy.kernel.system.version import get_app_version
+
+    root = os.path.join(APP_CONFIG.cache_dir, "previews")
+    salt = f"{get_app_version()}|libraw{rawpy.libraw_version}|{APP_CONFIG.preview_render_size}"
+    with _STORES_LOCK:
+        if (root, cap, salt) not in _STORES:
+            try:
+                from negpy.services.rendering.preview_store import PreviewStore
+
+                _STORES[(root, cap, salt)] = PreviewStore(root, cap, salt)
+            except Exception as error:
+                logger.warning("stored previews are off: %s", error)
+                _STORES[(root, cap, salt)] = None
+        return _STORES[(root, cap, salt)]
+
+
 class PreviewManager:
     """
-    Loads RAW (and other) files for UI preview, with in-memory LRU and fast decode.
+    Loads RAW (and other) files for UI preview, with in-memory LRU, a stored copy on disk and fast decode.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, store: Optional[Any] = None) -> None:
         self._cache = PreviewBufferCache(APP_CONFIG)
+        # A frame reopens from its stored preview instead of decoding its RAW files again (preview_store.py).
+        self._store = store if store is not None else _default_store()
+
+    def _stored(
+        self, key: PreviewCacheKey, protected: frozenset[str] = frozenset(), preserve_full_resolution: bool = False
+    ) -> Optional[Tuple[ImageBuffer, Dimensions, dict]]:
+        """The stored preview under *key*, put in the memory cache as a decode would have put it; None when there is none.
+        Only the preview-size previews of plain frames and triplets are stored: an HQ buffer is far larger, and a lens
+        correction depends on a flat-field profile that can change under the same name."""
+        if self._store is None or key.full_resolution or key.lens_token:
+            return None
+        found = self._store.load(key)
+        if found is None:
+            return None
+        buffer, dims, metadata = found
+        self._cache.put(
+            key, buffer, dims, dict(metadata), protected_file_hashes=protected, preserve_full_resolution=preserve_full_resolution
+        )
+        return found
+
+    def _keep_stored(self, key: PreviewCacheKey, buffer: ImageBuffer, dims: Dimensions, metadata: dict) -> None:
+        """Write a fresh decode to the store in the background, so the open that made it is not held up."""
+        if self._store is not None and not key.full_resolution and not key.lens_token:
+            self._store.save(key, buffer, dims, metadata)
 
     def prefetch_linear_preview(
         self,
@@ -203,6 +255,14 @@ class PreviewManager:
             for path in exposures
         ]
         estimate = triplet_estimate(estimates) if triplet else estimates[0]
+        if self._store is not None and not key.lens_token and self._store.has(key):
+            # Nothing decodes, so there is no working set, and a triplet's red exposure is not cached beside its merge.
+            estimate = dc_replace(
+                estimate,
+                temporary_bytes=0,
+                cached_bytes=estimate.cached_bytes // 2 if triplet else estimate.cached_bytes,
+                cached_entries=1,
+            )
 
         protected_hashes = frozenset(protected_file_hashes)
         decision = decide_prefetch(
@@ -368,10 +428,11 @@ class PreviewManager:
         wb_override: Optional[Sequence[float]] = None,
         lens_corrections: LensCorrections = LensCorrections(),
         lens_flatfield: FlatFieldConfig = FlatFieldConfig(),
+        store_copy: bool = True,
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
         """
         Decode and resize a linear preview from an already-open raw object.
-        Handles cache write on completion.
+        Handles cache write on completion, and the store's when *store_copy* (a triplet's exposures keep only the merge).
 
         ``bake_camera_wb`` applies this file's own white balance even on a path that
         otherwise decodes neutral — resolved by the caller via
@@ -614,6 +675,8 @@ class PreviewManager:
                 protected_file_hashes=cache_protected_file_hashes,
                 preserve_full_resolution=cache_preserve_full_resolution,
             )
+            if store_copy:
+                self._keep_stored(ck, out, (h_orig, w_orig), metadata)
         return out, (h_orig, w_orig), metadata
 
     # Public API: thin wrappers, kept for all existing callers.
@@ -656,10 +719,13 @@ class PreviewManager:
         wb_override: Optional[Sequence[float]] = None,
         lens_corrections: LensCorrections = LensCorrections(),
         lens_flatfield: FlatFieldConfig = FlatFieldConfig(),
+        store_copy: bool = True,
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
         """
         Loads linear RGB, downsamples for display.
         If color_space is None, uses the source's declared space (metadata).
+        A frame decoded before and stored comes back from its stored preview, with no RAW file opened; *store_copy*
+        False keeps a decode out of the store, for a part that is only stored merged.
 
         ``wb_override`` is not part of the cache key: a caller that passes it must also
         pass ``file_hash=None``, the way a bracket sibling already does, or a decode on
@@ -687,6 +753,11 @@ class PreviewManager:
             if hit is not None:
                 logger.debug("preview cache hit %.3fs for %s", time.perf_counter() - t_all, file_path)
                 return hit  # cache hit — caller must not mutate this buffer
+            if store_copy:
+                hit = self._stored(ck, cache_protected_file_hashes, cache_preserve_full_resolution)
+                if hit is not None:
+                    logger.debug("preview store hit %.3fs for %s", time.perf_counter() - t_all, file_path)
+                    return hit
 
         ctx_mgr, metadata = loader_factory.get_loader(
             file_path,
@@ -740,6 +811,7 @@ class PreviewManager:
                 wb_override=wb_override,
                 lens_corrections=lens_corrections,
                 lens_flatfield=lens_flatfield,
+                store_copy=store_copy,
             )
         log(
             "load-timing load_linear_preview %.0fms (decode %.0fms + open)",
@@ -817,6 +889,9 @@ class PreviewManager:
             hit = self._cache.get(merged_key)
             if hit is not None:
                 return hit  # cache hit — caller must not mutate this buffer
+            hit = self._stored(merged_key, cache_protected_file_hashes, cache_preserve_full_resolution)
+            if hit is not None:
+                return hit
 
         def decode(path: str, exposure_hash: str | None) -> Tuple[ImageBuffer, Dimensions, dict]:
             return self.load_linear_preview(
@@ -829,6 +904,7 @@ class PreviewManager:
                 should_cancel=should_cancel,
                 cache_protected_file_hashes=cache_protected_file_hashes,
                 cache_preserve_full_resolution=cache_preserve_full_resolution,
+                store_copy=False,  # the merge is what gets stored, not the red exposure under it
             )
 
         # Only the red exposure is cached on its own, under the frame's hash.
@@ -866,6 +942,7 @@ class PreviewManager:
                 protected_file_hashes=cache_protected_file_hashes,
                 preserve_full_resolution=cache_preserve_full_resolution,
             )
+            self._keep_stored(merged_key, out, dims, meta)
         return out, dims, meta
 
     def load_linear_preview_hdr(
@@ -1101,6 +1178,10 @@ class PreviewManager:
             if hit is not None:
                 logger.debug("preview cache hit %.3fs for %s", time.perf_counter() - t_all, file_path)
                 return None, hit  # no splash on cache hit — linear is already fast
+            hit = self._stored(ck)
+            if hit is not None:
+                logger.debug("preview store hit %.3fs for %s", time.perf_counter() - t_all, file_path)
+                return None, hit  # likewise: a stored preview opens faster than a splash would show
 
         try:
             ctx_mgr, metadata = loader_factory.get_loader(

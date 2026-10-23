@@ -58,6 +58,15 @@ def _fresh_base_reads():
 
 
 @pytest.fixture(autouse=True)
+def _no_stored_previews(monkeypatch):
+    """The preview store would write every decode a test makes into the real cache folder, and serve it to the next
+    run; a test that wants one builds its own PreviewStore in tmp_path."""
+    from negpy.kernel.system.config import APP_CONFIG
+
+    monkeypatch.setattr(APP_CONFIG, "preview_store_max_bytes", 0)
+
+
+@pytest.fixture(autouse=True)
 def _no_update_check(monkeypatch):
     """A panel starts a GitHub release check on construction; a live socket thread outlives
     the test that built it and crashes Qt in a later one."""
