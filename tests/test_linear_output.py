@@ -3,6 +3,7 @@
 import io
 import os
 import shutil
+import threading
 from typing import Optional
 from unittest import mock
 
@@ -958,6 +959,24 @@ class TestTripletExport:
             assert f32[0, 0, 0] == pytest.approx(0.8, abs=0.01)
             assert f32[0, 0, 1] == pytest.approx(0.7, abs=0.01)
             assert f32[0, 0, 2] == pytest.approx(0.9, abs=0.01)
+
+    def test_the_exposures_decode_together(self, tmp_path: str) -> None:
+        paths = _make_fake_camera_raws(str(tmp_path))
+        bufs = _triplet_buffers()
+        mapping = {paths[0]: bufs["r"], paths[1]: bufs["g"], paths[2]: bufs["b"]}
+        rgbscan = RgbScanConfig(enabled=True, green_path=paths[1], blue_path=paths[2], align=False)
+        together = threading.Barrier(3, timeout=10)  # a decode returns only once all three have started
+
+        def fake_decode(path: str, demosaic="Auto"):
+            together.wait()
+            return mapping[path], _MOCK_WB, _MOCK_META, LensMetadata()
+
+        with mock.patch("negpy.services.export.linear_output._decode_camera_raw_buffer", side_effect=fake_decode):
+            f32, _ir, wb, meta = _decode_camera_raw_triplet(paths[0], rgbscan)
+
+        assert f32[0, 0] == pytest.approx([0.8, 0.7, 0.9], abs=0.01)
+        assert wb is _MOCK_WB
+        assert meta.make == "Nikon"
 
     def test_triplet_channels_from_correct_exposures(self, tmp_path: str) -> None:
         """Red channel from red exposure, green from green, blue from blue."""
