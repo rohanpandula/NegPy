@@ -20,12 +20,12 @@ class PrefetchDecision:
 
 
 def triplet_estimate(exposures: Sequence[PreviewMemoryEstimate]) -> PreviewMemoryEstimate:
-    """The estimate for a triplet, from the estimates of its exposures with red first. The three exposures
-    decode together, and the cache keeps the red decode and the merge."""
+    """The estimate for a triplet, from the estimates of its exposures with red first. A prefetch decodes the
+    three exposures in turn, so its peak is the largest one; the cache keeps the red decode and the merge."""
     red = exposures[0]
     return PreviewMemoryEstimate(
         cached_bytes=red.cached_bytes * 2,
-        temporary_bytes=sum(e.temporary_bytes for e in exposures),
+        temporary_bytes=max(e.temporary_bytes for e in exposures),
         source_dimensions=red.source_dimensions,
         cached_entries=2,
     )

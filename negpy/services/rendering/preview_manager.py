@@ -236,7 +236,10 @@ class PreviewManager:
                 file_hash=file_hash,
                 demosaic=demosaic,
                 should_cancel=should_cancel,
-                parallel=True,
+                # In turn, not together: a click can start a parallel triplet while this one is mid-unpack, which
+                # cannot be cancelled. Six decodes at once came to about 9 GB on a machine that had just run out of
+                # memory; in turn the overlap stays near four, and the neighbor is still warm in about 7.5 s.
+                parallel=False,
                 cache_protected_file_hashes=protected_hashes,
                 cache_preserve_full_resolution=True,
             )

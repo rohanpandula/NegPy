@@ -1,4 +1,3 @@
-import threading
 from unittest.mock import MagicMock, patch
 from dataclasses import replace
 
@@ -104,29 +103,30 @@ def test_prefetch_preflight_rejects_before_loader_decode() -> None:
     manager.load_linear_preview.assert_not_called()
 
 
-def test_a_triplet_is_budgeted_as_three_decodes_and_two_cache_entries() -> None:
+def test_a_triplet_is_budgeted_as_its_largest_decode_and_two_cache_entries() -> None:
     exposures = [_estimate(cached=10, temporary=100), _estimate(cached=11, temporary=200), _estimate(cached=12, temporary=300)]
     estimate = triplet_estimate(exposures)
 
-    assert (estimate.cached_bytes, estimate.temporary_bytes, estimate.cached_entries) == (20, 600, 2)
+    assert (estimate.cached_bytes, estimate.temporary_bytes, estimate.cached_entries) == (20, 300, 2)  # decoded in turn
     assert estimate.source_dimensions == exposures[0].source_dimensions
     one_slot = decide_prefetch(estimate, _cache(entries_remaining=1), 4 * 1024**3, integrated_gpu=False)
     assert not one_slot.allowed and "cache entry" in one_slot.reason
     assert decide_prefetch(estimate, _cache(entries_remaining=1, reclaimable_entries=1), 4 * 1024**3, integrated_gpu=False).allowed
 
 
-def test_prefetching_a_triplet_warms_its_merged_entry_once_memory_covers_all_three_decodes(tmp_path) -> None:
+def test_prefetching_a_triplet_warms_its_merged_entry_one_decode_at_a_time(tmp_path) -> None:
     paths = [str(tmp_path / name) for name in ("r.raf", "g.raf", "b.raf")]
     for path in paths:
         open(path, "wb").close()
     rgbscan = RgbScanConfig(enabled=True, green_path=paths[1], blue_path=paths[2], align=False)
     levels = dict(zip(paths, (0.2, 0.4, 0.6)))
-    together = threading.Barrier(3, timeout=10)  # a decode returns only once all three have started
-    decoded = []
+    decoded, running, most = [], [0], [0]
 
     def decode(path, *_args, **_kwargs):
         decoded.append(path)
-        together.wait()
+        running[0] += 1
+        most[0] = max(most[0], running[0])
+        running[0] -= 1
         return np.full((4, 4, 3), levels[path], dtype=np.float32), (4, 4), {}
 
     manager = PreviewManager()
@@ -143,12 +143,12 @@ def test_prefetching_a_triplet_warms_its_merged_entry_once_memory_covers_all_thr
             admitted = manager.prefetch_linear_preview(paths[0], "Adobe RGB", use_camera_wb=False, file_hash="red-hash", rgbscan=rgbscan)
         return admitted, sized.call_count
 
-    assert prefetch(4) == (False, 3)  # 4 GiB is below the margin for three 2 GiB decodes
+    assert prefetch(2) == (False, 3)  # 2 GiB is below the margin for one 2 GiB decode
     assert decoded == []
 
     assert prefetch(16) == (True, 3)
     assert prefetch(16)[0]
-    assert sorted(decoded) == sorted(paths)  # the second call found the merge and decoded nothing
+    assert decoded == paths and most[0] == 1  # in turn; the second call found the merge and decoded nothing
     merged = manager.peek_linear_preview(paths[0], "Adobe RGB", use_camera_wb=False, file_hash="red-hash", rgbscan=rgbscan)
     assert merged is not None and np.allclose(merged[0][0, 0], [0.2, 0.4, 0.6])
     assert manager.peek_linear_preview(paths[0], "Adobe RGB", use_camera_wb=False, file_hash="red-hash") is None
