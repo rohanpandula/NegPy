@@ -40,8 +40,47 @@ Upstream release history remains in [CHANGELOG.md](CHANGELOG.md).
   real 78-frame roll it gave 23 frames the roll's size, including every crop that
   had been visibly wrong, and marked 8 for review. Frames in a setup with fewer
   than four frames, such as after a rotation change mid-roll, are left as they are.
-- Checks: full suite 10,018 passed; Ruff and the translation check clean; Crop All
-  Frames replayed offline on a real roll's files.
+- Rotate and Flip keep the crop. It turns or mirrors with the picture instead of
+  being detected again on the turned frame, where it could land somewhere else.
+- A new scan takes the live view's orientation exactly. A vertical flip left in the
+  sticky settings no longer stacks on the view's turn and mirror; under a 180°,
+  mirrored view it had cancelled the turn and scans came in unturned.
+- One crop size per roll, in any orientation. Once a roll's crops agree, every frame
+  takes the roll's size exactly, and turned, mirrored and portrait frames share it.
+- Frames open faster. A triplet's three exposures decode together (6.3 s to 2.7 s on
+  a GFX100 II triplet), and the neighbor prefetch, which never ran for RAW files,
+  now warms the merged frame one exposure at a time; the next frame then opens at once.
+- A frame opened before reopens in about 16 ms, even after a restart: its linear
+  preview is stored losslessly (float16, zstd) in the cache folder, about 14 MB a
+  frame, capped at 4 GB.
+- Keep and Size decide what each scanned frame leaves on disk. Keep: RAW files, TIFF
+  negative, TIFF negative + JPEG, or JPEG only. Size: Full, 50, 25 or 12 MP, never
+  above the sensor. Conversion runs in the background, one frame at a time, and the
+  RAW files go to the Trash only after the TIFF verifies and the JPEG reads back.
+  Keep and Size carry over to a new roll.
+- A frame softer than the rest of its roll gets an amber mark, "Softer than the rest
+  of the roll. Check focus.", with Focus Is Fine. On a real roll, sharp frames scored
+  at least 0.86 of the roll median and soft ones at most 0.50.
+- Needs You shows only the frames that need a look, with a count in the Roll row and
+  Alt+Left and Alt+Right to step between them.
+- Auto Roll frames are faster: live view stays parked across R, G and B and several
+  fixed waits shrink, about 19.8 s to 17.7 s a frame on the owner's rig. A body that
+  refuses a still with live view held gets the old pause and one more try, and the
+  session goes back to the old way. Each frame logs where its seconds went.
+- Each scanned exposure is checked for clipped highlights in its own color, from the
+  raw photosites. A clipped frame gets a mark, "Clipped: red.", with Looks Right.
+- A frame Keep could not convert gets a mark, "Conversion failed: {reason}. The RAW
+  files stay.", with Try Again and Dismiss.
+- Walk-away alerts (Preferences, off by default): a Mac notification and an optional
+  https phone push (ntfy) when a roll is done or Auto Roll stops and needs you. A
+  Stop you pressed posts nothing.
+- Insert starts the next roll after a roll end or an eject: the name goes up by one,
+  with its own folder, and frames count from 1.
+- Rescan winds the Dock back to a frame of the roll and shoots it again, keeping its
+  edit; with the strip out, it asks for the strip first. A re-shot frame's previous
+  files go to the Trash, so a rescan of the wrong frame can be undone.
+- Checks: full suite 10,571 passed; Ruff and the translation check clean; speed and
+  Crop All Frames measured offline on real roll files.
 
 ## 0.65.0+dock.1 — 2026-10-22
 
