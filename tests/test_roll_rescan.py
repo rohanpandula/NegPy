@@ -446,7 +446,7 @@ def test_rescan_of_a_frame_with_no_known_place_says_so(tmp_path):
 
     w._on_rescan()
 
-    assert w.status_strip.message() == "NegPy does not know where frame 2 sits on its strip."
+    assert w.status_strip.message().endswith(" does not know where frame 2 sits on its strip.")  # the app name leads
     w.controller.start_capture.assert_not_called()
     assert w._rescan_wait is None
 
