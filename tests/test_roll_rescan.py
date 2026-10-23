@@ -696,6 +696,7 @@ def _finished(monkeypatch, **req):
     c = MagicMock()
     c.state = AppState()
     c._pending_capture_imports = {}
+    c._engine_imports = {}
     c._follow_capture_selection = True
     c._last_capture_req = SimpleNamespace(**fields)
     c._discover_scanned = MethodType(AppController._discover_scanned, c)
@@ -716,4 +717,4 @@ def test_a_new_frame_is_not_a_retaken_one_and_its_crop_is_armed(monkeypatch):
     c, scheduled = _finished(monkeypatch)
 
     assert not next(iter(c._pending_capture_imports.values())).retaken
-    assert len(scheduled) == 1
+    assert scheduled == [c.apply_auto_crop]
