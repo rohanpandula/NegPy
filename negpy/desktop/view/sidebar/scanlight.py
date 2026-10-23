@@ -82,6 +82,8 @@ logger = logging.getLogger(__name__)
 
 _CAPTURE_BAR = tr("Capturing… %p%")  # the status strip's bar while a scan runs
 _CHANNEL_COLORS = {"R": THEME.channel_red_text, "G": THEME.channel_green_text, "B": THEME.channel_blue_text, "W": THEME.text_secondary}
+# Each exposure's colour name: capitalized to open the clipping note, plain inside it.
+_CLIP_NAMES = {"R": (mark("Red"), mark("red")), "G": (mark("Green"), mark("green")), "B": (mark("Blue"), mark("blue"))}
 
 # One source for the over/under advice, shown on both surfaces of an aborted calibration:
 # the calibration window's status line and the pop-up.
@@ -767,6 +769,7 @@ class ScanlightSidebar(QWidget):
         self.controller.capture_live_view_unsupported.connect(self._on_live_view_unsupported)
         self.controller.capture_focus_magnifier_unavailable.connect(self._on_magnifier_unavailable)
         self.controller.capture_finished.connect(self._on_finished)
+        self.controller.capture_clipping.connect(self._on_clipping)
         self.controller.capture_cancelled.connect(self._on_cancelled)
         self.controller.capture_frame_status.connect(self._on_frame_status)
         self.controller.capture_dock_event.connect(self._on_dock_event)
@@ -2568,6 +2571,20 @@ class ScanlightSidebar(QWidget):
             else tr("Captured the {channels} exposure of frame {frame}", channels=" + ".join(shot), frame=frame)
         )
         self._relight_after_capture()
+
+    @pyqtSlot(list, int, object)
+    def _on_clipping(self, _paths: list, frame: int, clipped: dict) -> None:
+        """Say which exposure to lower, in the status line only: a clipped frame is a note, not a stop."""
+        letters = [letter for letter in "RGB" if letter in clipped]
+        if len(letters) == 1:
+            capital, lower = _CLIP_NAMES[letters[0]]
+            note = tr("{channel} clipped on frame {frame}. Lower the {color} exposure.", channel=tr(capital), frame=frame, color=tr(lower))
+        elif letters:
+            names = " + ".join(tr(_CLIP_NAMES[letter][0]) for letter in letters)
+            note = tr("{channels} clipped on frame {frame}. Lower those exposures.", channels=names, frame=frame)
+        else:
+            return
+        self._set_status(note)
 
     @pyqtSlot()
     def _on_cancelled(self) -> None:

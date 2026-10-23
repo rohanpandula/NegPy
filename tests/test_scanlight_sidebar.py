@@ -2988,3 +2988,28 @@ def test_alignment_preview_restores_crop_without_waiting_for_another_jpeg(monkey
     w._on_dock_event("alignment_preview", {"frame": np.full((240, 320, 3), 128, np.uint8)})
     assert w.lv_image._crop_guide == QRectF(0.05, 32 / 240, 0.9, 192 / 240)
     assert not w._crop_guide_dirty
+
+
+def test_a_clipped_exposure_names_the_colour_to_lower_in_the_status():
+    w = _sidebar()
+
+    w._on_clipping(["Roll_Frame012_R.raf"], 12, {"R": 0.02})
+
+    assert w.status_strip.message() == "Red clipped on frame 12. Lower the red exposure."
+
+
+def test_several_clipped_exposures_share_one_note():
+    w = _sidebar()
+
+    w._on_clipping([], 13, {"B": 0.4, "G": 0.01})
+
+    assert w.status_strip.message() == "Green + Blue clipped on frame 13. Lower those exposures."
+
+
+def test_a_report_with_no_clipped_colour_leaves_the_status_alone():
+    w = _sidebar()
+    w._set_status("Captured frame 014. Inverting in NegPy…")
+
+    w._on_clipping([], 14, {})
+
+    assert w.status_strip.message() == "Captured frame 014. Inverting in NegPy…"

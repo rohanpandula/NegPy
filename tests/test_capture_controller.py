@@ -317,3 +317,75 @@ def test_background_capture_seeds_own_crop_before_thumbnail_without_touching_edi
     assert saved.metadata.capture_roll == "Roll" and saved.metadata.capture_frame == 7
     assert c.state.config == active
     assert not c._pending_capture_imports
+
+
+# ---- a clipped exposure is kept with the frame -------------------------------------------------
+
+
+def _recording_controller(**state):
+    controller = MagicMock()
+    controller.state = AppState()
+    controller._pending_capture_imports = {}
+    controller.session.state.uploaded_files = []
+    controller._record_capture_clipping = MethodType(AppController._record_capture_clipping, controller)
+    for name, value in state.items():
+        setattr(controller.state, name, value)
+    return controller
+
+
+def test_a_frame_still_waiting_for_import_carries_its_clipped_colours_into_its_first_settings():
+    c = _run(["r.ARW", "g.ARW", "b.ARW"], rgb_mode=True, roll_name="Summer24", frame_number=12)
+    c._record_capture_clipping = MethodType(AppController._record_capture_clipping, c)
+
+    AppController._on_capture_clipping(c, ["r.ARW", "g.ARW", "b.ARW"], 12, {"B": 0.5, "R": 0.02})
+
+    assert c._pending_capture_imports[os.path.normcase(os.path.abspath("r.ARW"))].clipped == "RB"
+    c.capture_clipping.emit.assert_called_once_with(["r.ARW", "g.ARW", "b.ARW"], 12, {"B": 0.5, "R": 0.02})
+    _hydrate_and_load(c, "r.ARW", ProcessMode.E6)
+    assert c.state.config.metadata.capture_clipped == "RB"
+    assert c.state.config.metadata.capture_frame == 12  # the roll and frame stamps are still there beside it
+
+
+def test_a_frame_already_in_the_library_has_the_colours_saved_with_its_settings():
+    from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+
+    c = _recording_controller(current_file_hash="another-frame")
+    c.session.state.uploaded_files = [{"path": os.path.abspath("Roll_Frame012_R.raf"), "hash": "h12"}]
+    c.session.repo.load_file_settings.return_value = DEFAULT_WORKSPACE_CONFIG
+
+    AppController._on_capture_clipping(c, ["Roll_Frame012_G.raf"], 12, {"G": 0.01})  # the green exposure reports; the frame is its red file
+
+    hash_, saved = c.session.repo.save_file_settings.call_args.args
+    assert hash_ == "h12" and saved.metadata.capture_clipped == "G"
+    assert c.session.repo.save_file_settings.call_args.kwargs == {"file_path": os.path.abspath("Roll_Frame012_R.raf")}
+    c.session.update_config.assert_not_called()
+
+
+def test_the_open_frame_takes_the_colours_through_the_session_without_an_undo_step():
+    c = _recording_controller(current_file_hash="h12", config=replace(AppState().config))
+    c.session.state.uploaded_files = [{"path": os.path.abspath("Roll_Frame012_R.raf"), "hash": "h12"}]
+
+    AppController._on_capture_clipping(c, ["Roll_Frame012_R.raf", "Roll_Frame012_G.raf"], 12, {"R": 0.3})
+
+    updated = c.session.update_config.call_args.args[0]
+    assert updated.metadata.capture_clipped == "R"
+    assert c.session.update_config.call_args.kwargs == {"persist": True, "render": False, "record_history": False}
+    c.session.repo.save_file_settings.assert_not_called()  # update_config saves it, so the open frame cannot overwrite it later
+
+
+def test_a_frame_the_library_does_not_know_keeps_no_record():
+    c = _recording_controller()
+
+    AppController._on_capture_clipping(c, ["Roll_Frame012_R.raf"], 12, {"R": 0.3})
+
+    c.capture_clipping.emit.assert_called_once()  # the panel still hears of it
+    c.session.repo.save_file_settings.assert_not_called()
+    c.session.update_config.assert_not_called()
+
+
+def test_a_report_with_no_clipped_colour_records_nothing():
+    c = _recording_controller()
+
+    AppController._on_capture_clipping(c, ["Roll_Frame012_R.raf"], 12, {})
+
+    c.session.repo.save_file_settings.assert_not_called()

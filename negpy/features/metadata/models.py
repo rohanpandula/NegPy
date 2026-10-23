@@ -161,6 +161,7 @@ class MetadataConfig:
     # Scanlight capture identity (not process.roll_name / Roll Analysis)
     capture_roll: str = ""
     capture_frame: Optional[int] = None
+    capture_clipped: str = ""  # the exposure colours that clipped at capture, as letters such as "R" or "GB"
 
     # When True, export copies the source EXIF and XMP unchanged and NegPy writes no metadata.
     protect_original_metadata: bool = False

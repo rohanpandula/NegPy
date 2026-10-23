@@ -269,6 +269,9 @@ class CaptureWorker(QObject):
     #: session. Always fires, so the sidebar's pending-write gate on Scan cannot stick.
     camera_setting_applied = pyqtSignal(str)
     finished = pyqtSignal(list)  # [red_path, green_path, blue_path]
+    #: A frame's exposure clipped: (RAW paths, frame number, {letter: clipped share of the middle of the frame}).
+    #: Only a frame that clipped reports, and it comes seconds after `finished`.
+    clipping_checked = pyqtSignal(list, int, object)
     cancelled = pyqtSignal()
     error = pyqtSignal(str)
     status = pyqtSignal(str)
@@ -317,6 +320,7 @@ class CaptureWorker(QObject):
         self._settled_levels: Optional[tuple[int, int, int]] = None  # the light colour live view has already settled on
         self._times: Optional[_FrameTimes] = None
         self._scan_asked_at: Optional[float] = None  # when the last frame asked for the next one
+        self._clip_lock = threading.Lock()  # one frame's RAW files are unpacked at a time
         self._autoroll_session = False  # the last capture request ran with Auto Roll on
         self._clear_on_roll_end = True
         self._busy = threading.Event()
@@ -1122,6 +1126,7 @@ class CaptureWorker(QObject):
                         )
                     )
                 self._frame_done(req, light)
+                self._check_clipping_later(paths, req.frame_number)
                 self.finished.emit(_with_ir(paths))
                 return
 
@@ -1145,6 +1150,7 @@ class CaptureWorker(QObject):
 
             self._frame_done(req, light)
             self._log_frame_times(req)
+            self._check_clipping_later(result.paths, req.frame_number)
             self.finished.emit(_with_ir(result.paths))
         except Exception as e:
             self._cleanup_partial_frame(req)  # keep the folder a clean multiple of 3 for NegPy's grouper
@@ -1159,6 +1165,23 @@ class CaptureWorker(QObject):
         finally:
             self._settled_levels = None
             self._busy.clear()
+
+    def _check_clipping_later(self, paths: list, frame_number: int) -> None:
+        """Check the exposures for clipped highlights on another thread: the unpack must not hold up the next frame."""
+        threading.Thread(target=self._check_clipping, args=(list(paths), frame_number), name="capture-clipping", daemon=True).start()
+
+    def _check_clipping(self, paths: list, frame_number: int) -> None:
+        try:
+            from negpy.services.capture.clipping import clipped_channels
+
+            with self._clip_lock:
+                clipped = clipped_channels(paths)
+        except Exception:  # noqa: BLE001  the check informs the operator and must never end a scan
+            logger.exception("clipping check failed for frame %d", frame_number)
+            return
+        if clipped:
+            logger.warning("frame %d clipped: %s", frame_number, ", ".join(f"{letter} {share:.2%}" for letter, share in clipped.items()))
+            self.clipping_checked.emit(paths, frame_number, clipped)
 
     def _take_handoff(self, req: CaptureRequest) -> float:
         """Seconds since the last frame asked for this one. 0 for a first frame, a manual scan or a long pause."""
