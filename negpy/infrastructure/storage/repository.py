@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from collections.abc import Collection
 from contextlib import contextmanager
 from typing import Any, Callable, List, Optional
 import numpy as np
@@ -97,6 +98,20 @@ class StorageRepository(IRepository):
                     file_hash TEXT PRIMARY KEY,
                     embedding BLOB,
                     model_version TEXT
+                )
+            """)
+
+            # One focus score per frame (services/rendering/sharpness.py), measured once off its preview, and the roll's
+            # verdict on it. A measurement and a judgement, not an edit, so they sit beside the triage marks: undo,
+            # apply-to-roll and presets never reach them, and a frame that was never edited can hold one. score is NULL
+            # for a picture with nothing to judge. soft is the roll's verdict; dismissed is the user's "focus is fine".
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS frame_sharpness (
+                    file_hash TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    score REAL,
+                    soft INTEGER NOT NULL DEFAULT 0,
+                    dismissed INTEGER NOT NULL DEFAULT 0
                 )
             """)
 
@@ -272,6 +287,89 @@ class StorageRepository(IRepository):
                 )
                 out.update(str(row[0]) for row in cursor.fetchall())
         return out
+
+    def capture_roll_hashes(self, hashes: List[str], roll: str) -> set[str]:
+        """The hashes among *hashes* whose saved edit names *roll* as its capture roll. A text match on the JSON, like
+        crop_uncertain_hashes: the needle is written the way the edit was, so a roll named with quotes or accents matches."""
+        out: set[str] = set()
+        if not hashes or not roll:
+            return out
+        needle = f'"capture_roll": {json.dumps(roll)}'
+        with self._connect(self.edits_db_path) as conn:
+            for start in range(0, len(hashes), 500):
+                chunk = hashes[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                cursor = conn.execute(
+                    f"SELECT file_hash FROM file_settings WHERE file_hash IN ({placeholders}) AND instr(settings_json, ?) > 0",
+                    [*chunk, needle],
+                )
+                out.update(str(row[0]) for row in cursor.fetchall())
+        return out
+
+    def has_sharpness(self, file_hash: str, version: int) -> bool:
+        """Whether this frame's focus score, of this version of the measure, is stored: a frame is measured once."""
+        with self._connect(self.edits_db_path) as conn:
+            row = conn.execute("SELECT 1 FROM frame_sharpness WHERE file_hash = ? AND version = ?", (file_hash, version)).fetchone()
+        return row is not None
+
+    def save_sharpness(self, file_hash: str, score: Optional[float], version: int) -> None:
+        """Store a frame's focus score; None or NaN is a picture with nothing to judge. The roll's verdict and a
+        dismissal stay as they were: the verdict is rewritten by set_soft right after."""
+        stored = None if score is None or score != score else float(score)
+        with self._connect(self.edits_db_path) as conn:
+            conn.execute(
+                "INSERT INTO frame_sharpness (file_hash, version, score) VALUES (?, ?, ?) "
+                "ON CONFLICT(file_hash) DO UPDATE SET version = excluded.version, score = excluded.score",
+                (file_hash, version, stored),
+            )
+
+    def load_sharpness(self, hashes: List[str], version: int) -> dict[str, Optional[float]]:
+        """The stored scores of this version among *hashes*, None for a picture with nothing to judge. A frame not
+        measured yet, or measured by another version, is absent."""
+        out: dict[str, Optional[float]] = {}
+        with self._connect(self.edits_db_path) as conn:
+            for start in range(0, len(hashes), 500):
+                chunk = hashes[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                cursor = conn.execute(
+                    f"SELECT file_hash, score FROM frame_sharpness WHERE version = ? AND file_hash IN ({placeholders})", [version, *chunk]
+                )
+                out.update((str(file_hash), None if score is None else float(score)) for file_hash, score in cursor.fetchall())
+        return out
+
+    def soft_hashes(self, hashes: List[str]) -> set[str]:
+        """The hashes among *hashes* the roll finds soft and the user has not passed as in focus."""
+        out: set[str] = set()
+        with self._connect(self.edits_db_path) as conn:
+            for start in range(0, len(hashes), 500):
+                chunk = hashes[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                cursor = conn.execute(
+                    f"SELECT file_hash FROM frame_sharpness WHERE soft = 1 AND dismissed = 0 AND file_hash IN ({placeholders})", chunk
+                )
+                out.update(str(row[0]) for row in cursor.fetchall())
+        return out
+
+    def set_soft(self, roll: Collection[str], soft: Collection[str]) -> list[str]:
+        """Record the roll's verdict: *soft* of the measured frames in *roll* are soft, the rest are not. The hashes whose
+        verdict changed, so a caller can repaint just those."""
+        flagged, hashes, changed = set(soft), list(roll), []
+        with self._connect(self.edits_db_path) as conn:
+            for start in range(0, len(hashes), 500):
+                chunk = hashes[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for file_hash, was in conn.execute(
+                    f"SELECT file_hash, soft FROM frame_sharpness WHERE file_hash IN ({placeholders})", chunk
+                ):
+                    if bool(was) != (file_hash in flagged):
+                        changed.append(str(file_hash))
+            conn.executemany("UPDATE frame_sharpness SET soft = ? WHERE file_hash = ?", [(int(h in flagged), h) for h in changed])
+        return changed
+
+    def dismiss_soft(self, file_hash: str) -> None:
+        """The user checked the frame and its focus is fine: the mark goes, the score stays, and no later verdict brings it back."""
+        with self._connect(self.edits_db_path) as conn:
+            conn.execute("UPDATE frame_sharpness SET dismissed = 1 WHERE file_hash = ?", (file_hash,))
 
     def saved_hashes(self, hashes: List[str]) -> set[str]:
         """The hashes among *hashes* that hold a saved edit, without parsing any of them."""

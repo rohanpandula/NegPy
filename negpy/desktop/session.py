@@ -443,6 +443,13 @@ def composite_summary(asset: Dict[str, Any]) -> str:
     return ""
 
 
+def needs_a_look(asset: Dict[str, Any]) -> bool:
+    """True while the frame carries a flag its badges show (marks.FRAME_BADGES), whichever flags are registered there."""
+    from negpy.desktop.view.widgets.marks import FRAME_BADGES
+
+    return any(asset.get(key) for key, _ in FRAME_BADGES)
+
+
 class AssetListModel(QAbstractListModel):
     """
     Model for the uploaded files list with thumbnail support.
@@ -460,7 +467,7 @@ class AssetListModel(QAbstractListModel):
         self._filter_regex: bool = False
         self._filter_pattern: Optional[re.Pattern] = None
         self._filter_terms: list = []
-        self._sheet_filter: str = "all"  # "all" | "keepers" | "unrejected" | "unmarked"
+        self._sheet_filter: str = "all"  # "all" | "keepers" | "unrejected" | "unmarked" | "needs_you"
         self._semantic_query: Optional[np.ndarray] = None
         self._sorted_indices: list[int] = []
         # Each display row's stable identity as of the last rebuild — a cache, not a re-derive
@@ -481,6 +488,8 @@ class AssetListModel(QAbstractListModel):
             indices = [i for i in indices if not files[i].get("excluded")]
         elif self._sheet_filter == "unmarked":
             indices = [i for i in indices if not files[i].get("keeper") and not files[i].get("excluded")]
+        elif self._sheet_filter == "needs_you":
+            indices = [i for i in indices if needs_a_look(files[i])]
 
         if self._semantic_query is not None:
             self._sorted_indices = self._rank_by_similarity(indices, files)
@@ -556,7 +565,7 @@ class AssetListModel(QAbstractListModel):
         return self._semantic_query is not None
 
     def set_sheet_filter(self, mode: str) -> None:
-        if mode not in ("all", "keepers", "unrejected", "unmarked"):
+        if mode not in ("all", "keepers", "unrejected", "unmarked", "needs_you"):
             mode = "all"
         self._sheet_filter = mode
         self._apply_reindex()
@@ -863,6 +872,7 @@ class DesktopSessionManager(QObject):
     canvas_bg_changed = pyqtSignal()
     settings_synced = pyqtSignal(str)  # Bulk "Apply to selected" done — carries a status message
     frames_edited_offscreen = pyqtSignal(list)  # hashes whose saved edits changed without a render
+    frame_flags_changed = pyqtSignal()  # A frame gained or lost a flag: the count of frames that need a look follows
     file_selected = pyqtSignal(str)  # Emits file path when active file changes
     session_emptied = pyqtSignal()  # Last file removed — the viewer must blank the stale frame
 
@@ -885,10 +895,10 @@ class DesktopSessionManager(QObject):
         # searchable facts: file list changes and any settings write.
         self.files_changed.connect(self._invalidate_search_facts)
         self.settings_saved.connect(self._invalidate_search_facts)
-        # The strip's amber crop badge follows each frame's saved crop_uncertain.
-        self.files_changed.connect(lambda: self._sync_crop_flags())
-        self.settings_saved.connect(lambda: self._sync_crop_flags([self.state.current_file_hash]))
-        self.frames_edited_offscreen.connect(self._sync_crop_flags)
+        # The strip's amber badges follow each frame's saved flags: a weak crop, a soft frame.
+        self.files_changed.connect(lambda: self.sync_frame_flags())
+        self.settings_saved.connect(lambda: self.sync_frame_flags([self.state.current_file_hash]))
+        self.frames_edited_offscreen.connect(self.sync_frame_flags)
         # is_dirty initialised to False via AppState default
 
         # Set by carried_crop_kept: a save inside keeps the carried crop as it was.
@@ -1021,16 +1031,28 @@ class DesktopSessionManager(QObject):
     def _invalidate_search_facts(self) -> None:
         self._search_facts = None
 
-    def _sync_crop_flags(self, hashes: Optional[Collection[str]] = None) -> None:
-        """Copy each loaded frame's saved crop_uncertain onto its asset, which the strip's badge reads. *hashes* limits the frames read."""
+    def sync_frame_flags(self, hashes: Optional[Collection[str]] = None) -> None:
+        """Copy each loaded frame's saved flags onto its asset, which the strip's badges read: a weak crop from its saved
+        edit (crop_uncertain), a soft frame from its focus check (soft). *hashes* limits the frames read. Another flag
+        is one more entry here and in widgets.marks.FRAME_BADGES."""
         files = [f for f in self.state.uploaded_files if hashes is None or f["hash"] in hashes]
-        flagged = self.repo.crop_uncertain_hashes([f["hash"] for f in files])
+        ids = [f["hash"] for f in files]
+        flags = {"crop_uncertain": self.repo.crop_uncertain_hashes(ids), "soft": self.repo.soft_hashes(ids)}
         changed = []
         for f in files:
-            if f.get("crop_uncertain", False) != (f["hash"] in flagged):
-                f["crop_uncertain"] = f["hash"] in flagged
+            moved = False
+            for key, flagged in flags.items():
+                if bool(f.get(key)) != (f["hash"] in flagged):
+                    f[key] = f["hash"] in flagged
+                    moved = True
+            if moved:
                 changed.append(asset_thumbnail_key(f))
         self.asset_model.refresh_thumbnails(changed)
+        if changed:
+            # Needs You shows the frames by their flags, so a flag that moved moves the row.
+            if self.asset_model.sheet_filter == "needs_you":
+                self.asset_model.refresh()
+            self.frame_flags_changed.emit()
 
     def _drop_thumbnail(self, asset: Dict[str, Any]) -> None:
         """Forget an unloaded asset's in-memory thumbnail (the disk cache keeps it)."""
@@ -1873,6 +1895,27 @@ class DesktopSessionManager(QObject):
             return
         if display_idx > 0:
             self.select_file(self.asset_model.display_to_actual(display_idx - 1))
+
+    def flagged_neighbor(self, actual_idx: int, step: int) -> Optional[int]:
+        """The shown frame that needs a look after (step 1) or before (step -1) *actual_idx*, in the strip's order and
+        wrapping round at the ends. None when no other shown frame needs one."""
+        order = self.asset_model.visible_actual_indices_ordered()
+        files = self.state.uploaded_files
+        flagged = [(row, i) for row, i in enumerate(order) if i != actual_idx and needs_a_look(files[i])]
+        if not flagged:
+            return None
+        here = order.index(actual_idx) if actual_idx in order else (-1 if step > 0 else len(order))
+        if step > 0:
+            return next((i for row, i in flagged if row > here), flagged[0][1])
+        return next((i for row, i in reversed(flagged) if row < here), flagged[-1][1])
+
+    def step_flagged(self, step: int) -> bool:
+        """Open the next (step 1) or previous (step -1) frame that needs a look. False when no other frame does."""
+        target = self.flagged_neighbor(self.state.selected_file_idx, step)
+        if target is None:
+            return False
+        self.select_file(target)
+        return True
 
     def update_config(self, config: WorkspaceConfig, persist: bool = False, render: bool = True, record_history: bool = True) -> None:
         """

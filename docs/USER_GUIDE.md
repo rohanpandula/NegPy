@@ -129,7 +129,7 @@ The toolbar's **Roll** row holds:
 *   The roll's name and its count of frames, keepers and rejects.
 *   The **filter box**: type part of a file name, or terms such as `film:portra iso:>=400` (below). The search button, or **Enter**, searches the whole library.
 *   **Sort**: by name, date or scene.
-*   **Sheet filter**: all frames, keepers only, hide rejected, or unmarked only. The button is highlighted while a filter hides frames.
+*   **Sheet filter**: all frames, keepers only, hide rejected, unmarked only, or Needs You. The button is highlighted while a filter hides frames.
 *   **Roll Settings** (the tag): gear and film details for this frame, the selection or the whole roll.
 *   **Apply**: copies chosen settings of this frame to the selection or the roll.
 *   **⋮**: **Add Files…**, **Add Folder…**, **Save as Roll…**, **Update Thumbnails**, **Hot Folder** (loads new files as a scanner saves them), **Unload…**, **New Roll…**, **Close Roll…**, **Reset Roll to Defaults…** and **Film Strip Guide…**.
@@ -159,6 +159,10 @@ Terms combine: `film:portra iso:>=400 -rejected:`. Metadata terms match only fra
 Right-click a frame, or use the shortcuts, to **Keep** it (a check) or **Reject** it (a cross; the frame dims and batch exports skip it). Your files never change.
 
 A mark in the bottom-left corner means the frame is built from several files (a stitch, HDR merge, Trichrome or half frame); hover it for the name. An exclamation mark means the file did not open (click to retry); a small amber dot means the thumbnail is out of date.
+
+A round mark in the top-right corner with an amber dot in a ring means the frame is clearly softer than the rest of its capture roll. NegPy reads each frame's preview once, and compares the frames of one roll as soon as four have been read: a frame under 70% of the roll's typical sharpness is marked. It sees blur wider than about a pixel of the 1600 px preview, so a slight miss of focus does not show. Open the frame and check it, then click **Focus Is Fine** in the Frame tab to remove the mark; no later check puts it back.
+
+Frames with an amber mark need a look. While any frame has one, the toolbar's Roll row shows **Needs You** with their number. Click it to show only those frames. Its arrows, `Alt+Left` and `Alt+Right`, open the previous and next frame that needs a look. **Looks Right** (Crop) and **Focus Is Fine** (Frame tab) clear a mark and open the next one.
 
 The right-click menu also copies, pastes and resets settings, applies them to other frames, shows the file in its folder, and moves files to the Trash (the edit stays).
 

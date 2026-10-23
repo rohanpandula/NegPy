@@ -439,6 +439,9 @@ class ShortcutManager:
             "next_file": lambda: _step_file(controller, 1),
             "first_file": controller.session.first_file,
             "last_file": controller.session.last_file,
+            "prev_flagged_file": lambda: self.window.file_browser.step_flagged(-1),
+            "next_flagged_file": lambda: self.window.file_browser.step_flagged(1),
+            "toggle_needs_you": lambda: self.window.file_browser.toggle_needs_you(),
             "toggle_keep": lambda: controller.session.toggle_mark("keeper"),
             "toggle_advance_after_mark": lambda: self.window.file_browser.act_advance_after_mark.toggle(),
             "hdr_merge": controller.request_hdr_merge_selected,
@@ -667,6 +670,7 @@ class ShortcutManager:
         self.window.controls_panel.apply_shortcut_tooltips()
         self.window.right_panel.apply_shortcut_tooltips()
         self.window.toolbar.apply_shortcut_tooltips()
+        self.window.file_browser.apply_shortcut_tooltips()
         # The macOS menu bar carries key equivalents of its own; a rebind has to reach them
         # or the retired key keeps working from the menu.
         menus = getattr(self.window, "mac_menus", None)

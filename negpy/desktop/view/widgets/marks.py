@@ -1,4 +1,4 @@
-"""Frame badges: a check for a keeper, a cross for a rejected frame, a crop mark for a weak auto crop."""
+"""Frame badges: a check for a keeper, a cross for a rejected frame, an amber mark for each flag a frame can carry."""
 
 from PyQt6.QtCore import QPoint, QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPen, QPolygon
@@ -32,12 +32,34 @@ def draw_mark_badge(painter: QPainter, img_rect: QRect | QRectF, check: bool) ->
         painter.drawLine(cx + 3, cy - 3, cx - 3, cy + 3)
 
 
-def draw_crop_badge(painter: QPainter, img_rect: QRect | QRectF) -> None:
-    """Auto Crop read this frame's edges weakly: two amber crop corners on the neutral chip, top right."""
+def _flag_chip(painter: QPainter, img_rect: QRect | QRectF, slot: int) -> tuple[int, int]:
+    """Draw the neutral chip of the *slot*-th flag along the top right, nearest the corner first; its centre."""
     rect = img_rect.toRect() if isinstance(img_rect, QRectF) else img_rect
     r = 9
-    cx, cy = rect.right() - r - 4, rect.top() + r + 4
+    cx, cy = rect.right() - r - 4 - slot * (2 * r + 3), rect.top() + r + 4
     _chip(painter, cx, cy, r)
+    return cx, cy
+
+
+def draw_crop_badge(painter: QPainter, img_rect: QRect | QRectF, slot: int = 0) -> None:
+    """Auto Crop read this frame's edges weakly: two amber crop corners on the neutral chip, top right."""
+    cx, cy = _flag_chip(painter, img_rect, slot)
     painter.setPen(QPen(QColor(THEME.warn_amber), 2, cap=Qt.PenCapStyle.RoundCap))
     painter.drawPolyline(QPolygon([QPoint(cx - 2, cy - 5), QPoint(cx - 2, cy + 3), QPoint(cx + 5, cy + 3)]))
     painter.drawPolyline(QPolygon([QPoint(cx - 5, cy - 3), QPoint(cx + 2, cy - 3), QPoint(cx + 2, cy + 5)]))
+
+
+def draw_soft_badge(painter: QPainter, img_rect: QRect | QRectF, slot: int = 0) -> None:
+    """The roll finds this frame softer than the rest: a sharp amber dot in a fading ring, a point out of focus."""
+    cx, cy = _flag_chip(painter, img_rect, slot)
+    painter.setPen(QPen(with_alpha(THEME.warn_amber, 120), 2))
+    painter.drawEllipse(QPoint(cx, cy), 5, 5)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(THEME.warn_amber))
+    painter.drawEllipse(QPoint(cx, cy), 2, 2)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+
+# Each flag a frame can carry: its key on the asset (DesktopSessionManager.sync_frame_flags sets it) and its badge. The
+# strip draws those a frame has side by side, in this order, from the top right corner in.
+FRAME_BADGES = (("crop_uncertain", draw_crop_badge), ("soft", draw_soft_badge))

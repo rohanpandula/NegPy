@@ -29,6 +29,7 @@ from negpy.desktop.session import (
     UNCROPPED_PREVIEW_TOOLS,
     _source_effective_bounds,
     composite_kind,
+    needs_a_look,
     resolve_asset_hdr,
     resolve_asset_rgbscan,
     resolve_asset_stitch,
@@ -75,7 +76,7 @@ from negpy.desktop.workers.hdr import HdrTask, HdrWorker
 from negpy.desktop.workers.stitch import StitchTask, StitchWorker
 from negpy.desktop.workers.chart_fit import ChartSource
 from negpy.desktop.workers.frame_merge import FrameMergeTask, FrameMergeWorker
-from negpy.features.hdr.models import ANCHOR_EV_UNSET, hdr_frame_paths, hdr_hash, hdr_name
+from negpy.features.hdr.models import ANCHOR_EV_UNSET, hdr_active, hdr_frame_paths, hdr_hash, hdr_name
 from negpy.features.process.capture_color import apply_camera_matrix, camera_to_working_matrix, lightbox_level, wb_only_cam_xyz
 from negpy.features.process.logic import (
     effective_highlight_reconstruction,
@@ -83,7 +84,7 @@ from negpy.features.process.logic import (
     highlight_reconstruction_bakes_wb,
 )
 from negpy.features.rgbscan.models import RgbScanConfig
-from negpy.features.stitch.models import stitch_hash, stitch_name
+from negpy.features.stitch.models import stitch_active, stitch_hash, stitch_name
 from negpy.desktop.workers.capture_worker import (
     CalibrationRequest,
     SensorResponseRequest,
@@ -175,6 +176,7 @@ from negpy.features.geometry.logic import (
     detect_closest_aspect_ratio,
     enforce_roi_aspect_ratio,
     has_manual_crop,
+    map_rect_between_orientations,
     place_on_roll,
     roll_crop_for,
     roll_setup,
@@ -1194,6 +1196,8 @@ class AppController(QObject):
         self.preview_load_worker.load_failed.connect(self._on_preview_load_failed)
         self.prefetch_load_requested.connect(self.prefetch_load_worker.process)
         self.prefetch_load_worker.prefetch_finished.connect(self._on_neighbor_prefetch_finished)
+        self.preview_load_worker.sharpness_measured.connect(self._on_sharpness_measured)
+        self.prefetch_load_worker.sharpness_measured.connect(self._on_sharpness_measured)
 
         self.scan_devices_requested.connect(self.scan_worker.list_devices)
         self.scan_backend_requested.connect(self.scan_worker.set_backend)
@@ -3022,6 +3026,7 @@ class AppController(QObject):
                 demosaic=self.state.config.process.demosaic_preview,
                 lens_corrections=metadata_lens_corrections(self.state.config),
                 lens_flatfield=self.state.config.flatfield,
+                **self._focus_fields(target_hash, self.state.config, half_info),
             )
         )
 
@@ -3145,6 +3150,8 @@ class AppController(QObject):
         self._first_render_t0 = time.perf_counter()
         self.request_render()
         self._neighbor_prefetch_generation = self._prefetch_gen
+        if self.state.current_file_hash:
+            self._judge_roll(self.state.current_file_hash)
 
     def _schedule_prefetch_neighbors(self) -> None:
         generation = self._prefetch_gen
@@ -3221,6 +3228,7 @@ class AppController(QObject):
             lens_flatfield=(saved or self.state.config).flatfield,
             base_settings=base_settings,
             rgbscan=triplet_config.rgbscan if triplet_config else RgbScanConfig(),
+            **self._focus_fields(file_hash, triplet_config or saved, half_slice),
         )
 
     def _start_next_neighbor_prefetch(self) -> None:
@@ -5879,9 +5887,84 @@ class AppController(QObject):
         before = self.state.config
         if not before.geometry.crop_uncertain or self.refuse_crop_edit():
             return
+        next_up = self.session.flagged_neighbor(self.state.selected_file_idx, 1)
         self.session.update_config(replace(before, geometry=replace(before.geometry, **CROP_UNFLAGGED)), persist=True, render=False)
         self._carry_render_identity(before)
         self.config_updated.emit()
+        self._review_next(next_up)
+
+    def _review_next(self, next_up: Optional[int]) -> None:
+        """Open *next_up*, the next frame that needs a look, once a flag is cleared; the open frame stays while it carries
+        another. The caller finds *next_up* first, since under Needs You the open frame leaves the strip with its flag."""
+        files, idx = self.state.uploaded_files, self.state.selected_file_idx
+        if 0 <= idx < len(files) and needs_a_look(files[idx]):
+            return
+        if next_up is not None:
+            self.session.select_file(next_up)
+        elif not any(needs_a_look(f) for f in files):
+            self.set_status(tr("Nothing needs you."), 2500)
+
+    def _focus_fields(self, file_hash: Optional[str], config: Optional[WorkspaceConfig], half_slice: Any) -> dict:
+        """The PreviewLoadTask fields that ask a load worker to score a frame's focus off its preview: a whole frame, plain or
+        an RGB triplet, with no score of this version stored yet. The rect is the frame's crop turned back to the buffer's
+        own orientation, since the buffer comes before the turn and the mirrors; None reads the middle of the buffer."""
+        from negpy.services.rendering.sharpness import SCORE_VERSION
+
+        if not file_hash or half_slice is not None or self.session.repo.has_sharpness(file_hash, SCORE_VERSION):
+            return {}
+        rect = None
+        if config is not None:
+            if stitch_active(config.stitch) or hdr_active(config.hdr):
+                return {}
+            geometry = config.geometry
+            if geometry.crop_rect is not None:
+                turned = (geometry.rotation, geometry.flip_horizontal, geometry.flip_vertical)
+                rect = map_rect_between_orientations(geometry.crop_rect, turned, (0, False, False))
+        return {"measure_sharpness": True, "sharpness_rect": rect}
+
+    def _on_sharpness_measured(self, file_hash: str, score: float) -> None:
+        """A load worker scored a frame's focus off its preview. Keep the score, then let the frame's capture roll say which of
+        its frames are clearly softer than the rest: this one, or any measured before it."""
+        from negpy.services.rendering.sharpness import SCORE_VERSION
+
+        self.session.repo.save_sharpness(file_hash, score, SCORE_VERSION)
+        self._judge_roll(file_hash)
+
+    def _judge_roll(self, file_hash: str) -> None:
+        """Let the capture roll of *file_hash* say which of its measured frames are clearly softer than the rest, and repaint
+        the marks that moved. Runs when a score arrives, and again when a scored frame opens: a neighbour is scored before its
+        roll is known, and joins the comparison only once its edit says which roll it belongs to."""
+        from negpy.services.rendering.sharpness import SCORE_VERSION, soft_frames
+
+        repo = self.session.repo
+        current = file_hash == self.state.current_file_hash
+        config = self.state.config if current else repo.load_file_settings(file_hash)
+        roll = config.metadata.capture_roll if config is not None else ""
+        if not roll:
+            return
+        mates = repo.capture_roll_hashes([a["hash"] for a in self.state.uploaded_files if a.get("hash")], roll)
+        open_hash = self.state.current_file_hash
+        if open_hash and self.state.config.metadata.capture_roll == roll:
+            mates.add(open_hash)  # the open frame's roll is what is on screen, which may not be saved yet
+        elif open_hash:
+            mates.discard(open_hash)
+        changed = repo.set_soft(mates, soft_frames(repo.load_sharpness(list(mates), SCORE_VERSION)))
+        if changed:
+            self.session.sync_frame_flags(changed)
+            if self.state.current_file_hash in changed:
+                self.config_updated.emit()
+
+    def focus_is_fine(self) -> None:
+        """Focus Is Fine: the user checked a frame the roll found soft. The score stays and the mark and the hint go; no later
+        verdict brings them back. The pixels are untouched, so no render."""
+        file_hash = self.state.current_file_hash
+        if not file_hash:
+            return
+        next_up = self.session.flagged_neighbor(self.state.selected_file_idx, 1)
+        self.session.repo.dismiss_soft(file_hash)
+        self.session.sync_frame_flags([file_hash])
+        self.config_updated.emit()
+        self._review_next(next_up)
 
     def _edit_card(self, card_key: str, section_name: str, persist: bool, readback_metrics: bool, changes: dict) -> None:
         """A card edit on the active frame. Preview ticks (persist=False) keep the cached
