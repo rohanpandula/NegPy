@@ -337,6 +337,7 @@ class LentoDock:
                 self._replies.append(line)
                 del self._replies[:-64]
             if self._initialized and not self._inserting and insert_pressed(previous, self.state):
+                self._frame_index = 0  # the strip goes in from its start: the count begins again at the next frame_position()
                 self._emit_event(DockEvent("insert", line, dict(self.state)))
             return
         event = parse_event(line)
@@ -562,8 +563,12 @@ class LentoDock:
     def prev(self) -> None:
         self._move_frames(-1)
 
-    def goto_frame(self, index: int) -> None:
-        self._move_frames(int(index) - self._frame_index)
+    def goto_frame(self, index: int, frame_mm: Optional[float] = None) -> None:
+        """Move to frame *index* of the strip. `frame_mm` replaces the format's pitch as the distance of one frame."""
+        if frame_mm is not None and not 4 <= frame_mm <= 120:
+            raise ValueError("Frame distance is 4-120 mm")
+        frames = int(index) - self._frame_index
+        self._move_frames(frames, None if frame_mm is None else frames * frame_mm)
 
     @property
     def pitch_mm(self) -> float:

@@ -2285,6 +2285,10 @@ class FileBrowser(QWidget):
             menu.addAction(tr("Edit RGB Triplet…")).triggered.connect(self._on_edit_triplet)
             self._add_merge_to_tiff_action(menu, state, SCOPE_FRAME)
             active = state.uploaded_files[state.selected_file_idx] if 0 <= state.selected_file_idx < len(state.uploaded_files) else {}
+            if self._can_rescan(active):
+                menu.addAction(label_with_shortcut(tr("Rescan"), "scan_rescan")).triggered.connect(
+                    lambda: self.controller.request_rescan(active["path"])
+                )
             if active.get("stitch_paths"):
                 menu.addAction(tr("Unstitch")).triggered.connect(lambda: self.controller.request_unstitch())
             if active.get("hdr_paths"):
@@ -2326,6 +2330,13 @@ class FileBrowser(QWidget):
                 lambda: remove_from_roll(self, self.controller)
             )
         return menu
+
+    def _can_rescan(self, asset: dict) -> bool:
+        """Whether *asset* is a camera frame of the roll that the scan panel writes with a Lento Dock."""
+        from negpy.services.capture.strips import capture_frame
+
+        target = self.session.state.capture_target
+        return isinstance(target, tuple) and bool(asset.get("path")) and capture_frame(asset["path"], *target) is not None
 
     def _add_scene_menu(self, menu: QMenu, frames: List[dict], multi: bool) -> None:
         scenes = rolls.roll_scenes(self.session.repo, self.session.state.active_roll_id)

@@ -123,6 +123,9 @@ class AppState:
     # plain Add Files pick or a clear leaves this None. Files appended while it is set
     # join that roll's membership so reopening it later still shows them.
     active_roll_id: Optional[str] = None
+    # Where the scan panel writes its frames, as (folder, roll name); None without a Lento Dock. The Film Strip offers Rescan
+    # for the frames of that roll.
+    capture_target: Optional[Tuple[str, str]] = None
     active_adjustment_idx: int = 0
     last_metrics: Dict[str, Any] = field(default_factory=dict)
     metrics_lock: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)

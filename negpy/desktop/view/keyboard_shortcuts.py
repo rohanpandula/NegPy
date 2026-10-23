@@ -480,6 +480,7 @@ class ShortcutManager:
             "scan_as_roll": lambda: right.scan_output.as_roll_btn.toggle(),
             "scan_folder_as_roll": lambda: right.scan_output.folder_roll_btn.toggle(),
             "scan_new_roll": lambda: right.scan_output.new_roll_btn.click(),
+            "scan_rescan": lambda: right.scanlight_sidebar.rescan_btn.click(),
             "scanlight_light": lambda: (
                 right.scanlight_sidebar.light_btn.click() if not right.scanlight_sidebar.light_body.isHidden() else None
             ),

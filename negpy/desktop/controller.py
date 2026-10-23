@@ -291,6 +291,7 @@ class _PendingCaptureImport:
     view_turns: int = 0  # the live view's clockwise quarter turns when the frame was shot
     view_mirror: bool = False  # the live view's left-right mirror when the frame was shot
     clipped: str = ""  # the exposure colours that clipped, once the background check has found them
+    retaken: bool = False  # the files replace the files of a frame that already has an edit
 
 
 def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport) -> WorkspaceConfig:
@@ -302,6 +303,12 @@ def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport
     # turns counterclockwise, hence 4 - turns.
     geometry = replace(config.geometry, rotation=(4 - pending.view_turns) % 4, flip_horizontal=pending.view_mirror, flip_vertical=False)
     config = replace(config, geometry=geometry)
+    if pending.retaken:
+        # What the old files showed is gone with them: the clipped colours, and a crop that Auto Crop found. Auto Crop finds
+        # it again on the new files; a crop drawn by hand stays.
+        config = replace(config, metadata=replace(config.metadata, capture_clipped=""))
+        if config.geometry.crop_from_auto:
+            config = with_auto_crop(config, True)
     if pending.crop_ratio:
         config = with_auto_crop(
             replace(
@@ -689,6 +696,7 @@ class AppController(QObject):
     capture_transport_requested = pyqtSignal(str, str)
     capture_transport_done = pyqtSignal(str)
     capture_frame_status = pyqtSignal(str)
+    capture_rescan_requested = pyqtSignal(str)  # the camera file of a frame to shoot again, from the Film Strip
     capture_dock_event = pyqtSignal(str, object)
     capture_scan_requested = pyqtSignal()
     capture_paused = pyqtSignal(bool)
@@ -7264,6 +7272,10 @@ class AppController(QObject):
         if not all(key in defaults and rolls.same_value(value, defaults[key]) for key, value in wanted.items()):
             rolls.set_roll_defaults(self.session.repo, roll_id, **wanted)
 
+    def request_rescan(self, path: str) -> None:
+        """The Film Strip asks the scan panel to shoot the frame at *path* again."""
+        self.capture_rescan_requested.emit(path)
+
     def carry_roll_gear(self, old_folder: str, new_folder: str) -> None:
         """The roll that Insert starts takes the camera, lens and film stock of the roll before it, as that roll's frames
         have them: as roll defaults, which its first frame gives it (_seed_roll_gear)."""
@@ -7324,6 +7336,7 @@ class AppController(QObject):
         capture_roll = getattr(req, "roll_name", "") if req is not None else ""
         capture_frame = getattr(req, "frame_number", None) if req is not None else None
         crop_ratio = getattr(req, "crop_ratio", "") if req is not None else ""
+        retaken = bool(getattr(req, "is_retake", False))
         if white:  # slides / B&W negatives force a positive process
             mode = WhiteCaptureMode(req.white_process_mode)
             target = {WhiteCaptureMode.E6: ProcessMode.E6, WhiteCaptureMode.BW: ProcessMode.BW, WhiteCaptureMode.C41: ProcessMode.C41}.get(
@@ -7335,6 +7348,7 @@ class AppController(QObject):
                 capture_roll=capture_roll,
                 capture_frame=capture_frame,
                 crop_ratio=crop_ratio,
+                retaken=retaken,
                 **_rig_fields("white"),
             )
         elif rgb:
@@ -7345,6 +7359,7 @@ class AppController(QObject):
                 capture_roll=capture_roll,
                 capture_frame=capture_frame,
                 crop_ratio=crop_ratio,
+                retaken=retaken,
                 sensor_profile=sensor_profile if sensor_matrix is not None else "",
                 sensor_matrix=sensor_matrix,
                 **_rig_fields("narrowband"),
@@ -7354,6 +7369,7 @@ class AppController(QObject):
                 capture_roll=capture_roll,
                 capture_frame=capture_frame,
                 crop_ratio=crop_ratio,
+                retaken=retaken,
                 **_rig_fields("white"),
             )
         key = _capture_import_key(main[0])
@@ -7374,7 +7390,7 @@ class AppController(QObject):
         self._discover_scanned(list(paths), main[0], as_roll, triplet, select=self._follow_capture_selection)
         # Crop to the film frame after the scan has loaded; uncovered rebate looks like a
         # bad photo and pollutes the histogram.
-        if not crop_ratio and self._follow_capture_selection:
+        if not crop_ratio and self._follow_capture_selection and not retaken:
             QTimer.singleShot(1500, self.apply_auto_crop)
 
     def _on_capture_clipping(self, paths: list, frame_number: int, clipped: dict) -> None:

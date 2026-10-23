@@ -62,6 +62,22 @@ frames stay visible. NegPy disables the Dock's auto-align and start calibration
 so a triplet cannot drift between channels; use the fine nudge buttons instead. Motion is polled to a stop before the next shutter, because `FRAME
 NEXT` acknowledges while the carriage is still moving.
 
+**Insert** starts the next roll when the last roll ended or its strip was ejected, whether you
+press it on the card or on the Dock. The Roll name goes up by one (`Roll 7` to `Roll 8`; a name
+with no number gains ` 2`), the roll gets its own folder, frames count from 1, and Keep, Size,
+camera, lens and film stock carry over. Any other **Insert** keeps the roll.
+
+**Rescan** shoots a frame of the roll again. Choose it in the Film Strip's right-click menu, or
+select the frame and press the button beside **Retake**. NegPy keeps each frame's strip and its
+place on it, counted as the Dock counts. With that strip in the gate, the Dock winds back to the
+frame by the strip's learned spacing, **Auto-align** centres it, and the shot replaces the
+frame's files and keeps its edit. The Dock then winds forward to where it was, so Auto Roll goes
+on with the next new frame. The flags that the old files gave (soft, clipped, weak crop) clear.
+With the strip out, the status reads "Insert strip N, then press Scan." and the next **Scan**
+rescans the frame; **Stop** ends the wait. The Dock counts frames from an Insert, so a frame on a
+strip that went in unseen has no place to find: one shot before NegPy kept places, or after the
+Dock link was lost. A frame that Keep converted to a TIFF or a JPEG has no camera files to shoot over.
+
 Calibration is unchanged: **Calibrate on Film Base…** and **Meter** drive the Dock's R/G/B
 duties like they drive a Scanlight. Use **Single Capture** for white light; the Dock's
 continuous mode is kept lit for the exposure and the previous panel mode is restored after

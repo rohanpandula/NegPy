@@ -818,7 +818,8 @@ Folder and roll are shared by both scanners. Keep and Size are for the camera.
 *   **Folder**: where scans are saved.
 *   **Scan as Roll**: the folder opens as a roll, and frames load as they are saved.
 *   **Folder as Roll**: scans go into the folder itself. Off writes into a **Roll** subfolder, and a new Roll name starts a new roll. **+** beside Roll steps to the next name (`Roll001` to `Roll002`).
-*   **Insert** on the Lento Dock starts the next roll when the roll ended or its strip was ejected. **Roll** goes up by one (`Roll 7` to `Roll 8`, `Summer` to `Summer 2`) and gets its own folder, and frames count from 1. Keep, Size, the camera, the lens and the film stock carry over. Change **Roll** before you scan to use another name. Any other **Insert** keeps the roll.
+*   **Insert** on the Lento Dock starts the next roll after a roll end or an eject. **Roll** goes up by one (`Roll 7` to `Roll 8`, `Summer` to `Summer 2`) with its own folder, and frames count from 1. Keep, Size, camera, lens and film stock carry over. Rename **Roll** before you scan if needed. Any other **Insert** keeps the roll.
+*   **Rescan** (right-click a frame, or the button by Retake) shoots a frame of this roll again and keeps its edit. It clears the flags that the old files gave. The Dock winds back to the frame. If its strip is out, insert it and press **Scan**.
 *   **Format** and **Filename** (film scanner): TIFF, or TIFF (mono) for B&W, and the file name pattern (`{{ date }}`, `{{ seq }}`).
 *   **Keep** (camera, Trichrome): what each scanned frame leaves on disk.
     *   **RAW files**: the three RAW files, as shot.

@@ -98,6 +98,7 @@ class CaptureRequest:
     firmware_sync: bool = False  # let the Dock clock RGB exposures (experimental)
     clear_on_roll_end: bool = True  # run the tail out at the roll end
     expected_frames: int = 0  # frames on the strip in the gate, so Auto Roll scans to the last one; 0 = unknown
+    wind_to: int = 0  # a Rescan: the Dock's frame count to wind the strip to before the shot, and back from after it; 0 = stay
 
 
 @dataclass(frozen=True)
@@ -207,6 +208,10 @@ class RollSpacing:
         """The film moved by something besides the last advance and Align: the next frame starts a new chain."""
         self._last = None
 
+    def frame_mm(self, pitch: float) -> float:
+        """The distance of one frame on this strip: the learned spacing, else the pitch."""
+        return self._distance(pitch)
+
     def next_advance(self, position: float, pitch: float, centered: bool, frame: int = 0) -> float:
         """Take the carriage position read before an advance. Return the distance that advance moves."""
         if pitch != self._pitch:
@@ -315,6 +320,7 @@ class CaptureWorker(QObject):
         self._roll_frames = 0
         self._expected_frames = 0
         self._strip_frames = 0  # frames scanned on the strip in the gate, since Auto Roll started or the roll last ended
+        self._rescan_home: Optional[tuple[int, float]] = None  # a Rescan's way back: the Dock's frame count it left, and one frame's mm
         self._spacing = RollSpacing()
         self._centered = False  # Auto Align centered the frame being shot
         self._settled_levels: Optional[tuple[int, int, int]] = None  # the light colour live view has already settled on
@@ -856,11 +862,49 @@ class CaptureWorker(QObject):
         """Count a shot that landed on the strip, then roll the film on."""
         if not req.is_retake:
             self._strip_frames += 1
+            self._report_slot(req, light)
         self._advance_transport(req, light)
 
+    def _report_slot(self, req: CaptureRequest, light) -> None:
+        """Say where on the strip the shot frame sits, by the Dock's own frame count, so a Rescan can wind back to it."""
+        position = getattr(light, "frame_position", None)
+        index = position()[1] if position is not None else 0
+        if index > 0:
+            self.dock_event.emit("frame_shot", {"frame": req.frame_number, "index": index})
+
+    def _wind_to(self, light, index: int) -> bool:
+        """Wind the strip to frame *index* of the Dock's count by the learned spacing, and remember the way back (_unwind).
+        False, with a status line, when there is no strip in the gate to wind."""
+        here = light.frame_position()[1] if hasattr(light, "frame_position") else 0
+        if not here or not hasattr(light, "goto_frame") or not light.film_present():
+            self.status.emit(tr("The Dock reports no film in the gate. Insert the strip, then Rescan again."))
+            return False
+        self._rescan_home = (here, self._spacing.frame_mm(light.pitch_mm))
+        self._goto(light, index, self._rescan_home[1])
+        return True
+
+    def _unwind(self, light) -> None:
+        """Put the strip back at the frame that a Rescan wound it from."""
+        home, self._rescan_home = self._rescan_home, None
+        if home is not None and light is not None:
+            self._goto(light, *home)
+
+    def _goto(self, light, index: int, frame_mm: float) -> None:
+        self.dock_event.emit("transport_busy", {})
+        try:
+            light.goto_frame(index, frame_mm)
+        finally:
+            self.dock_event.emit("transport_idle", {})
+
     def _advance_transport(self, req: CaptureRequest, light=None) -> None:
-        """Roll the Dock to the next frame after a successful shot (not a retake)."""
+        """Roll the Dock to the next frame after a successful shot (not a retake). A Rescan puts the strip back instead."""
         light = light or self._light
+        if req.wind_to:
+            try:
+                self._unwind(light)
+            except Exception as e:  # noqa: BLE001  the new files have landed, so a strip left out of place must not discard them
+                self.status.emit(tr("Film advance failed: {error}", error=str(e)))
+            return
         if req.is_retake or light is None:
             return
         logger.info("advance transport retake=%s autoroll=%s light=%r", req.is_retake, req.autoroll, type(light).__name__)
@@ -928,6 +972,7 @@ class CaptureWorker(QObject):
         if req.is_retake:
             self._spacing.break_chain()
         self._clear_on_roll_end = req.clear_on_roll_end
+        self._rescan_home = None
         if req.autoroll and not self._autoroll_session:
             self._strip_frames = 0
         self._autoroll_session = req.autoroll
@@ -964,7 +1009,7 @@ class CaptureWorker(QObject):
                 light.ready_for_capture()
 
             def _finish_empty_roll() -> bool:
-                if not req.autoroll or not hasattr(light, "film_present") or light.film_present():
+                if not req.autoroll or req.wind_to or not hasattr(light, "film_present") or light.film_present():
                     return False
                 self._end_roll(force=True)
                 self.dock_event.emit("roll_end", {})
@@ -1017,6 +1062,9 @@ class CaptureWorker(QObject):
                 self.progress.emit(1.0)
                 return paths
 
+            if req.wind_to and not self._wind_to(light, req.wind_to):
+                self.finished.emit([])
+                return
             self._wait_before_capture(req.capture_delay_s)  # after the light check, so a dead light fails at once
             self._wait_while_paused()
             if self._cancel.is_set():
@@ -1070,6 +1118,16 @@ class CaptureWorker(QObject):
                     # The align moved the film and could not centre it, so the frame would be shot
                     # off-centre: Auto Roll stops for a look instead of saving it.
                     raise CaptureError(f"Frame {req.frame_number} could not be centered. Check the framing, then start Scan to resume.")
+                if req.wind_to and not aligned and self._align_moved:
+                    self.status.emit(
+                        tr(
+                            "Frame {frame} could not be centered. Its files stay. Check the framing, then Rescan again.",
+                            frame=req.frame_number,
+                        )
+                    )
+                    self._unwind(light)
+                    self.finished.emit([])
+                    return
             times.align = time.perf_counter() - align_started
             if _finish_empty_roll():
                 return
@@ -1163,10 +1221,15 @@ class CaptureWorker(QObject):
             if self._cancel.is_set():
                 # Deliberate cancellation is not a camera failure. The staged capture was
                 # discarded before promotion, so keep the healthy live-view session.
+                self._rescan_home = None  # a Stop leaves the strip where it is
                 self.cancelled.emit()
                 return
             self._close_camera()  # discard a possibly-broken held session
             logger.exception("capture failed")
+            try:
+                self._unwind(self._light)
+            except Exception:  # noqa: BLE001  the failure being reported is the one that matters
+                logger.exception("could not put the strip back after a failed Rescan")
             self.error.emit(str(e))
         finally:
             self._settled_levels = None

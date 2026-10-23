@@ -81,6 +81,8 @@ from negpy.services.capture.presets import PresetStore, ScanlightPreset, framing
 logger = logging.getLogger(__name__)
 
 _CAPTURE_BAR = tr("Capturing… %p%")  # the status strip's bar while a scan runs
+_STRIPS_KEY = "scan_strips"  # global setting: roll folder -> StripLog, for the last few rolls
+_STRIPS_KEPT = 12
 _CHANNEL_COLORS = {"R": THEME.channel_red_text, "G": THEME.channel_green_text, "B": THEME.channel_blue_text, "W": THEME.text_secondary}
 # Each exposure's colour name: capitalized to open the clipping note, plain inside it.
 _CLIP_NAMES = {"R": (mark("Red"), mark("red")), "G": (mark("Green"), mark("green")), "B": (mark("Blue"), mark("blue"))}
@@ -280,6 +282,9 @@ class ScanlightSidebar(QWidget):
         self._at_roll_end = False
         self._ejected = False  # the strip was ejected, and no Insert has followed
         self._new_roll = ""  # the roll that Insert started, until the status line says so
+        self._strips = None  # (folder, StripLog) of the roll in the Output card
+        self._strip_loaded = False  # a strip is in the gate: it went in, or a frame was shot on it, and it has not left since
+        self._rescan_wait: Optional[int] = None  # the frame to rescan once its strip is back and Scan is pressed
         self._autoroll_timer = QTimer()
         self._autoroll_timer.setSingleShot(True)
         self._autoroll_timer.timeout.connect(self._autoroll_next)
@@ -562,6 +567,7 @@ class ScanlightSidebar(QWidget):
         foot.addWidget(self.status_strip)
         self.lv_btn = labeled_toggle("fa5s.video", tr("Live View"), False, tr("Open the live view to frame and focus"))
         self.retake_btn = icon_button("fa5s.redo", tr("Retake: capture the last frame again, without advancing the frame number"))
+        self.rescan_btn = icon_button("fa5s.backward", tr("Rescan: shoot the selected frame again, winding the Dock back to it"))
         self.keep_light_btn = tool_toggle(
             "fa5s.lightbulb",
             "",
@@ -719,6 +725,7 @@ class ScanlightSidebar(QWidget):
         actions = QHBoxLayout()
         actions.addWidget(self.lv_btn, 1)
         actions.addWidget(self.retake_btn)
+        actions.addWidget(self.rescan_btn)
         actions.addWidget(self.keep_light_btn)
         foot.addLayout(actions)
         self.scan_btn = QPushButton(icon_text(tr("Scan")))
@@ -738,6 +745,7 @@ class ScanlightSidebar(QWidget):
         self.keep_light_btn.toggled.connect(self._on_keep_light_toggled)
         self.scan_btn.clicked.connect(self._on_scan)
         self.retake_btn.clicked.connect(self._on_retake)
+        self.rescan_btn.clicked.connect(self._on_rescan)
         self.insert_btn.clicked.connect(lambda: self._on_transport("insert"))
         self.stop_btn.clicked.connect(lambda: self._on_transport("stop"))
         self.eject_btn.clicked.connect(lambda: self._on_transport("eject"))
@@ -771,6 +779,8 @@ class ScanlightSidebar(QWidget):
         self.controller.capture_live_view_unsupported.connect(self._on_live_view_unsupported)
         self.controller.capture_focus_magnifier_unavailable.connect(self._on_magnifier_unavailable)
         self.controller.capture_finished.connect(self._on_finished)
+        self.controller.capture_rescan_requested.connect(self._on_rescan_path)
+        self.controller.session.file_selected.connect(lambda _path: self._apply_gating())
         self.controller.capture_clipping.connect(self._on_clipping)
         self.controller.capture_cancelled.connect(self._on_cancelled)
         self.controller.capture_frame_status.connect(self._on_frame_status)
@@ -868,6 +878,9 @@ class ScanlightSidebar(QWidget):
         self._dock_stopped = True
         self._autoroll_pending = False
         self._autoroll_timer.stop()
+        if self._rescan_wait is not None:
+            self._rescan_wait = None
+            self._set_status("")
 
     def _roll_has_frames(self) -> bool:
         """Whether the roll in the Output card holds a frame, on disk or among those shot since the app started."""
@@ -879,18 +892,39 @@ class ScanlightSidebar(QWidget):
     def _on_insert(self) -> None:
         """Film goes in, from Insert here or from the Dock's own button. It starts the next roll when the roll ended or its
         strip was ejected, and only when that roll holds a frame; any other Insert reloads a strip of the same roll."""
-        if (self._at_roll_end or self._ejected) and self._roll_has_frames():
+        wait = self._rescan_wait  # a strip put back for a Rescan is no new strip, and its roll goes on
+        self._strip_log().inserted(wait)  # the roll the strip came out of goes on to its next strip, should its name come back
+        self._save_strips()
+        if wait is None and (self._at_roll_end or self._ejected) and self._roll_has_frames():
             old = self.output.target_folder()
             name = self.output.start_new_roll()
             if name:
                 self.controller.carry_roll_gear(old, self.output.target_folder())
                 self._refresh_keep_ui()
                 self._new_roll = name
+        self._strip_loaded = True
         self._at_roll_end = self._ejected = False
+
+    def _strip_log(self):
+        """The strips of the roll in the Output card, kept for the last few rolls."""
+        from negpy.services.capture.strips import StripLog
+
+        folder = os.path.normpath(self.output.target_folder() or "")
+        if self._strips is None or self._strips[0] != folder:
+            saved = self.controller.session.repo.get_global_setting(_STRIPS_KEY, {})
+            self._strips = (folder, StripLog.from_json(saved.get(folder) if isinstance(saved, dict) else None))
+        return self._strips[1]
+
+    def _save_strips(self) -> None:
+        folder, log = self._strips
+        saved = self.controller.session.repo.get_global_setting(_STRIPS_KEY, {})
+        saved = {k: v for k, v in saved.items() if k != folder} if isinstance(saved, dict) else {}
+        saved[folder] = log.to_json()
+        self.controller.session.repo.save_global_setting(_STRIPS_KEY, dict(list(saved.items())[-_STRIPS_KEPT:]))
 
     def _announce_new_roll(self) -> None:
         if self._new_roll:
-            self._set_status(tr("Roll {roll} started.", roll=self._new_roll))
+            self._set_status(tr("Roll {roll} started.", roll=self._new_roll), pinned=True)
             self._new_roll = ""
 
     def _on_transport_done(self, action: str) -> None:
@@ -900,6 +934,7 @@ class ScanlightSidebar(QWidget):
             self._dock_needs_sync = False
         elif action == "eject":
             self._ejected = True
+            self._strip_loaded = False
         elif action == "insert":
             self._announce_new_roll()
         self._poll_connection_tick()
@@ -2330,6 +2365,44 @@ class ScanlightSidebar(QWidget):
         if not self._scanning:
             self._start_capture(retake=True)
 
+    def _rescan_frame(self) -> Optional[int]:
+        """The number of the Film Strip's selected frame when it is a camera frame of the roll in the Output card."""
+        state = self.controller.session.state
+        files, index = state.uploaded_files, state.selected_file_idx
+        folder, roll = self.output.target_folder(), self.output.roll_name()
+        if not (folder and roll and isinstance(files, list) and isinstance(index, int) and 0 <= index < len(files)):
+            return None
+        from negpy.services.capture.strips import capture_frame
+
+        return capture_frame(files[index].get("path", ""), folder, roll)
+
+    def _on_rescan(self) -> None:
+        if (frame := self._rescan_frame()) is not None:
+            self._rescan(frame)
+
+    @pyqtSlot(str)
+    def _on_rescan_path(self, path: str) -> None:
+        """The Film Strip's Rescan: the frame at *path*, when it is a frame of this roll."""
+        from negpy.services.capture.strips import capture_frame
+
+        folder, roll = self.output.target_folder(), self.output.roll_name()
+        if folder and roll and (frame := capture_frame(path, folder, roll)) is not None:
+            self._rescan(frame)
+
+    def _rescan(self, frame: int) -> None:
+        """Shoot *frame* again. With its strip in the gate the Dock winds back to it; otherwise the next Scan does, once the strip is in."""
+        if self._scanning or self._dock_busy:
+            return
+        log = self._strip_log()
+        slot = log.where(frame)
+        if slot is None:
+            self._set_status(tr("NegPy does not know where frame {frame} sits on its strip.", frame=frame))
+        elif self._strip_loaded and slot[0] == log.strip:
+            self._start_capture(retake=True, rescan=(frame, slot[1]))
+        else:
+            self._rescan_wait = frame
+            self._set_status(tr("Insert strip {strip}, then press Scan.", strip=slot[0]), pinned=True)
+
     def _last_frame_number(self, folder: str, roll: str) -> int:
         """Highest existing Frame### for `roll` in `folder` (0 if none / unreadable).
 
@@ -2353,7 +2426,8 @@ class ScanlightSidebar(QWidget):
         info = self._settings_json().get("shutter") or {}
         return tuple(str(o.get("label", "")) for o in info.get("options", []))
 
-    def _start_capture(self, retake: bool) -> None:
+    def _start_capture(self, retake: bool, rescan: Optional[tuple[int, int]] = None) -> None:
+        """Shoot a frame. A `rescan` of (frame, place on the strip) shoots that frame again after winding the strip to it."""
         if self._dock_model and self._missing_requirements():
             self._apply_gating()
             return
@@ -2395,21 +2469,24 @@ class ScanlightSidebar(QWidget):
 
         s = self._settings
         roll_folder = self.output.target_folder() or output_folder
+        wait, self._rescan_wait = self._rescan_wait, None
+        if rescan is None and wait is not None and (slot := self._strip_log().where(wait)):
+            rescan, retake = (wait, slot[1]), True  # Scan, with the strip back, is the Rescan that asked for it
         # Frame numbers come from the roll's folder, with no manual field: a fresh scan takes the
         # next free number and a retake overwrites the last one. The service creates the subfolder
         # before writing.
         last = self._last_frame_number(roll_folder, roll)
         if s.keep is KeepMode.JPEG:  # the folder no longer holds the frames it trashed
             last = max(last, self._last_shot.get(roll_folder, 0))
-        frame_number = max(1, last if retake else last + 1)
+        frame_number = rescan[0] if rescan else max(1, last if retake else last + 1)
         rgb = self._rgb_mode
         single = rgb and not s.white_mode and s.single_capture
         preset = (
             self._presets.get(self.preset_combo.currentData()) if single and self._preset_selected() and not self._manual_mode else None
         )
         triplet = rgb and not s.white_mode and not single
-        # Scan shoots the whole triplet; Retake shoots the exposures checked in Live View.
-        channels = self.lv_window.selected_rgb() if triplet and retake else ("R", "G", "B")
+        # Scan and Rescan shoot the whole triplet; Retake shoots the exposures checked in Live View.
+        channels = self.lv_window.selected_rgb() if triplet and retake and not rescan else ("R", "G", "B")
         if triplet and retake and not channels and not (s.infrared and self._light_has_ir):
             self._set_status(tr("Select an exposure to shoot again in Live View: R, G, B or IR"))
             return
@@ -2458,6 +2535,7 @@ class ScanlightSidebar(QWidget):
             firmware_sync=self.firmware_sync_btn.isChecked(),
             clear_on_roll_end=s.clear_on_roll_end,
             end_light=(self._framing_light() or (0, 0, 0, 0)) if self.lv_btn.isChecked() or s.keep_light_on else (0, 0, 0, 0),
+            wind_to=rescan[1] if rescan else 0,
         )
         self._capturing = tuple(channels) + (("IR",) if req.infrared else ()) if triplet else ()
         self.set_scanning(True)
@@ -2508,6 +2586,7 @@ class ScanlightSidebar(QWidget):
             self._stop_dock_queue()
             if kind != "scan_stop":
                 self._dock_needs_sync = True
+                self._strip_loaded = False
             self._refresh_dock_status()
             self._apply_gating()
         elif kind in ("transport_busy", "transport_idle"):
@@ -2522,9 +2601,13 @@ class ScanlightSidebar(QWidget):
         elif kind == "insert":
             self._on_insert()
             self._announce_new_roll()
+        elif kind == "frame_shot" and self._strip_loaded:  # the Dock counts from an Insert, so any other strip has no places
+            self._strip_log().shot(int(fields["frame"]), int(fields["index"]))
+            self._save_strips()
         elif kind == "roll_end":
             self._autoroll_pending = False
             self._at_roll_end = True
+            self._strip_loaded = False
             self._autoroll_timer.stop()
             frames = fields.get("frames", "")
             if self.clear_tail_btn.isChecked():
@@ -2588,7 +2671,8 @@ class ScanlightSidebar(QWidget):
         shot = self._capturing
         self.set_scanning(False)
         if paths and (number := re.search(r"_Frame(\d+)", os.path.basename(paths[0]))):
-            self._last_shot[os.path.dirname(paths[0])] = int(number.group(1))
+            folder = os.path.dirname(paths[0])
+            self._last_shot[folder] = max(self._last_shot.get(folder, 0), int(number.group(1)))  # a Rescan shoots an earlier frame
         if self._at_roll_end or not paths:
             self.lv_window.clear_progress()
             return
@@ -2796,10 +2880,10 @@ class ScanlightSidebar(QWidget):
         self._set_conn_status(self.cam_status, ok, short, detail)
         self._conn_hint.setVisible(not ok)  # the "connect the camera" nudge is only useful until it is
 
-    def _missing_requirements(self) -> list[str]:
+    def _missing_requirements(self, *, film: bool = True) -> list[str]:
         """What still blocks scanning — drives both the gate and the hint. Normal white-light
         scanning needs only camera + folder; RGB scanning additionally needs the Scanlight and
-        a film-stock preset."""
+        a film-stock preset. A Rescan asks for its strip itself, so it leaves out `film`."""
         m = []
         # The worker runs one job at a time, so a scan clicked mid-calibration would only queue,
         # then fire with the exposure the calibration was about to replace.
@@ -2808,7 +2892,7 @@ class ScanlightSidebar(QWidget):
                 m.append(tr("reconnect the Dock"))
             elif self._dock_busy or self._dock_state.get("busy") not in ("0", "false"):
                 m.append(tr("wait for the Dock to stop"))
-            elif self._dock_state.get("film", "").lower() in ("0", "no", "false"):
+            elif film and self._dock_state.get("film", "").lower() in ("0", "no", "false"):
                 m.append(tr("insert film"))
             if "format" not in self._dock_settings or "move" not in self._dock_settings:
                 m.append(tr("read Dock settings with Reconnect"))
@@ -2911,6 +2995,15 @@ class ScanlightSidebar(QWidget):
         )
         self.lv_window.scan_btn.setEnabled(can_scan)
         self.lv_window.retake_btn.setEnabled(can_retake)
+        self.rescan_btn.setVisible(bool(self._dock_model))
+        can_rescan = (
+            bool(self._dock_model) and not self._scanning and not self._calibrating_preset and not self._missing_requirements(film=False)
+        )
+        self.rescan_btn.setEnabled(can_rescan and self._rescan_frame() is not None)
+        # The Film Strip offers Rescan for the frames of the roll that this panel writes.
+        self.controller.session.state.capture_target = (
+            (self.output.target_folder() or "", self.output.roll_name() or "") if self._dock_model else None
+        )
         self.lv_window.channel_widget.setVisible(self._rgb_mode)
         for letter in ("R", "G", "B"):
             self.lv_window.channel_btns[letter].setVisible(triplet)
