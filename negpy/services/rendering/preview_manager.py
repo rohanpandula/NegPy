@@ -1,6 +1,7 @@
 import os
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional, Sequence, Tuple
 
 import cv2
@@ -726,6 +727,7 @@ class PreviewManager:
         file_hash: str | None = None,
         demosaic: str = DemosaicMode.AUTO,
         should_cancel: Optional[Callable[[], bool]] = None,
+        parallel: bool = False,
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
         """Merge a narrowband R/G/B triplet into one linear preview: red channel from the
         red shot, green from green, blue from blue. The merged result is cached, so re-visiting
@@ -738,7 +740,10 @@ class PreviewManager:
         balance to agree on, so pinning them to one frame's gain is the fix; a triplet has no
         such value to agree on even if every exposure's own gain happened to match.
         ``use_camera_wb`` still scopes the cache key, since callers pass it through
-        unconditionally alongside the other preview paths."""
+        unconditionally alongside the other preview paths.
+
+        ``parallel`` decodes the three exposures at once, which needs the memory of three decodes. A
+        caller that already decodes several frames at once, and a full-resolution load, decode them in turn."""
         green_path, blue_path, align = rgbscan.green_path, rgbscan.blue_path, rgbscan.align
         merged_key = None
         token = rgbscan_token(rgbscan)
@@ -754,15 +759,20 @@ class PreviewManager:
             if hit is not None:
                 return hit  # cache hit — caller must not mutate this buffer
 
-        red_out, dims, meta = self.load_linear_preview(
-            red_path, color_space, False, full_resolution, file_hash, demosaic=demosaic, should_cancel=should_cancel
-        )
-        green_out, _, _ = self.load_linear_preview(
-            green_path, color_space, False, full_resolution, None, demosaic=demosaic, should_cancel=should_cancel
-        )
-        blue_out, _, _ = self.load_linear_preview(
-            blue_path, color_space, False, full_resolution, None, demosaic=demosaic, should_cancel=should_cancel
-        )
+        def decode(path: str, exposure_hash: str | None) -> Tuple[ImageBuffer, Dimensions, dict]:
+            return self.load_linear_preview(
+                path, color_space, False, full_resolution, exposure_hash, demosaic=demosaic, should_cancel=should_cancel
+            )
+
+        # Only the red exposure is cached on its own, under the frame's hash.
+        exposures = ((red_path, file_hash), (green_path, None), (blue_path, None))
+        if parallel and not full_resolution:
+            # Leaving the pool waits for every decode, so a cancel or an error surfaces with no thread left running.
+            with ThreadPoolExecutor(max_workers=len(exposures)) as pool:
+                decoded = list(pool.map(lambda exposure: decode(*exposure), exposures))
+        else:
+            decoded = [decode(*exposure) for exposure in exposures]
+        (red_out, dims, meta), (green_out, _, _), (blue_out, _, _) = decoded
 
         red = np.asarray(red_out, dtype=np.float32)
 

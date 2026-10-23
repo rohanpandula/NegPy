@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 from negpy.infrastructure.loaders.memory import PreviewMemoryEstimate
 from negpy.services.rendering.prefetch_policy import decide_prefetch
 from negpy.services.rendering.preview_cache import PreviewBufferCache, PreviewCacheKey
@@ -323,6 +324,40 @@ def test_rgb_preview_cache_invalidates_when_companion_content_changes(tmp_path) 
     pm.load_linear_preview_rgb(*args, file_hash="same-red-hash")
 
     assert pm.load_linear_preview.call_count == 6
+
+
+def test_a_parallel_triplet_decodes_its_exposures_together_and_cancels_cleanly(tmp_path) -> None:
+    import threading
+
+    paths = [tmp_path / name for name in ("r.dng", "g.dng", "b.dng")]
+    for path in paths:
+        path.write_bytes(b"x")
+    levels = {str(paths[0]): 0.2, str(paths[1]): 0.4, str(paths[2]): 0.6}
+    rgbscan = RgbScanConfig(enabled=True, green_path=str(paths[1]), blue_path=str(paths[2]), align=False)
+
+    def manager() -> PreviewManager:
+        together = threading.Barrier(3, timeout=10)  # a decode returns only once all three have started
+        pm = PreviewManager()
+
+        def decode(path, *_args, should_cancel, **_kwargs):
+            together.wait()
+            if should_cancel():
+                raise InterruptedError("preview load cancelled")
+            return np.full((4, 4, 3), levels[path], dtype=np.float32), (4, 4), {}
+
+        pm.load_linear_preview = MagicMock(side_effect=decode)
+        return pm
+
+    pm = manager()
+    merged, _, _ = pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: False, parallel=True)
+    assert np.allclose(merged[0, 0], [0.2, 0.4, 0.6])
+
+    threads = threading.active_count()
+    pm = manager()
+    with pytest.raises(InterruptedError):
+        pm.load_linear_preview_rgb(str(paths[0]), rgbscan, "Adobe RGB", should_cancel=lambda: True, parallel=True)
+    assert pm.load_linear_preview.call_count == 3
+    assert threading.active_count() == threads
 
 
 def test_hdr_preview_resamples_a_rounding_difference_but_rejects_a_different_aspect(tmp_path) -> None:
