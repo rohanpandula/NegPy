@@ -399,9 +399,11 @@ class ImageProcessor:
     Seamlessly switches between CPU (DarkroomEngine) and GPU (GPUEngine).
     """
 
-    def __init__(self, use_gpu: bool = True) -> None:
+    def __init__(self, use_gpu: bool = True, decode_in_turn: bool = False) -> None:
         self.engine_cpu = DarkroomEngine()
         self.engine_gpu: Optional[GPUEngine] = None
+        # Decode a triplet's three exposures one after another, not together: slower, at a lower peak memory.
+        self._decode_in_turn = decode_in_turn
 
         # Last decoded full-res source (decode+flatfield), so a repeat export skips the
         # decode. One entry only, since full-res buffers are large. Read-only downstream.
@@ -1169,7 +1171,7 @@ class ImageProcessor:
                 if not os.path.exists(path):
                     raise FileNotFoundError(f"RGB-scan {label} exposure not found: {path}")
             siblings = [p for p in dict.fromkeys((rgbcfg.green_path, rgbcfg.blue_path)) if p != file_path]
-            with ThreadPoolExecutor(max_workers=1 + len(siblings)) as pool:
+            with ThreadPoolExecutor(max_workers=1 if self._decode_in_turn else 1 + len(siblings)) as pool:
                 primary_future = pool.submit(
                     self._decode_sensor_rgb,
                     file_path,

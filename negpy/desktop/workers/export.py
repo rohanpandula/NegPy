@@ -282,9 +282,9 @@ class ExportWorker(QObject):
     warning = pyqtSignal(str)
     contact_sheet_written = pyqtSignal(str)  # the folder the sheets went to
 
-    def __init__(self) -> None:
+    def __init__(self, processor: Optional[ImageProcessor] = None) -> None:
         super().__init__()
-        self._processor = ImageProcessor()
+        self._processor = processor or ImageProcessor()
         self._cancel = threading.Event()
         self._written: set[str] = set()  # paths this batch wrote
 
@@ -410,6 +410,24 @@ class ExportWorker(QObject):
             finisher.shutdown(wait=True)
             self._processor.cleanup(release_source_cache=True, collect=False)
             gc.collect()
+
+    def export_one(self, task: ExportTask) -> tuple[str, str]:
+        """Render, encode and write one task on the calling thread, outside any batch: (path, "") or ("", error)."""
+        self._written = set()
+        if task.source_exif is None and task.metadata_config is not None:
+            task = replace(task, source_exif=read_exif_from_file(task.file_info["path"]))
+        buffer, status = self._processor.render_export(
+            task.file_info["path"],
+            task.params,
+            task.export_settings,
+            task.file_info["hash"],
+            prefer_gpu=task.gpu_enabled,
+            bounds_override=task.bounds_override,
+        )
+        if buffer is None:
+            return "", status
+        error = self._finish_task(task, buffer, status, None)
+        return ("", error) if error else (next(iter(self._written)), "")
 
     def _submit_prefetch(self, prefetcher: ThreadPoolExecutor, nxt: ExportTask) -> None:
         prefetcher.submit(

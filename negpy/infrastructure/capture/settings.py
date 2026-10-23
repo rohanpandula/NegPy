@@ -23,6 +23,32 @@ class WhiteCaptureMode(StrEnum):
         return legacy.get(str(value).lower(), cls.AUTO)
 
 
+class KeepMode(StrEnum):
+    """What a scanned Trichrome frame leaves on disk. Every choice but RAW files trashes the three RAW files once its outputs are saved."""
+
+    RAW = "raw"
+    TIFF = "tiff"
+    TIFF_JPEG = "tiff_jpeg"
+    JPEG = "jpeg"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "KeepMode":
+        """A stale or hand-edited saved value keeps the RAW files, the one choice that trashes nothing."""
+        return cls.RAW
+
+    @property
+    def writes_tiff(self) -> bool:
+        return self in (KeepMode.TIFF, KeepMode.TIFF_JPEG)
+
+    @property
+    def writes_jpeg(self) -> bool:
+        return self in (KeepMode.TIFF_JPEG, KeepMode.JPEG)
+
+
+# The megapixel sizes below Full that the Size menu offers, largest first.
+KEEP_SIZES_MP = (50, 25, 12)
+
+
 @dataclass(frozen=True)
 class ScanlightSettings:
     """Sticky settings for the Scanlight capture sidebar.
@@ -56,11 +82,18 @@ class ScanlightSettings:
     firmware_sync: bool = False  # let the Dock clock the RGB sequence
     clear_on_roll_end: bool = True  # run the tail out at the roll end
     capture_delay_s: float = 0.0  # seconds Scan and Retake hold the first exposure
+    keep: KeepMode = KeepMode.RAW  # what a scanned Trichrome frame leaves on disk
+    size_mp: int = 0  # megapixels the kept TIFF and JPEG shrink to; 0 = full size
+    source_pixels: int = 0  # the camera's own pixel count, learned from the last kept frame; 0 = not yet known
     adopted_presets: tuple[str, ...] = ()  # built-in presets added to the dropdown; the rest stay under +
 
     def __post_init__(self) -> None:
         # A dict saved before the process-mode rename still carries the old names.
         object.__setattr__(self, "white_process_mode", WhiteCaptureMode(self.white_process_mode))
+        object.__setattr__(self, "keep", KeepMode(self.keep))
+        object.__setattr__(self, "size_mp", int(self.size_mp) if self.size_mp in KEEP_SIZES_MP else 0)
+        known = isinstance(self.source_pixels, (int, float)) and self.source_pixels > 0
+        object.__setattr__(self, "source_pixels", int(self.source_pixels) if known else 0)
         # A saved list reads back as a list; anything else in the file is not a list of names.
         adopted = self.adopted_presets if isinstance(self.adopted_presets, (list, tuple)) else ()
         object.__setattr__(self, "adopted_presets", tuple(n for n in adopted if isinstance(n, str)))
