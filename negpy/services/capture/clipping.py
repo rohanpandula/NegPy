@@ -65,15 +65,27 @@ def _file_share(path: str, letter: str) -> float:
         return clip_share(raw.raw_image_visible, pattern, wanted, white_level, (margins.top_margin, margins.left_margin))
 
 
-def clipped_channels(paths: Iterable[str]) -> dict[str, float]:
+def clipped_channels(
+    paths: Iterable[str], *, min_fraction: float = CLIP_FRACTION, letters: Optional[Iterable[Optional[str]]] = None
+) -> dict[str, float]:
     """The colours whose own exposure clips, each with its clipped share of the region.
 
-    `paths` are RAW files named for their exposure. Others are skipped, and so is a file that cannot be read:
-    the check informs the operator and never stops a scan.
+    A colour is listed when its share is more than `min_fraction`, a number from 0 to 1. The default hides a share of exactly
+    CLIP_FRACTION, and 0.0 lists every share above zero. `paths` are RAW files named for their exposure. `letters` gives the
+    exposure of each path in place of the letter in its name, or None to skip it. Others are skipped, and so is a file that
+    cannot be read: the check informs the operator and never stops a scan.
     """
+    if isinstance(min_fraction, bool) or not isinstance(min_fraction, (int, float)) or not 0 <= min_fraction <= 1:
+        raise ValueError("min_fraction must be a number from 0 to 1")
+    files = tuple(paths)
+    if letters is None:
+        named = [exposure_letter(path) for path in files]
+    else:
+        named = [None if one is None else one.upper() for one in letters]
+        if len(named) != len(files):
+            raise ValueError("letters must name each path")
     clipped: dict[str, float] = {}
-    for path in paths:
-        letter = exposure_letter(path)
+    for path, letter in zip(files, named):
         if letter is None:
             continue
         try:
@@ -81,6 +93,6 @@ def clipped_channels(paths: Iterable[str]) -> dict[str, float]:
         except Exception as exc:  # noqa: BLE001  one bad file leaves the other colours checked
             logger.warning("clipping check skipped %s: %s", path, exc)
             continue
-        if share > CLIP_FRACTION:
+        if share > min_fraction:
             clipped[letter] = share
     return clipped
