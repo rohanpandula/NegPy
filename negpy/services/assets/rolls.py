@@ -110,6 +110,20 @@ def next_roll_name(name: str, taken: Callable[[str], bool]) -> str:
             return candidate
 
 
+def following_roll_name(name: str, taken: Callable[[str], bool]) -> str:
+    """The roll name that Insert starts after *name*, skipping every name *taken* accepts.
+    Any trailing number steps up and keeps its zero padding; a name without one gains " 2"."""
+    name = name.strip()
+    match = _TRAILING_NUMBER.match(name)
+    stem, digits = (match.group(1), match.group(2)) if match else (f"{name} ", "1")
+    number, width = int(digits), len(digits)
+    while True:
+        number += 1
+        candidate = f"{stem}{number:0{width}d}"
+        if not taken(candidate):
+            return candidate
+
+
 def recognize_folder(repo: Any, path: str, name: str = "") -> str:
     """Mark *path* as a recognized folder roll. Idempotent: returns the existing id
     when the folder is already recognized, without touching its stored name."""

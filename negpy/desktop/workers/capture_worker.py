@@ -470,6 +470,9 @@ class CaptureWorker(QObject):
         elif event.kind == "scan" and not self._cancel.is_set():
             self._paused.clear()
             self.scan_requested.emit()
+        elif event.kind == "insert":
+            self._spacing.reset("insert")
+            self._strip_frames = 0
         elif event.kind == "roll_end":
             try:
                 frames = int(event.fields.get("frames", "0"))
@@ -701,6 +704,8 @@ class CaptureWorker(QObject):
                 self._spacing.reset(verb)
             else:
                 self._spacing.break_chain()
+            if verb in ("insert", "eject"):
+                self._strip_frames = 0
             if verb == "goto":
                 move = partial(light.goto_frame, int(argument))
             elif verb == "next":

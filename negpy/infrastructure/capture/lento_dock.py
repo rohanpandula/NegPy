@@ -52,6 +52,19 @@ def film_waiting_at_entrance(state: dict) -> bool:
     )
 
 
+# The STATE `st` of a Dock that is drawing a strip in starts with one of these.
+INSERT_STATES = ("INS",)
+
+
+def insert_pressed(previous: dict, state: dict) -> bool:
+    """The Dock's own Insert button was pressed: STATE has just moved into an insert state from another one."""
+
+    def inserting(fields: dict) -> bool:
+        return str(fields.get("st") or fields.get("state") or "").upper().startswith(INSERT_STATES)
+
+    return inserting(state) and not inserting(previous)
+
+
 @dataclass(frozen=True)
 class DockEvent:
     """One unsolicited Dock line, already classified.
@@ -165,6 +178,7 @@ class LentoDock:
         self._replies_lock = threading.Lock()
         self._event_thread: Optional[threading.Thread] = None
         self._frame_index = 0
+        self._inserting = False  # this driver is sending INSERT, so the insert state that follows is not a button press
         self._lit = False
         self._dark = True
         self._readline(3.0)  # boot banner
@@ -322,6 +336,8 @@ class LentoDock:
             with self._replies_lock:
                 self._replies.append(line)
                 del self._replies[:-64]
+            if self._initialized and not self._inserting and insert_pressed(previous, self.state):
+                self._emit_event(DockEvent("insert", line, dict(self.state)))
             return
         event = parse_event(line)
         if event is None:
@@ -507,7 +523,11 @@ class LentoDock:
             self._wait_ready(timeout)
 
     def insert(self) -> None:
-        self._motion("INSERT", 45.0)
+        self._inserting = True
+        try:
+            self._motion("INSERT", 45.0)
+        finally:
+            self._inserting = False
         self._frame_index = 1
 
     def eject(self) -> None:

@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QVBoxLayout, QW
 
 from negpy.desktop.view.styles.templates import field_row, icon_button, labeled_toggle, wrap_tooltip
 from negpy.desktop.view.styles.theme import THEME
-from negpy.services.assets.rolls import next_roll_name, roll_folder_name
+from negpy.services.assets.rolls import following_roll_name, next_roll_name, roll_folder_name
 
 SETTINGS_KEY = "scan_output_settings"
 
@@ -119,6 +119,29 @@ class ScanOutputPanel(QWidget):
             return
         folder = self.folder()
         self.set_roll_text(next_roll_name(current, lambda name: os.path.exists(os.path.join(folder, name))))
+
+    def start_new_roll(self) -> Optional[str]:
+        """Move to the roll that Insert starts: the next name in the Roll field, or a folder of that name beside the output
+        folder when the output folder is the roll. Return the new roll's name, or None when nothing moved."""
+        current = self.roll_name()
+        if current is None:
+            return None
+        if not self.folder_is_roll():
+            folder = self.folder()
+            name = following_roll_name(current, lambda candidate: os.path.exists(os.path.join(folder, candidate)))
+            self.set_roll_text(name)
+            return name
+        parent = os.path.dirname(os.path.normpath(self.folder()))
+        if not os.path.isabs(parent):
+            return None
+        name = following_roll_name(current, lambda candidate: os.path.exists(os.path.join(parent, candidate)))
+        try:
+            os.makedirs(os.path.join(parent, name))
+        except OSError:
+            return None
+        self.folder_edit.setText(os.path.join(parent, name))
+        self._save()
+        return name
 
     def browse(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, tr("Select Output Folder"), self.folder())

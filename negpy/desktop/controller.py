@@ -77,6 +77,7 @@ from negpy.desktop.workers.stitch import StitchTask, StitchWorker
 from negpy.desktop.workers.chart_fit import ChartSource
 from negpy.desktop.workers.frame_merge import FrameMergeTask, FrameMergeWorker
 from negpy.features.hdr.models import ANCHOR_EV_UNSET, hdr_active, hdr_frame_paths, hdr_hash, hdr_name
+from negpy.features.metadata.models import GEAR_FIELDS
 from negpy.features.process.capture_color import apply_camera_matrix, camera_to_working_matrix, lightbox_level, wb_only_cam_xyz
 from negpy.features.process.logic import (
     effective_highlight_reconstruction,
@@ -764,6 +765,7 @@ class AppController(QObject):
         self._reselect_after_discovery: Optional[str] = None
         self._announce_rgb = False
         self._pending_capture_imports: Dict[str, _PendingCaptureImport] = {}
+        self._carried_gear: Dict[str, Dict[str, Any]] = {}  # capture folder -> the gear its new roll takes from the roll before it
         self._pending_asset_discoveries: List[_DiscoveryRequest] = []
         self._active_discovery_keys: frozenset[str] = frozenset()
         self._pending_scanned_file: Optional[str] = None
@@ -7262,6 +7264,19 @@ class AppController(QObject):
         if not all(key in defaults and rolls.same_value(value, defaults[key]) for key, value in wanted.items()):
             rolls.set_roll_defaults(self.session.repo, roll_id, **wanted)
 
+    def carry_roll_gear(self, old_folder: str, new_folder: str) -> None:
+        """The roll that Insert starts takes the camera, lens and film stock of the roll before it, as that roll's frames
+        have them: as roll defaults, which its first frame gives it (_seed_roll_gear)."""
+        old_roll = rolls.folder_roll_id_for_path(self.session.repo, old_folder) if old_folder else None
+        gear = {k: v for k, v in rolls.roll_defaults(self.session.repo, old_roll).items() if k in GEAR_FIELDS} if old_roll else {}
+        if gear:
+            self._carried_gear[_capture_import_key(new_folder)] = gear
+
+    def _seed_roll_gear(self, roll_id: Optional[str], folder: str) -> None:
+        gear = self._carried_gear.pop(_capture_import_key(folder), None)
+        if gear and roll_id and not gear.keys() & rolls.roll_defaults(self.session.repo, roll_id).keys():
+            rolls.set_roll_defaults(self.session.repo, roll_id, **gear)
+
     def _on_capture_finished(self, paths: list) -> None:
         """Feed the captured frame(s) into NegPy. An RGB triplet → RGB-Scan, C-41; a single-capture
         RGB frame → a single RAW, C-41; a white-light slide → E-6/positive; a normal camera scan →
@@ -7300,6 +7315,7 @@ class AppController(QObject):
             rolls.recognize_folder(self.session.repo, folder) if as_roll else rolls.folder_roll_id_for_path(self.session.repo, folder)
         )
         self._save_rgb_scan_mode(rgb and not white and not single, target_roll)
+        self._seed_roll_gear(target_roll, folder)
         sensor_profile = getattr(req, "sensor_profile", "") if single else ""
         sensor_matrix = SensorProfiles.get_matrix(sensor_profile) if sensor_profile else None
         sensor_matrix = tuple(sensor_matrix) if sensor_matrix is not None else None

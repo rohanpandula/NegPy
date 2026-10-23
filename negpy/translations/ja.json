@@ -2249,6 +2249,7 @@
   "Roll name, used in export file name templates as {{ roll }}": "ロール名。エクスポートのファイル名テンプレートで {{ roll }} として使います",
   "Roll subfolder of the output folder; the name also starts each camera frame's file name": "出力フォルダー内のロールのサブフォルダー。この名前は各カメラフレームのファイル名の先頭にも付きます",
   "Roll tab": "ロールタブ",
+  "Roll {roll} started.": "ロール {roll} を開始しました。",
   "Rolls": "ロール",
   "Rotate": "回転",
   "Rotate 90° CCW": "90°反時計回りに回転",

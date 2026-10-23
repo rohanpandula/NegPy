@@ -278,6 +278,8 @@ class ScanlightSidebar(QWidget):
         # a few clicks take half a minute.
         self._autoroll_pending = False
         self._at_roll_end = False
+        self._ejected = False  # the strip was ejected, and no Insert has followed
+        self._new_roll = ""  # the roll that Insert started, until the status line says so
         self._autoroll_timer = QTimer()
         self._autoroll_timer.setSingleShot(True)
         self._autoroll_timer.timeout.connect(self._autoroll_next)
@@ -857,7 +859,7 @@ class ScanlightSidebar(QWidget):
             if action.startswith("format "):
                 self.format_combo.setCurrentIndex(self.format_combo.findText(self._dock_settings.get("format", "")))
             if action == "insert":
-                self._at_roll_end = False
+                self._on_insert()
             self.dock_status.setText(tr("Working… Stop remains available."))
         self._apply_gating()
         self.controller.capture_transport(action, self._settings.port)
@@ -867,11 +869,39 @@ class ScanlightSidebar(QWidget):
         self._autoroll_pending = False
         self._autoroll_timer.stop()
 
+    def _roll_has_frames(self) -> bool:
+        """Whether the roll in the Output card holds a frame, on disk or among those shot since the app started."""
+        roll, folder = self.output.roll_name(), self.output.target_folder()
+        if not roll or not folder:
+            return False
+        return bool(self._last_frame_number(folder, roll) or self._last_shot.get(os.path.normpath(folder), 0))
+
+    def _on_insert(self) -> None:
+        """Film goes in, from Insert here or from the Dock's own button. It starts the next roll when the roll ended or its
+        strip was ejected, and only when that roll holds a frame; any other Insert reloads a strip of the same roll."""
+        if (self._at_roll_end or self._ejected) and self._roll_has_frames():
+            old = self.output.target_folder()
+            name = self.output.start_new_roll()
+            if name:
+                self.controller.carry_roll_gear(old, self.output.target_folder())
+                self._refresh_keep_ui()
+                self._new_roll = name
+        self._at_roll_end = self._ejected = False
+
+    def _announce_new_roll(self) -> None:
+        if self._new_roll:
+            self._set_status(tr("Roll {roll} started.", roll=self._new_roll))
+            self._new_roll = ""
+
     def _on_transport_done(self, action: str) -> None:
         self._dock_busy = False
         self._invalidate_crop_guide()
         if action == "resync":
             self._dock_needs_sync = False
+        elif action == "eject":
+            self._ejected = True
+        elif action == "insert":
+            self._announce_new_roll()
         self._poll_connection_tick()
         self._apply_gating()
 
@@ -2489,6 +2519,9 @@ class ScanlightSidebar(QWidget):
             self._dock_needs_sync = False
             self._refresh_dock_status()
             self._apply_gating()
+        elif kind == "insert":
+            self._on_insert()
+            self._announce_new_roll()
         elif kind == "roll_end":
             self._autoroll_pending = False
             self._at_roll_end = True

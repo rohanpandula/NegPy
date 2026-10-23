@@ -2249,6 +2249,7 @@
   "Roll name, used in export file name templates as {{ roll }}": "롤 이름으로, 내보내기 파일 이름 템플릿에서 {{ roll }}로 사용됩니다",
   "Roll subfolder of the output folder; the name also starts each camera frame's file name": "출력 폴더 안의 롤 하위 폴더입니다. 이 이름은 각 카메라 프레임 파일 이름의 앞부분에도 쓰입니다.",
   "Roll tab": "롤 탭",
+  "Roll {roll} started.": "롤 {roll} 시작했습니다.",
   "Rolls": "롤",
   "Rotate": "회전",
   "Rotate 90° CCW": "반시계 방향으로 90° 회전",

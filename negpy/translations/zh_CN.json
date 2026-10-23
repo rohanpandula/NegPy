@@ -2249,6 +2249,7 @@
   "Roll name, used in export file name templates as {{ roll }}": "胶卷名称，在导出文件名模板中为 {{ roll }}",
   "Roll subfolder of the output folder; the name also starts each camera frame's file name": "输出文件夹下的胶卷子文件夹，其名称也作为相机帧文件名前缀",
   "Roll tab": "胶卷选项卡",
+  "Roll {roll} started.": "已开始胶卷 {roll}。",
   "Rolls": "胶卷",
   "Rotate": "旋转",
   "Rotate 90° CCW": "逆时针旋转 90°",
