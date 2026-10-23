@@ -1070,6 +1070,15 @@ class ImageProcessor:
             # transparency transfer needs the matrix to reach the working space.
             metadata["cam_xyz"] = camera_xyz_matrix(raw)
             metadata["camera_wb"] = camera_wb
+            if positive_source and isinstance(raw, NonStandardFileWrapper) and metadata.get("color_space") == ColorSpace.SRGB.value:
+                from negpy.infrastructure.display.icc_profile import extract_primaries_matrix
+
+                profile_path = ColorSpaceRegistry.get_icc_path(ColorSpace.SRGB.value)
+                if profile_path:
+                    # The loader decodes the TRC; the engine still needs the source primaries.
+                    primaries = extract_primaries_matrix(metadata.get("icc_profile") or _read_icc_bytes(profile_path))
+                    if primaries is not None:
+                        metadata["cam_xyz"] = np.linalg.inv(primaries).tolist()
         return rgb, metadata
 
     def _load_source_f32(
