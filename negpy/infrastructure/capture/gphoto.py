@@ -1241,8 +1241,10 @@ class GphotoCamera:
         Never raises: a timeout, stopping preview, no running preview or a broken JPEG all
         yield `None`. The current sequence is always returned so the caller can resume.
         """
-        import cv2
+        import io
+
         import numpy as np
+        from PIL import Image
 
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
@@ -1258,7 +1260,7 @@ class GphotoCamera:
                     continue
             if data is not None:
                 try:
-                    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    frame = np.ascontiguousarray(np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))[..., ::-1])
                 except Exception:  # noqa: BLE001 — a corrupt frame must not break the wait
                     frame = None
                 return frame, seq

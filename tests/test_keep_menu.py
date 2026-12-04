@@ -17,7 +17,9 @@ GFX = 11648 * 8736  # a 102 MP body
 def _sidebar(repo=None):
     ctrl = MagicMock()
     ctrl.session.repo = repo if repo is not None else FakeRepo()
-    return ScanlightSidebar(ctrl)
+    w = ScanlightSidebar(ctrl)
+    w._exposure_chosen = True  # these tests are not about metering
+    return w
 
 
 def _pick(combo, data):

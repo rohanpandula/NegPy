@@ -855,7 +855,7 @@ class MainWindow(QMainWindow):
         Suppression keys off which sequence owns this batch (`hot_folder_sequence_active`),
         not the toggle: a manual Add Files while Hot Folder is on still reports."""
         self._batch_title = title
-        lab = self._lab_scan_view
+        lab = getattr(self, "_lab_scan_view", None)
         correcting = lab is not None and lab.active and lab.stage == 1
         self._batch_quiet = not abortable and (self.controller.hot_folder_sequence_active or correcting)
         self.canvas.hud.set_abortable(abortable)

@@ -388,6 +388,8 @@ def test_a_previous_file_the_trash_refuses_is_kept_beside_the_scans(tmp_path):
 def test_without_a_trash_a_re_shot_frame_replaces_its_files_as_before(tmp_path):
     _shoot_twice(tmp_path, None)
     assert not os.path.exists(tmp_path / ".replaced")
+
+
 # ---- Blend: one Bulb exposure with R, G and B lit in turn ----------------------------------
 
 

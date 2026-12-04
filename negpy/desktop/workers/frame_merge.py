@@ -1,4 +1,3 @@
-from negpy.kernel.system.i18n import tr
 import gc
 from functools import partial
 import os

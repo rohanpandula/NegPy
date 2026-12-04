@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import cv2
+import negpy_core
 import numpy as np
 
 #: Shortest side (pixels) below which a preview cannot resolve a frame border.
@@ -66,7 +66,7 @@ def is_clear_film(preview_bgr: np.ndarray) -> bool:
     height, width = preview_bgr.shape[:2]
     if min(height, width) < MIN_SIDE:
         return False
-    gray = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2GRAY)
+    gray = negpy_core.bgr_to_gray(np.ascontiguousarray(preview_bgr, dtype=np.uint8))
     # Stay inside the picture area, away from the holder and perforations.
     interior = gray[int(height * 0.2) : int(height * 0.7), int(width * 0.2) : int(width * 0.8)]
     low, median, high = np.percentile(interior, (2, 50, 98))
@@ -103,7 +103,7 @@ def _smooth(profile: np.ndarray) -> np.ndarray:
     """Gaussian-smooth a 1-D profile while keeping it 1-D."""
     if profile.size == 0:
         return profile
-    return cv2.GaussianBlur(profile.reshape(-1, 1), (1, 5), 1.2).ravel()
+    return negpy_core.gaussian_blur(np.ascontiguousarray(profile, dtype=np.float32).reshape(-1, 1), (1, 5), 1.2).ravel()
 
 
 def _profile(response: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
@@ -214,15 +214,15 @@ def measure_frame_shift(
     if y1 - y0 < 3:
         return _blank(target_x)
 
-    gray = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gray = cv2.GaussianBlur(gray, (5, 5), 1.2)
+    gray = negpy_core.bgr_to_gray(np.ascontiguousarray(preview_bgr, dtype=np.uint8)).astype(np.float32)
+    gray = negpy_core.gaussian_blur(gray, (5, 5), 1.2)
     # The frame should span from target_margin to its mirror, but never more than the
     # physical frame's share of the gate.  Half of that is the centre-to-border distance.
     expected_px = min(width * (1.0 - 2.0 * target_margin), width * FRAME_TO_GATE)
     expected_half = expected_px / 2.0
     centre_target = width / 2.0
 
-    response = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    response = negpy_core.sobel(gray, 1, 0)
     candidates = []
     for polarity in (1, -1):
         left = _measure_edge(polarity * response, y0, y1, x0, x1, width)

@@ -29,7 +29,6 @@ from negpy.infrastructure.capture.gphoto import (
     LiveViewUnsupported,
     list_cameras,
 )
-from negpy.infrastructure.capture.protocol import describe_hardware, has_ir_channel, has_white_channel
 from negpy.infrastructure.capture.factory import open_light
 from negpy.infrastructure.capture.lento_transport import LentoDock
 from negpy.infrastructure.capture.settings import WhiteCaptureMode
@@ -317,6 +316,8 @@ class RollSpacing:
             else:
                 logger.info("auto roll spacing: %.2f mm from %d frames (pitch %.2f mm)", learned, len(values), pitch)
         return pitch if learned is None else learned
+
+
 @dataclass
 class _EarlyAdvance:
     """A film move started while the camera processes a Blend frame, and its `_advance_film` result."""
@@ -636,10 +637,10 @@ class CaptureWorker(QObject):
                 )
                 self.dock_admin_result.emit(action, data)
             elif action == "speeds":
-                light.set_speeds(int(payload["jog"]), int(payload["move"]), payload.get("eject"))  # type: ignore[index]
+                light.set_speeds(int(payload["jog"]), int(payload["move"]), payload.get("eject"))  # type: ignore
                 self.dock_admin_result.emit(action, light.read_settings())
             elif action == "sleep":
-                light.set_sleep(int(payload["seconds"]))  # type: ignore[index]
+                light.set_sleep(int(payload["seconds"]))  # type: ignore
                 self.dock_admin_result.emit(action, light.read_settings())
             elif action == "idle":
                 data = payload if isinstance(payload, dict) else {}

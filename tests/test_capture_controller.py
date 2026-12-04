@@ -391,6 +391,8 @@ def test_a_report_with_no_clipped_colour_records_nothing():
     AppController._on_capture_clipping(c, ["Roll_Frame012_R.raf"], 12, {})
 
     c.session.repo.save_file_settings.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "req_kw,mode",
     [({"blend_capture": True}, "blend"), ({"single_capture": True}, "single"), ({}, None)],

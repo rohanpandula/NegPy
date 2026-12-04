@@ -18,7 +18,7 @@ Eine Ordnerrolle enthält nur die Dateien ihres Ordners. Eine Datei, die du aus 
 
 Um die Bilder im Filmstreifen als Rolle zu speichern, nutze den Filmstreifen. **In Ordnerrolle speichern** macht aus Bildern, die alle aus einem Ordner stammen, die Rolle dieses Ordners. Seine anderen Dateien erscheinen als entfernt. **Als virtuelle Rolle speichern…** behält genau diese Bilder, aus beliebigen Ordnern. In Ordnerrolle speichern macht auch aus einer virtuellen Rolle eines Ordners die Rolle dieses Ordners. Die neue Rolle startet mit den Einstellungen, den Kartensperren und den nur in dieser Rolle gemachten Bearbeitungen der geöffneten Rolle. Ein Bild hat in jeder Rolle, die es enthält, dieselbe Bearbeitung. Rechtsklick → **In dieser Rolle unabhängig bearbeiten** gibt ihm in einer Rolle eine eigene Bearbeitung.
 
-<!-- panel:frames src:c1f54a29 -->
+<!-- panel:frames src:3b970c0d -->
 ### Filmstreifen
 
 Der **Filmstreifen** unter der Arbeitsfläche zeigt die geöffneten Bilder in einer Reihe. Ziehe seinen oberen Rand, um die Bilder zu vergrößern.
@@ -28,10 +28,12 @@ Die Zeile **Rolle** der Werkzeugleiste enthält:
 *   Den Namen der Rolle und die Anzahl der Bilder, der behaltenen und der verworfenen Bilder.
 *   Das **Filterfeld**: Gib einen Teil eines Dateinamens ein oder Begriffe wie `film:portra iso:>=400` (siehe unten). Die Suchschaltfläche oder **Enter** durchsucht die ganze Bibliothek.
 *   **Sortieren**: nach Name, Datum, Szene oder nach Rolle und Bildnummer.
-*   **Bogenfilter**: alle Bilder, nur behaltene, verworfene ausblenden oder nur unmarkierte. Die Schaltfläche ist hervorgehoben, solange ein Filter Bilder ausblendet.
+*   **Bogenfilter**: alle Bilder, nur behaltene, verworfene ausblenden, nur unmarkierte oder Prüfen. Die Schaltfläche ist hervorgehoben, solange ein Filter Bilder ausblendet.
 *   **Rolleneinstellungen** (das Etikett): Ausrüstung und Filmdetails für dieses Bild, die Auswahl oder die Rolle.
 *   **Anwenden**: kopiert gewählte Einstellungen dieses Bildes auf die Auswahl oder die Rolle.
 *   **⋮**: **Dateien hinzufügen…**, **Ordner hinzufügen…**, **In Ordnerrolle speichern**, **Als virtuelle Rolle speichern…**, **Vorschaubilder aktualisieren**, **Hot Folder** (lädt neue Dateien, die ein Scanner im Ordner des neuesten Bildes speichert), **Entladen…**, **Alle entladen…** (leert den Filmstreifen; die Rolle bleibt in der Bibliothek), **Bilder auf Standard zurücksetzen…**, **Entfernte Bilder wiederherstellen…** und **Hilfe zum Filmstreifen…**.
+
+Bilder mit bernsteinfarbener Markierung müssen geprüft werden: **Prüfen** zeigt nur sie, `Alt+Links` und `Alt+Rechts` springen dorthin.
 
 Die Raster-Schaltfläche öffnet den **Leuchttisch** (`Shift+G`): die ganze Rolle in Zeilen, zum Sortieren. Ein Klick wählt ein Bild, ein Doppelklick oder `Enter` öffnet es. Die Werkzeugleiste wirkt auf die gewählten Bilder: **Behalten**, **Verwerfen**, Drehen und Spiegeln, **Auto-Zuschnitt** und **Export**. ⋯ enthält den Rest des Rechtsklick-Menüs. Der Regler **Bilder pro Zeile**, `+` und `-` oder `Ctrl` mit dem Mausrad ändern die Bildgröße. `Esc` geht zurück, ebenso ein Werkzeug oder eine Vorschau auf der Arbeitsfläche.
 
@@ -90,19 +92,20 @@ Die Falte **Messwerte** enthält Zahlen zum Scan. Ein bernsteinfarbener Wert ist
 *   **Reparatur**: Anteil des Bildes, den die Staubentfernung neu geschrieben hat.
 *   **Gamut**: Anteil, den der Proof-Drucker nicht drucken kann, solange du einen Softproof nutzt.
 
-<!-- panel:autocrop src:3047f00d -->
+<!-- panel:autocrop src:79e88594 -->
 ### 4.1 Zuschnitt
 
 Wähle den Teil des Bildes, der bleibt, von Hand oder mit dem Auto-Zuschnitt.
 
 *   **Zeichnen**: Ziehe einen Zuschnitt auf das Bild. Ziehe an einer Ecke, um die Größe zu ändern, im Inneren, um ihn zu verschieben, oder außerhalb des Rahmens, um ihn zu drehen. `Enter` oder **Fertig** behält den Zuschnitt, `Esc` stellt den vorherigen Zuschnitt wieder her. Das **×** entfernt einen gezeichneten Zuschnitt. Beim Zeichnen wird der Auto-Zuschnitt ausgeschaltet.
-*   **Auto-Zuschnitt** (auch in der Leiste des Tabs Geometrie): findet die Ränder des Bildes und schneidet darauf zu.
+*   **Auto-Zuschnitt** (auch in der Leiste des Tabs Geometrie): findet die Ränder des Bildes und schneidet darauf zu. Bei einer gescannten Rolle übernimmt ein Zuschnitt in falscher Größe die Größe der Rolle.
+*   **Passt so**: erscheint, wenn der Auto-Zuschnitt die Filmränder nicht klar sah (bernsteinfarbene Markierung am Vorschaubild). Prüfe den Zuschnitt und entferne die Markierung mit Passt so, Zeichnen oder Zuschnitt-Versatz.
 *   **Verhältnis**: die Form des Zuschnitts, zum Beispiel `3:2` oder `1:1`, passend zum Bild gedreht. **Frei** nutzt die Form, die NegPy findet, und du kannst jeweils eine Seite ziehen. **Erkennen** wählt die nächste Standardform.
 *   **Hilfslinien**: Kompositionslinien, zum Beispiel Drittel, während du zeichnest. Die Dreh-Schaltfläche dreht sie.
 *   **Modus** (Falte Auto-Zuschnitt-Einstellungen): **Nur Bild** schneidet auf das Bild zu. **Filmrand** behält den ganzen Film mit Rand und Perforation.
 *   **Zuschnitt-Versatz** und **Randbeschnitt** (Falte unter Modus): verschieben den Zuschnitt nach innen (positiv) oder außen (negativ) gegenüber dem gefundenen Rand und legen fest, wie weit er in den Filmrand schneidet (Nur Bild). 0% hält am Filmrand an, 100% am Bildrand. Über 100% schneidet ins Bild, um einen weißen Rand zu entfernen.
 *   **Erst ausrichten**: richtet das Bild an seinen Filmkanten aus, bevor der Auto-Zuschnitt es zuschneidet.
-*   **Alle Bilder zuschneiden** (Nur Bild): schneidet alle Bilder zusammen zu. Klare Bilder helfen unklaren, und gezeichnete Zuschnitte bleiben.
+*   **Alle Bilder zuschneiden** (Nur Bild): schneidet alle Bilder zusammen zu. Klare Bilder helfen unklaren, und gezeichnete Zuschnitte bleiben und bestimmen die Größe der übrigen.
 
 Der Auto-Zuschnitt braucht die Scannerlichtquelle oder den Halter als hellsten Teil des Scans. Er lässt ein Bild unverändert, wenn das Bild so hell ist wie die Lichtquelle oder das nächste Bild einen großen Teil einer Seite füllt. Schneide ein solches Bild von Hand zu oder nutze **Filmrand** und schneide nach innen.
 
@@ -265,10 +268,16 @@ Entfernt Staub, Haare und Kratzer. Jede Reparatur wird aus dem sauberen Film dar
 *   **Klonen**: kopiert Film aus einem anderen Bereich über einen Defekt, den Heilen nicht beheben kann. Der erste Klick (oder `Alt`-Klick) wählt die Quelle, danach malst du. **Quelle setzen** wählt eine neue. **Ton anpassen** übernimmt Helligkeit und Farbe um den Defekt. **Stärke** legt fest, wie stark er deckt, **Kantenweichheit**, wie weich seine Kante ist.
 *   **Letzte rückgängig** und **Alle entfernen** entfernen manuelle Reparaturen. Klicke mit der rechten Maustaste auf eine im Bild, um sie zu löschen.
 
-<!-- panel:finish src:0e98fdde -->
+<!-- panel:finish src:445bcea6 -->
 ### 7.2 Finish: Vignette, Bildbühne, Rand
 
 Wie der Abzug präsentiert wird. Die übrigen Regler jedes Effekts erscheinen, sobald sein erster Regler nicht 0 ist.
+
+**Farbwiedergabe**: der Farbverlauf des Abzugs, zuletzt angewendet.
+
+*   **Trichroma (wiederhergestellt)**: der wiederhergestellte Frontier-Abzugslook des SP-500/HR-500.
+*   **Noritsu (wiederhergestellt)**: das wiederhergestellte Ende des LS-600/RD5X, angepasst an Paare von Installateur-Grenzaufträgen.
+*   **Neutral** (Standard): keine Farbwiedergabe des Abzugs. Nutze es für Schwarzweiß oder wenn du anderswo gradest.
 
 *   **Vignette**: **Nachbelichten** dunkelt die Ränder ab (positiv) oder hellt sie auf (negativ). **Größe** legt fest, wie weit sie reicht. **Rundung** reicht von rund (0) bis zur Form des Abzugs (1).
 *   **Ausgefeilte Bildbühne**: **Breite** zeichnet einen rauen schwarzen Rahmen um das Bild, wie eine im Labor breiter gefeilte Negativbühne. **Rauheit**, **Streulicht** (ein graues Glühen außerhalb des Rahmens) und **Ecken** formen ihn.
@@ -585,20 +594,22 @@ NegPy hält macOS und Windows während des Scans wach. Schalte unter Linux vor e
 *   **Bild messen…** (Coolscan): misst die Belichtung an einem Bild und nutzt sie für jeden späteren Scan, damit alle Bilder einer Rolle zusammenpassen. **Entsperren** beendet das. Miss für jede Rolle neu.
 *   **Prescan…** (Plustek): eine schnelle Vorschau des ganzen Bereichs. Ziehe einen Zuschnitt auf, dann liest der nächste Scan nur diesen Bereich.
 
-<!-- panel:scan_camera src:0145e5d1 -->
+<!-- panel:scan_camera src:ceb94780 -->
 ### Kamera
 
-Scannt mit einer Kamera auf einem Reprostativ, per USB im Modus **PC Remote** verbunden (macOS und Linux; sie braucht `python-gphoto2`). Mit einem NegPy-**Scanlight** steuert NegPy auch das Licht. CAMERA_SCANNING.md beschreibt die Einrichtung.
+Verbinde eine USB-Kamera im Modus **PC Remote**. Ein Scanlight oder Lento Dock ergänzt die Lichtsteuerung; die Einrichtung steht in CAMERA_SCANNING.md.
 
-*   **Kamera** / **Licht**: der Verbindungsstatus. Das Licht wird bernsteinfarben, wenn es warm läuft. Unter Linux muss dein Benutzer für das Scanlight in der Gruppe `dialout` sein.
-*   **Live-Ansicht**: ein Livebild der Kamera. Klicke, um die Fokuslupe zu setzen, und fokussiere, bis die **Fokusanzeige** **am Maximum** zeigt. Stelle ISO, Verschlusszeit und Blende hier oder an der Kamera ein. Beim Schließen kehrt das Scanlight in den vorherigen Zustand zurück.
-*   **Histogramm** und **Zebras**: das Histogramm des Bildes und Streifen auf Bereichen kurz vor der Beschneidung, in den Beschneidungsfarben, die Farbsehen festlegt.
-*   **Messen**: stellt die Verschlusszeit so ein, dass der hellste Bereich, der nicht beschnitten werden darf (der klare Film eines Negativs, die Lichter eines Dias), knapp unter der Beschneidung liegt. Miss vor dem ersten Scan. Ohne kalibrierte Vorgabe nutzt ein Scan die Belichtung, die an der Kamera eingestellt ist, und NegPy fragt nach, bevor es ungemessen scannt.
-*   **Scan** nimmt das nächste Bild auf und importiert es. **Neu aufnehmen** (der Wiederholungspfeil) nimmt das letzte Bild erneut auf. Wenn ein Scan beschneidet, zeigt die Statuszeile, wie viel vom Bild beschnitten wurde. Im Fenster der Live-Ansicht scannt `Space` oder `S` und `R` nimmt neu auf. Mit einem Scanlight wählen **R**, **G**, **B** und **IR**, welche Belichtungen Neu aufnehmen wiederholt.
-*   **Aufnahmeverzögerung**: wartet vor der ersten Belichtung, damit sich ein wackliger Tisch beruhigt.
-*   **Licht eingeschaltet lassen** (die Glühbirne): hält das Scanlight nach jedem Scan an, damit du das nächste Bild einrichten kannst.
-*   **Film** (mit einem Lento Dock): was das Dock beim Klick auf Scan tut. **Nächstes Bild** transportiert den Film nach jedem Scan um ein Bild. **Ganzer Streifen** scannt jedes Bild und wirft den Streifen dann aus; Stopp beendet den Lauf. Neu aufnehmen bewegt den Film nie. **Auswerfen** transportiert den Streifen heraus. Die Taste S des Docks wirkt wie Scan.
-*   **Flat Field aufnehmen**: nimmt nach dem Auswerfen eines ganzen Streifens das leere Dock auf und speichert es als Flat-Field-Profil der Rolle.
+Die **Lab-Scan-Ansicht** hat zwei Stufen: **Scan** nutzt Live View und Tastatur-Transport, **Korrigieren** die aufgenommene Rolle oder Sitzung. CMY- und Dichte-Änderungen gelten nur für das aktuelle Bild. **Auf nächstes kopieren** und **Auf Rolle / Sitzung anwenden** kopieren diese Korrekturen ausdrücklich und lassen andere Einstellungen unverändert.
+
+Beim **Lento Dock** wähle das Filmformat und **Einlegen** bei freien Sensoren. Bildschritte, Schieben oder **Ausrichten** zentrieren den Film. **Auto-Ausrichtung** zentriert vor der Aufnahme. **Auto-Rolle** läuft nach jedem Transport weiter. **Erwartete Bilder** ist die Bildzahl des Streifens im Filmfenster. Auto-Rolle zählt die Bilder, die sie scannt, ab ihrem Start oder dem letzten Rollenende, und hält nicht vor dieser Zahl an. **Unbekannt** überlässt das Rollenende dem Dock. **Ende ausfahren** leert das Filmfenster am Rollenende. **Stopp** bricht Bewegung und wartende Scans ab. Nach einer unterbrochenen Kommunikation prüfe den Film und wähle **Neu verbinden**, dann starte Scan bewusst.
+
+Die **Live View** zeigt den Zuschnitt automatisch vorab. Bewegung löscht die alte Hilfslinie; neue Bilder berechnen sie neu. Auto-Rolle nutzt eine Kontur, sonst wird der verworfene Bereich schattiert. Gespeicherte RAWs erhalten eine Zuschnittsberechnung in voller Auflösung. **Drehen**, **Spiegeln** und **Ansicht zurücksetzen** wirken nur auf die Vorschau, einschließlich Überlagerungen und Fokusklicks. Optionales **CV-Peaking** markiert Kanten magenta. Das Kamera-Peaking bleibt sichtbar, wenn es in der USB-Vorschau enthalten ist; schalte es zum Vergleich an der Kamera aus. Auch Korn und Rauschen können Peaking auslösen: prüfe die Fokusanzeige und die vergrößerte Ansicht.
+
+**Scan** nimmt auf und importiert; **Neu aufnehmen** wiederholt ohne Weitertransport. **Licht eingeschaltet lassen** stellt nach Erfolg das Licht zum Einrichten wieder her.
+
+**Weitere Dock-Steuerung** enthält Basismessung, Speicherung des Referenzlichts und experimentelles Dock-getaktetes RGB. Nutze die normale Zeitsteuerung, falls die Sequenz scheitert. **Diagnose** liest Geschwindigkeiten, Ruhezustand, Arbeitslicht und festen Abstand vom Dock zurück und enthält einen Fensterplaner. NegPy aktualisiert keine Firmware.
+
+In **Korrigieren** zeigt **Kontaktbogen…** filmmaterialbasierte Filmränder vorab, anhand der Metadaten der Rolle. **Exportieren…** bietet fertige Fotos, flache Master zum Gradieren oder lineare Scandaten und öffnet dann Format-, Farbprofil- und Umfangseinstellungen. Voreinstellungen und Softproof sind im selben Menü.
 
 <!-- panel:scan_light src:6e486298 -->
 ### Vorgabe
@@ -618,15 +629,25 @@ Sichtbar, solange ein Scanlight verbunden ist. Eine Vorgabe enthält die Lichtwe
 *   **IR-Verschlusszeit** und **Infrarot** (Lichter mit Infrarot-LEDs): fügt jedem Scan eine Infrarotbelichtung für die Staubentfernung hinzu, gespeichert als `_IR`-Datei. Es braucht eine Kamera, die Infrarot sieht (Vollspektrum oder umgebaut), und manuellen Fokus. Nur für Farbfilm.
 *   **Kanalverzögerung**: eine Pause zwischen den Belichtungen für Rot, Grün und Blau, für Kameras, die sie brauchen.
 
-<!-- panel:scan_output src:3015443a -->
+<!-- panel:scan_output src:22e262be -->
 ### Ausgabe
 
-Gilt für beide Scanner.
+Ordner und Rolle gelten für beide Scanner. Behalten und Größe sind für die Kamera.
 
 *   **Ordner**: wo die Scans gespeichert werden.
 *   **Scan als Rolle**: der Ordner öffnet sich als Rolle, und die Bilder erscheinen beim Speichern.
 *   **Ordner als Rolle**: Scans landen im Ordner selbst. Aus schreibt in einen Unterordner **Rolle**, und ein neuer Rollenname beginnt eine neue Rolle. **+** neben Rolle springt zum nächsten Namen (`Roll001` zu `Roll002`).
+*   **Einlegen** am Lento Dock startet nach einem Rollenende oder Auswerfen die nächste Rolle. **Rolle** zählt hoch (`Roll 7` zu `Roll 8`) mit eigenem Ordner, die Bilder zählen ab 1. Behalten, Größe, Kamera, Objektiv und Filmsorte bleiben. Jedes andere **Einlegen** behält die Rolle.
+*   **Neu scannen** (Rechtsklick auf ein Bild oder neben Neu aufnehmen) spult das Dock zurück und nimmt ein Bild dieser Rolle erneut auf, mit seiner Bearbeitung. Ist sein Streifen draußen, lege ihn ein und drücke **Scan**.
 *   **Format** und **Dateiname** (Filmscanner): TIFF oder TIFF (mono) für S/W, und das Muster für den Dateinamen (`{{ date }}`, `{{ seq }}`).
+*   **Behalten** (Kamera, Trichrome): was jedes gescannte Bild auf der Festplatte hinterlässt.
+    *   **RAW-Dateien**: die drei RAW-Dateien, wie aufgenommen.
+    *   **TIFF-Negativ**: ein 16-Bit-TIFF. Die RAW-Dateien kommen in den Papierkorb.
+    *   **TIFF-Negativ + JPEG**: das TIFF und das fertige Bild als JPEG.
+    *   **Nur JPEG**: nur das JPEG. Die RAW-Dateien kommen in den Papierkorb, das Negativ lässt sich nicht erneut bearbeiten, und das Bild verlässt den Filmstreifen.
+*   **Größe** (Kamera, Trichrome): verkleinert TIFF und JPEG auf 50, 25 oder 12 Megapixel. Es nennt nur Größen unter der der Kamera und vergrößert nie. **Voll** behält alle Pixel. Es wartet auf eine Auswahl bei Behalten, die ein TIFF oder JPEG erzeugt.
+
+NegPy konvertiert ein Bild nach dem anderen im Hintergrund, Scan und Auto-Rolle warten nie. Das JPEG folgt dem Tab Export. Schlägt eine Konvertierung fehl, bleiben die RAW-Dateien, und das Bild erhält im Filmstreifen eine bernsteinfarbene Markierung.
 
 <!-- panel:scan_strip src:135ca0e1 -->
 ### Streifenvorschau

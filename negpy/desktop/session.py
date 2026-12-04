@@ -537,6 +537,8 @@ def needs_a_look(asset: Dict[str, Any]) -> bool:
 def flagged_count(assets: Collection[Dict[str, Any]]) -> int:
     """How many of *assets* need a look: the number on the Roll row's Needs You button."""
     return sum(1 for asset in assets if needs_a_look(asset))
+
+
 def _stitch_summary(asset: Dict[str, Any]) -> str:
     """The part count, then one file name per part. A Trichrome part shows by its red file only."""
     parts = [asset["path"], *asset["stitch_paths"]]

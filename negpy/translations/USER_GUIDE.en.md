@@ -169,7 +169,7 @@ The toolbar's **Roll** row holds:
 *   The roll's name and count of frames, keepers and rejects.
 *   The **filter box**: type part of a file name, or terms such as `film:portra iso:>=400` (below). The search button, or **Enter**, searches the whole library.
 *   **Sort**: name, date, scene or frame number.
-*   **Sheet filter**: all frames, keepers only, hide rejected, unmarked only, or Needs You. The button is highlighted while a filter hides frames.
+*   **Sheet filter**: all frames, keepers, hide rejected, unmarked, or Needs You. The button is highlighted while a filter hides frames.
 *   **Roll Settings** (the tag): gear and film details for this frame, the selection or the roll.
 *   **Apply**: copies chosen settings of this frame to the selection or the roll.
 *   **⋮**: **Add Files…**, **Add Folder…**, **Save to Folder Roll**, **Save as Virtual Roll…**, **Update Thumbnails**, **Hot Folder** (loads new files that a scanner saves in the newest frame's folder), **Unload…**, **Unload All…** (empties the Film Strip; the roll stays in the Library), **Reset Frames to Defaults…**, **Restore Removed Frames…** and **Film Strip Guide…**.
@@ -272,7 +272,7 @@ Choose the part of the picture to keep, by hand or with Auto Crop.
 
 *   **Draw**: drag a crop on the picture. Drag a corner to resize it, the inside to move it, or outside the box to rotate. `Enter` or **Done** keeps the crop, and `Esc` puts back the crop you had before. The **×** removes a crop you drew. Drawing turns Auto Crop off.
 *   **Auto Crop** (also on the Geometry tab's bar): finds the edges of the picture and crops to them. On a scanned roll, a crop of the wrong size takes the roll's size.
-*   **Looks Right**: shows when Auto Crop could not see the film edges clearly. The thumbnail has an amber crop mark, and the crop is loose, came from an earlier frame or follows the roll. Check it, then click Looks Right to remove the mark. Drawing a crop or moving Crop Offset also removes it.
+*   **Looks Right**: shows when Auto Crop could not see the film edges clearly; the thumbnail has an amber crop mark. Check the crop, then click it. Drawing a crop or moving Crop Offset also removes the mark.
 *   **Ratio**: the crop shape, such as `3:2` or `1:1`, turned to fit the frame. **Free** uses the shape NegPy finds, and you can drag one side at a time. **Detect** picks the nearest standard shape.
 *   **Guide**: composition lines, such as thirds, while you draw. The rotate button turns them.
 *   **Mode** (Auto Crop Settings fold): **Image only** crops to the picture. **Film edge** keeps the whole film with its border and holes.
@@ -842,16 +842,6 @@ NegPy keeps macOS and Windows awake while it scans. On Linux, turn off automatic
 
 Connect a USB camera in **PC Remote** mode. A Scanlight or Lento Dock adds light control; see CAMERA_SCANNING.md for setup.
 
-*   **Camera** / **Light**: the connection status. The light turns amber when it runs warm. On Linux, the Scanlight needs your user in the `dialout` group.
-*   **Live View**: a live picture from the camera. Click to place the focus magnifier, and focus until the **Focus meter** reads **at peak**. Set ISO, shutter and aperture here or on the camera. When it closes, the Scanlight goes back to how it was before.
-*   **Histogram** and **Zebras**: the frame's histogram, and stripes on parts that are about to clip, in the clipping colors that Color vision sets.
-*   **Meter**: sets the shutter so the brightest part that must not clip (a negative's clear film, a slide's highlights) lands just under clipping. Meter before the first scan. Without a calibrated preset, a scan uses the exposure set on the camera, and NegPy asks before it scans unmetered.
-*   **Scan** shoots the next frame and imports it; **Retake** (the redo arrow) shoots the last frame again. When a scan clips, the status line tells you how much of the picture clipped. In the Live View window, `Space` or `S` scans and `R` retakes. With a Scanlight, **R**, **G**, **B** and **IR** pick which exposures Retake repeats.
-*   **Capture Delay**: waits before the first exposure, so a shaky table can settle.
-*   **Keep Light On** (the bulb): keeps the Scanlight lit after each scan, so you can frame the next shot.
-*   **Film** (with a Lento Dock): what the dock does when you click Scan. **Next Frame** moves the film one frame after each scan. **Whole Strip** scans every frame, then ejects the strip; Stop ends it. Retake never moves the film. **Eject** moves the strip out. The dock's S button works as Scan.
-*   **Shoot Flat Field**: after a whole strip ejects, shoots the empty dock and saves it as the roll's Flat Field profile.
-
 **Lab Scan View** has two stages: **Scan** uses live view and keyboard transport; **Correct** uses the captured roll or session. CMY/density edits affect only the current frame. **Copy to next** and **Apply to roll / session** copy those corrections explicitly, preserving other settings.
 
 With a **Lento Dock**, select the film format and **Insert** with clear sensors. Use frame steps, nudges or **Align** to centre the film. **Auto-align** centres before capture. **Auto Roll** continues after each advance. **Expected frames** is how many frames the strip in the gate has. Auto Roll counts the frames it scans, from its start or from the last roll end. It does not stop before that count. **Unknown** leaves the roll end to the Dock. **Clear tail** clears the gate at roll end. **Stop** cancels movement and queued scans. After interrupted communication, check the film and **Reconnect**, then start Scan deliberately.
@@ -865,10 +855,9 @@ With a **Lento Dock**, select the film format and **Insert** with clear sensors.
 In **Correct**, **Contact sheet…** previews stock-based film edges using the roll’s Metadata. **Export…** offers finished photos, flat masters for grading, or linear scan data, then opens format, color-profile and scope settings. Presets and soft proof are in the same menu.
 
 <!-- panel:scan_light -->
-### Light
+### Preset
 
-Shown while a Scanlight or Lento Dock is connected. The LED levels, the camera exposure and the infrared row sit on a rail under the preset dropdown: they are the preset's values. Channel Delay, below the rail, is a setting of the rig.
-
+Shown while a Scanlight is connected. A preset holds the light levels and the camera exposure for one kind of film.
 
 *   **Preset**: the light and exposure for each scan. **+** adds one in three ways:
     *   **Built-in Presets**: ready to use, with no calibration: **White Light**, **White Light + IR**, **Trichrome** and **Trichrome + IR**. They use the camera's exposure, which the meter sets. White Light needs a Scanlight with a white LED (v4, Big Scanlight).

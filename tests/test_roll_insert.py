@@ -108,6 +108,7 @@ def _sidebar(tmp_path, roll="PoolDayROll2", shot=3):
     controller = MagicMock()
     controller.session.repo.get_global_setting.return_value = {}
     w = ScanlightSidebar(controller)
+    w._exposure_chosen = True  # these tests are not about metering
     w.output.folder_edit.setText(str(tmp_path))
     w.output.folder_roll_btn.setChecked(False)
     w.output.roll_edit.setText(roll)

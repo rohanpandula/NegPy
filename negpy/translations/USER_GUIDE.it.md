@@ -158,7 +158,7 @@ Un rullino-cartella contiene solo i file della propria cartella. Un file che agg
 
 Per salvare come rullino i fotogrammi della Striscia pellicola, usa la Striscia pellicola. **Salva nel rullino-cartella** rende i fotogrammi che provengono tutti da una cartella il rullino di quella cartella; gli altri suoi file risultano rimossi. **Salva come rullino virtuale…** conserva esattamente questi fotogrammi, da qualsiasi cartella. Salva nel rullino-cartella trasforma anche un rullino virtuale di una sola cartella nel rullino di quella cartella. Il nuovo rullino parte con le impostazioni, i blocchi dei riquadri e le modifiche fatte solo nel rullino aperto. Un fotogramma ha un'unica modifica in ogni rullino che lo contiene; clic destro → **Modifica in modo indipendente in questo rullino** gli dà una modifica propria in un rullino.
 
-<!-- panel:frames src:c1f54a29 -->
+<!-- panel:frames src:3b970c0d -->
 ### Striscia pellicola
 
 La **Striscia pellicola** sotto l'area di lavoro mostra i fotogrammi aperti in una riga. Trascinane il bordo superiore per ingrandire i fotogrammi.
@@ -168,7 +168,7 @@ La riga **Rullino** della barra degli strumenti contiene:
 *   Il nome del rullino e il numero di fotogrammi, di quelli da tenere e di quelli scartati.
 *   La **casella del filtro**: digita parte di un nome file, oppure termini come `film:portra iso:>=400` (vedi sotto). Il pulsante di ricerca, o **Invio**, cerca nell'intera libreria.
 *   **Ordina**: nome, data, scena o numero di fotogramma.
-*   **Filtro foglio**: tutti i fotogrammi, solo da tenere, nascondi scartati, oppure solo non contrassegnati. Il pulsante è evidenziato mentre un filtro nasconde dei fotogrammi.
+*   **Filtro foglio**: tutti i fotogrammi, solo da tenere, nascondi scartati, solo non contrassegnati, oppure Da controllare. Il pulsante è evidenziato mentre un filtro nasconde dei fotogrammi.
 *   **Impostazioni del rullino** (l'etichetta): attrezzatura e dettagli della pellicola per questo fotogramma, per la selezione o per il rullino.
 *   **Applica**: copia le impostazioni scelte di questo fotogramma sulla selezione o sul rullino.
 *   **⋮**: **Aggiungi file…**, **Aggiungi cartella…**, **Salva nel rullino-cartella**, **Salva come rullino virtuale…**, **Aggiorna miniature**, **Cartella monitorata** (carica i nuovi file che uno scanner salva nella cartella del fotogramma più recente), **Chiudi…**, **Chiudi tutti…** (svuota la Striscia pellicola; il rullino resta nella Libreria), **Reimposta i fotogrammi ai valori predefiniti…**, **Ripristina fotogrammi rimossi…** e **Guida alla Striscia pellicola…**.
@@ -196,6 +196,14 @@ I termini si combinano: `film:portra iso:>=400 -rejected:`. I termini dei metada
 Fai clic destro su un fotogramma, o usa le scorciatoie, per **Tenerlo** (un segno di spunta) o **Scartarlo** (una croce; il fotogramma si attenua e le esportazioni in lotto lo saltano). I tuoi file non cambiano mai.
 
 Un segno a forma di pellicola nell'angolo in alto a destra indica che il fotogramma stampa sulla media del rullino; è ambra quando il colore del fotogramma è lontano da quella media. Un segno a forma di immagine accanto indica che il fotogramma mantiene un valore proprio in un riquadro della scheda Rullino, quindi una modifica al rullino non lo raggiunge; passaci sopra per vedere quali riquadri. Un segno nell'angolo in basso a sinistra indica che il fotogramma è costruito da più file (un'unione, una fusione HDR, una tricromia o un mezzo formato), oppure che è stato scattato con un'acquisizione a Miscela o a Esposizione singola; passaci sopra per il nome. Un punto esclamativo indica che il file non si è aperto (fai clic per riprovare); un piccolo punto ambra indica che la miniatura non è aggiornata.
+
+Un segno rotondo nell'angolo in alto a destra, con un punto ambra in un anello, indica che il fotogramma è nettamente più morbido del resto del suo rullino di acquisizione. NegPy legge una volta l'anteprima di ogni fotogramma e confronta i fotogrammi di un rullino non appena ne ha letti quattro: un fotogramma sotto il 70% della nitidezza tipica del rullino viene contrassegnato. Vede lo sfocato più largo di circa un pixel dell'anteprima da 1600 px, quindi una leggera mancanza di fuoco non compare. Apri il fotogramma e controllalo, poi fai clic su **Fuoco corretto** nella scheda Fotogramma per rimuovere il segno; nessun controllo successivo lo rimette.
+
+Un segno rotondo nell'angolo in alto a destra, con un cerchio ambra riempito a metà, indica che un colore è stato tosato quando la fotocamera ha scansionato il fotogramma: l'esposizione era troppo chiara per il sensore. La scheda Fotogramma nomina i colori, ad esempio «Tosatura: rosso, blu.». Controlla le alte luci, poi fai clic su **Va bene** nella scheda Fotogramma per rimuovere il segno definitivamente.
+
+Un segno rotondo nell'angolo in alto a destra, con un punto esclamativo ambra, indica che NegPy non ha potuto convertire il fotogramma nel TIFF o nel JPEG richiesto da **Tieni** (scheda Scansione, riquadro Uscita). La scheda Fotogramma ne indica il motivo, ad esempio «Conversione non riuscita: disco pieno. I file RAW restano.». Fai clic su **Riprova** per convertire di nuovo il fotogramma. Il segno resta finché la conversione non termina. **Chiudi** rimuove il segno e lascia il fotogramma come file RAW.
+
+I fotogrammi con un segno ambra vanno controllati. Finché ne esiste uno, la riga Rullino della barra degli strumenti mostra **Da controllare** con il loro numero. Fai clic per mostrare solo quei fotogrammi. Le sue frecce, `Alt+Sinistra` e `Alt+Destra`, aprono il fotogramma da controllare precedente e successivo. **Va bene** (riquadro Ritaglio, o scheda Fotogramma per la tosatura), **Fuoco corretto** e **Chiudi** (scheda Fotogramma) tolgono un segno e aprono il successivo.
 
 Il menu del clic destro inoltre copia, incolla e reimposta le impostazioni, le applica ad altri fotogrammi, rianalizza i fotogrammi ([§10.3](#103-misurazione-negativo--positivo)), mette la selezione sulla media del rullino o la riporta sulla propria misura, mostra il file nella sua cartella e sposta i file nel Cestino (la modifica resta).
 
@@ -256,19 +264,20 @@ La sezione **Letture** contiene numeri sulla scansione. Un valore ambra è un av
 
 Due riquadri: **Ritaglio** stabilisce la parte dell'immagine che conservi, e **Raddrizza** la ruota e la livella. Entrambi contengono i valori propri di questo fotogramma. Il loro pulsante **Applica ai fotogrammi** li copia sulla selezione o sull'intero rullino ([§1](#fotogramma-o-rullino)).
 
-<!-- panel:autocrop src:3047f00d -->
+<!-- panel:autocrop src:79e88594 -->
 ### 4.1 Ritaglio
 
 Scegli la parte dell'immagine da conservare, a mano o con il Ritaglio automatico.
 
 *   **Disegna**: trascina un ritaglio sull'immagine. Trascina un angolo per ridimensionarlo, l'interno per spostarlo o fuori dal riquadro per ruotarlo. `Invio` o **Fatto** conserva il ritaglio, e `Esc` ripristina il ritaglio precedente. La **×** rimuove un ritaglio che hai disegnato. Disegnare disattiva il Ritaglio automatico.
-*   **Ritaglio automatico** (anche sulla barra della scheda Geometria): trova i bordi dell'immagine e ritaglia su di essi.
+*   **Ritaglio automatico** (anche sulla barra della scheda Geometria): trova i bordi dell'immagine e ritaglia su di essi. In un rullino scansionato, un ritaglio di dimensioni sbagliate prende le dimensioni del rullino.
+*   **Va bene**: compare quando il Ritaglio automatico non ha visto chiaramente i bordi della pellicola. La miniatura ha un segno di ritaglio ambra, e il ritaglio è largo, deriva da un fotogramma precedente o segue il rullino. Controllalo, poi fai clic su Va bene per rimuovere il segno. Anche disegnare un ritaglio o muovere Scostamento del ritaglio lo rimuove.
 *   **Proporzioni**: la forma del ritaglio, come `3:2` o `1:1`, ruotata per adattarsi al fotogramma. **Libero** usa la forma che trova NegPy, e puoi trascinare un lato alla volta. **Rileva** sceglie la forma standard più vicina.
 *   **Guida**: linee di composizione, come i terzi, mentre disegni. Il pulsante di rotazione le ruota.
 *   **Modalità** (sezione Impostazioni del ritaglio automatico): **Solo immagine** ritaglia sull'immagine. **Bordo della pellicola** conserva l'intera pellicola con il suo bordo e le perforazioni.
 *   **Scostamento del ritaglio** e **Rifinitura del bordo pellicola** (sezione sotto Modalità): spostano il ritaglio all'interno (positivo) o all'esterno (negativo) del bordo trovato, e stabiliscono quanto entra nel bordo della pellicola (Solo immagine). 0% si ferma al bordo della pellicola e 100% al bordo dell'immagine; oltre il 100% entra nell'immagine per eliminare un bordo bianco.
 *   **Prima squadra**: raddrizza il fotogramma sui bordi della pellicola prima che il Ritaglio automatico lo ritagli.
-*   **Ritaglia tutti i fotogrammi** (Solo immagine): ritaglia tutti i fotogrammi insieme. I fotogrammi nitidi aiutano quelli incerti, e i ritagli che hai disegnato restano.
+*   **Ritaglia tutti i fotogrammi** (Solo immagine): ritaglia tutti i fotogrammi insieme. I fotogrammi nitidi aiutano quelli incerti, e i ritagli che hai disegnato restano e stabiliscono le dimensioni degli altri.
 
 Il Ritaglio automatico richiede che la luce dello scanner o il supporto sia la parte più luminosa della scansione. Lascia stare un fotogramma quando l'immagine è luminosa quanto la luce, o quando il fotogramma successivo occupa gran parte di un lato. Ritaglia a mano un fotogramma del genere, oppure usa **Bordo della pellicola** e rifila verso l'interno.
 
@@ -447,10 +456,16 @@ Rimuove polvere, peli e graffi. Ogni riparazione viene ricostruita dalla pellico
 *   **Clona**: copia la pellicola da un'altra area sopra un difetto che il Correttivo non può riparare. Il primo clic (o `Alt`+clic) sceglie la sorgente; poi dipingi. **Imposta sorgente** ne sceglie una nuova. **Adegua il tono** prende la luminosità e il colore attorno al difetto. **Intensità** stabilisce quanto copre, **Sfumatura** quanto è morbido il suo bordo.
 *   **Annulla l'ultimo** e **Cancella tutto** rimuovono le riparazioni manuali; fai clic destro su una di esse sull'immagine per eliminarla.
 
-<!-- panel:finish src:0e98fdde -->
+<!-- panel:finish src:445bcea6 -->
 ### 7.2 Rifinitura: vignettatura, portanegativi, bordo
 
 Come viene presentata la stampa. Gli altri cursori di ogni effetto compaiono quando il suo primo cursore non è a 0.
+
+**Scienza del colore**: la risposta cromatica della stampa, applicata per ultima.
+
+*   **Trichroma (recuperato)**: il look di stampa Frontier SP-500/HR-500 recuperato.
+*   **Noritsu (recuperato)**: la coda LS-600/RD5X recuperata, adattata su coppie di lavori al confine dell'installatore.
+*   **Neutro** (predefinito): nessuna risposta cromatica della stampa. Usalo per il bianco e nero, o quando fai la color correction altrove.
 
 *   **Vignettatura**: **Bruciatura** scurisce (positivo) o schiarisce (negativo) i bordi. **Dimensioni** stabilisce fin dove si estende. **Arrotondamento** va dalla forma rotonda (0) alla forma della stampa (1).
 *   **Portanegativi limato**: **Larghezza** disegna una cornice nera irregolare attorno all'immagine, come fa un portanegativi da camera oscura limato per allargarlo. **Ruvidità**, **Riflesso** (un alone grigio fuori dalla cornice) e **Angoli** la modellano.
@@ -821,20 +836,22 @@ NegPy tiene svegli macOS e Windows durante la scansione. Su Linux, disattiva la 
 *   **Misura fotogramma…** (Coolscan): misura l'esposizione su un fotogramma e la usa per ogni scansione successiva, così tutti i fotogrammi di un rullino corrispondono. **Sblocca** la termina. Misura di nuovo per ogni rullino.
 *   **Prescansione…** (Plustek): una rapida anteprima completa. Trascina un ritaglio, e la scansione successiva legge solo quell'area.
 
-<!-- panel:scan_camera src:0145e5d1 -->
+<!-- panel:scan_camera src:ceb94780 -->
 ### Fotocamera
 
-Esegue la scansione con una fotocamera su uno stativo di riproduzione, collegata via USB in modalità **PC Remote** (macOS e Linux; richiede `python-gphoto2`). Con uno **Scanlight** di NegPy, NegPy controlla anche la luce. CAMERA_SCANNING.md spiega la configurazione.
+Collega una fotocamera USB in modalità **PC Remote**. Uno Scanlight o un Lento Dock aggiunge il controllo della luce; vedi CAMERA_SCANNING.md per la configurazione.
 
-*   **Fotocamera** / **Luce**: lo stato della connessione. La luce diventa ambra quando si scalda. Su Linux, lo Scanlight richiede che il tuo utente sia nel gruppo `dialout`.
-*   **Live View**: un'immagine dal vivo dalla fotocamera. Fai clic per collocare la lente di messa a fuoco, e metti a fuoco finché l'**Indicatore di fuoco** non segna **al massimo**. Imposta ISO, otturatore e diaframma qui o sulla fotocamera. Quando si chiude, lo Scanlight torna com'era prima.
-*   **Istogramma** e **Zebre**: l'istogramma del fotogramma, e strisce sulle parti che stanno per essere tosate, nei colori di tosatura impostati da Visione dei colori.
-*   **Esposimetro**: imposta l'otturatore in modo che la parte più luminosa che non deve essere tosata (la pellicola trasparente di un negativo, le alte luci di una diapositiva) cada appena sotto la tosatura. Misura prima della prima scansione. Senza una preimpostazione calibrata, una scansione usa l'esposizione impostata sulla fotocamera, e NegPy chiede conferma prima di eseguire una scansione non misurata.
-*   **Scansiona** scatta il fotogramma successivo e lo importa; **Riprendi** (la freccia di ripetizione) scatta di nuovo l'ultimo fotogramma. Quando una scansione viene tosata, la riga di stato indica quanta parte dell'immagine è tosata. Nella finestra del Live View, `Spazio` o `S` esegue la scansione e `R` riprende. Con uno Scanlight, **R**, **G**, **B** e **IR** scelgono quali esposizioni Riprendi ripete.
-*   **Ritardo di acquisizione**: attende prima della prima esposizione, così un tavolo traballante può assestarsi.
-*   **Luce sempre accesa** (la lampadina): tiene acceso lo Scanlight dopo ogni scansione, così puoi inquadrare lo scatto successivo.
-*   **Pellicola** (con un Lento Dock): cosa fa il caricatore quando fai clic su Scansiona. **Fotogramma successivo** fa avanzare la pellicola di un fotogramma dopo ogni scansione. **Intera striscia** scansiona ogni fotogramma, poi espelle la striscia; Ferma la termina. Riprendi non sposta mai la pellicola. **Espelli** fa uscire la striscia. Il pulsante S del caricatore funziona come Scansiona.
-*   **Scatta Campo piatto**: dopo l'espulsione di un'intera striscia, fotografa il caricatore vuoto e lo salva come profilo di Campo piatto del rullino.
+**Lab Scan View** ha due fasi: **Scansiona** usa il Live View e il trasporto da tastiera; **Correzione** usa il rullino o la sessione acquisiti. Le modifiche CMY/densità riguardano solo il fotogramma corrente. **Copia sul successivo** e **Applica a rullino / sessione** copiano esplicitamente quelle correzioni, lasciando intatte le altre impostazioni.
+
+Con un **Lento Dock**, scegli il formato della pellicola e **Inserisci** con i sensori liberi. Usa i passi tra fotogrammi, gli spostamenti fini o **Allinea** per centrare la pellicola. **Allineamento automatico** centra prima dell'acquisizione. **Avanzamento automatico** prosegue dopo ogni avanzamento. **Fotogrammi previsti** è quanti fotogrammi ha la striscia nella finestra. L'Avanzamento automatico conta i fotogrammi che scansiona, dal suo avvio o dall'ultima fine del rullino, e non si ferma prima di quel numero. **Sconosciuto** lascia la fine del rullino al Dock. **Svuota la coda** libera la finestra a fine rullino. **Ferma** annulla il movimento e le scansioni in coda. Dopo una comunicazione interrotta, controlla la pellicola e **Ricollega**, poi avvia Scansiona di proposito.
+
+Il **Live View** mostra in anteprima il ritaglio in automatico. Il movimento cancella la vecchia guida; i nuovi fotogrammi la ricalcolano. L'Avanzamento automatico usa un contorno; altrimenti l'area scartata è ombreggiata. Ai RAW salvati viene applicato un calcolo del ritaglio a piena risoluzione. **Ruota**, **Specchia** e **Reimposta vista** agiscono solo sull'anteprima, comprese sovrapposizioni e clic di messa a fuoco. Il **Peaking CV** facoltativo segna i bordi in magenta. Il peaking della fotocamera resta visibile se incluso nell'anteprima USB; disattivalo sulla fotocamera per confrontare. Anche grana e rumore possono dare peaking: controlla l'indicatore di fuoco e la vista ingrandita.
+
+**Scansiona** acquisisce e importa; **Riprendi** ripete senza avanzare. **Luce sempre accesa** ripristina la luce di inquadratura dopo un successo.
+
+**Altri controlli del Dock** contiene la misurazione della base, il salvataggio della luce di riferimento e l'RGB temporizzato dal Dock (sperimentale). Se la sequenza non riesce, usa i tempi normali. **Diagnostica** rilegge dal Dock velocità, stop, luce di lavoro e passo fisso, e include un pianificatore della finestra. NegPy non aggiorna il firmware.
+
+In **Correzione**, **Provino a contatto…** mostra in anteprima i bordi della pellicola basati sulla pellicola, usando i Metadati del rullino. **Esporta…** offre foto finite, master piatti per la color correction o dati di scansione lineari, poi apre le impostazioni di formato, profilo colore e ambito. Preimpostazioni e prova a video sono nello stesso menu.
 
 <!-- panel:scan_light src:6e486298 -->
 ### Preimpostazione
@@ -854,15 +871,25 @@ Compare mentre è collegato uno Scanlight. Una preimpostazione contiene i livell
 *   **Otturatore IR** e **Infrarosso** (luci con LED a infrarossi): aggiunge a ogni scansione un'esposizione a infrarossi per la rimozione della polvere, salvata come file `_IR`. Richiede una fotocamera che veda l'infrarosso (a spettro completo o convertita) e la messa a fuoco manuale. Solo pellicola a colori.
 *   **Ritardo tra i canali**: una pausa tra le esposizioni rossa, verde e blu, per le fotocamere che ne hanno bisogno.
 
-<!-- panel:scan_output src:3015443a -->
+<!-- panel:scan_output src:22e262be -->
 ### Uscita
 
-Condiviso da entrambi gli scanner.
+Cartella e rullino sono condivisi da entrambi gli scanner. Tieni e Dimensioni valgono per la fotocamera.
 
 *   **Cartella**: dove vengono salvate le scansioni.
 *   **Scansiona come rullino**: la cartella si apre come rullino, e i fotogrammi si caricano man mano che vengono salvati.
 *   **Cartella come rullino**: le scansioni vanno nella cartella stessa. Se disattivato, scrive in una sottocartella **Rullino**, e un nuovo nome di Rullino avvia un nuovo rullino. **+** accanto a Rullino passa al nome successivo (da `Roll001` a `Roll002`).
+*   **Inserisci** sul Lento Dock avvia il rullino successivo dopo una fine del rullino o un'espulsione. **Rullino** sale di uno (`Roll 7` diventa `Roll 8`, `Summer` diventa `Summer 2`) con la propria cartella, e i fotogrammi ripartono da 1. Tieni, Dimensioni, fotocamera, obiettivo e pellicola restano. Rinomina **Rullino** prima di scansionare, se serve. Qualsiasi altro **Inserisci** mantiene il rullino.
+*   **Ripeti scansione** (clic destro su un fotogramma, o accanto a Riprendi) riavvolge il Dock e scatta di nuovo un fotogramma di questo rullino, mantenendone la modifica. Se la sua striscia è fuori, inseriscila e premi **Scansiona**.
 *   **Formato** e **Nome file** (scanner per pellicola): TIFF, oppure TIFF (mono) per il B/N, e il modello del nome file (`{{ date }}`, `{{ seq }}`).
+*   **Tieni** (fotocamera, Tricromia): cosa lascia su disco ogni fotogramma scansionato.
+    *   **File RAW**: i tre file RAW, come scattati.
+    *   **Negativo TIFF**: un TIFF a 16 bit. I file RAW vanno nel Cestino.
+    *   **Negativo TIFF + JPEG**: il TIFF, e l'immagine finita come JPEG.
+    *   **Solo JPEG**: solo il JPEG. I file RAW vanno nel Cestino, quindi il negativo non potrà più essere modificato, e il fotogramma esce dalla Striscia pellicola.
+*   **Dimensioni** (fotocamera, Tricromia): riduce il TIFF e il JPEG a 50, 25 o 12 megapixel. Elenca solo dimensioni inferiori a quelle della tua fotocamera e non ingrandisce mai. **Completo** conserva ogni pixel. Attende una scelta di Tieni che produca un TIFF o un JPEG.
+
+NegPy converte un fotogramma alla volta in background, quindi Scansiona e l'Avanzamento automatico non aspettano mai. Il JPEG segue la scheda Esporta: cartella, nome file, qualità e colore. Se una conversione non riesce, i file RAW restano e il fotogramma riceve un segno ambra nella Striscia pellicola. I fotogrammi ancora in attesa quando esci restano come file RAW.
 
 <!-- panel:scan_strip src:135ca0e1 -->
 ### Anteprima della striscia

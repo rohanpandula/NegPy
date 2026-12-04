@@ -7,7 +7,6 @@ from unittest.mock import MagicMock
 from types import SimpleNamespace
 
 import pytest
-import time
 
 from negpy.desktop.workers.capture_worker import CalibrationRequest, CaptureRequest, CaptureWorker, RollSpacing, SensorResponseRequest
 from negpy.infrastructure.capture.lento_transport import DockEvent, LentoDock
@@ -2340,6 +2339,8 @@ def test_re_shot_exposures_are_checked_and_a_single_file_frame_is_not(qapp, monk
     _wait_for_checks()
 
     assert checked == [["Roll_Frame001_G.ARW", "Roll_Frame001_B.ARW"]]
+
+
 @pytest.mark.parametrize(("share", "emitted"), [(0.36, [0.36]), (None, [])])
 def test_a_single_file_capture_reports_clipping_after_it_finishes(tmp_path, monkeypatch, share, emitted):
     class Camera:

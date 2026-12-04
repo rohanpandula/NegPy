@@ -18,7 +18,7 @@ En mapperull inneholder bare filene i sin egen mappe. En fil du legger til fra e
 
 Bruk filmstripen for å lagre bildene i filmstripen som en rull. **Lagre i mapperull** gjør bilder som alle kommer fra én mappe, til rullen for den mappen. De andre filene i mappen vises som fjernet. **Lagre som virtuell rull…** beholder nøyaktig disse bildene, fra hvilke som helst mapper. Lagre i mapperull gjør også en virtuell rull fra én mappe til rullen for den mappen. Den nye rullen starter med den åpne rullens innstillinger, kortlåser og redigeringene som bare ble gjort i den rullen. Et bilde har én redigering i hver rull som inneholder det. Høyreklikk → **Rediger uavhengig i denne rullen** gir det en egen redigering i én rull.
 
-<!-- panel:frames src:c1f54a29 -->
+<!-- panel:frames src:3b970c0d -->
 ### Filmstripe
 
 **Filmstripen** under lerretet viser de åpne bildene på én rad. Dra den øvre kanten for å gjøre bildene større.
@@ -28,7 +28,7 @@ Raden **Rull** på verktøylinjen inneholder:
 *   Navnet på rullen og antallet bilder, beholdte og forkastede.
 *   **Filterfeltet**: skriv en del av et filnavn, eller uttrykk som `film:portra iso:>=400` (se nedenfor). Søkeknappen, eller **Enter**, søker i hele biblioteket.
 *   **Sorter**: etter navn, dato, scene, eller etter rull og bildenummer.
-*   **Arkfilter**: alle bilder, bare beholdte, skjul forkastede, eller bare umerkede. Knappen er uthevet mens et filter skjuler bilder.
+*   **Arkfilter**: alle bilder, bare beholdte, skjul forkastede, bare umerkede, eller Trenger deg. Knappen er uthevet mens et filter skjuler bilder.
 *   **Rullinnstillinger** (merkelappen): detaljer om utstyr og film for dette bildet, utvalget eller rullen.
 *   **Bruk**: kopierer valgte innstillinger fra dette bildet til utvalget eller rullen.
 *   **⋮**: **Legg til filer…**, **Legg til mappe…**, **Lagre i mapperull**, **Lagre som virtuell rull…**, **Oppdater miniatyrbilder**, **Aktiv mappe** (laster inn nye filer som en skanner lagrer i mappen til det nyeste bildet), **Last ut…**, **Last ut alle…** (tømmer filmstripen; rullen blir værende i biblioteket), **Tilbakestill bilder til standard…**, **Gjenopprett fjernede bilder…** og **Veiledning for filmstripen…**.
@@ -90,19 +90,20 @@ Folden **Avlesninger** inneholder tall om skanningen. En gul verdi er en advarse
 *   **Reparer**: andel av bildet som støvfjerningen skrev om.
 *   **Fargeomfang**: andel som prøveskriveren ikke kan gjengi, under prøvetrykk på skjerm.
 
-<!-- panel:autocrop src:3047f00d -->
+<!-- panel:autocrop src:79e88594 -->
 ### 4.1 Beskjæring
 
 Velg den delen av bildet du vil beholde, selv eller med autobeskjæring.
 
 *   **Tegn**: dra en beskjæring på bildet. Dra et hjørne for å endre størrelsen, innsiden for å flytte den, eller utenfor boksen for å rotere. `Enter` eller **Ferdig** beholder beskjæringen, og `Esc` setter tilbake beskjæringen du hadde før. **×** fjerner en beskjæring du har tegnet. Tegning slår av autobeskjæring.
-*   **Autobeskjær** (også på linjen i fanen Geometri): finner kantene i bildet og beskjærer etter dem.
+*   **Autobeskjær** (også på linjen i fanen Geometri): finner kantene i bildet og beskjærer etter dem. På en skannet rull får en beskjæring med feil størrelse rullens størrelse.
+*   **Ser riktig ut**: vises når autobeskjæring ikke kunne se filmkantene tydelig. Miniatyrbildet har et gult beskjæringsmerke, og beskjæringen er løs, kommer fra et tidligere bilde eller følger rullen. Sjekk den, og klikk så Ser riktig ut for å fjerne merket. Å tegne en beskjæring eller flytte Beskjæringsforskyvning fjerner det også.
 *   **Forhold**: formen på beskjæringen, for eksempel `3:2` eller `1:1`, dreid for å passe bildet. **Fri** bruker formen NegPy finner, og du kan dra én side om gangen. **Oppdag** velger den nærmeste standardformen.
 *   **Veiledning**: komposisjonslinjer, for eksempel tredjedeler, mens du tegner. Roterknappen dreier dem.
 *   **Modus** (folden Innstillinger for autobeskjæring): **Bare bildet** beskjærer til bildet. **Filmkant** beholder hele filmen med kanten og hullene.
 *   **Beskjæringsforskyvning** og **Justering av filmkant** (folden under Modus): flytter beskjæringen innenfor (positiv) eller utenfor (negativ) den funne kanten, og angir hvor langt den skjærer inn i filmkanten (Bare bildet). 0 % stopper ved filmkanten og 100 % ved bildekanten; over 100 % skjærer inn i bildet for å fjerne en hvit kant.
 *   **Rett opp først**: retter bildet etter filmkantene før autobeskjæring beskjærer det.
-*   **Beskjær alle bilder** (Bare bildet): beskjærer alle bilder sammen. Tydelige bilder hjelper utydelige, og beskjæringer du har tegnet, blir stående.
+*   **Beskjær alle bilder** (Bare bildet): beskjærer alle bilder sammen. Tydelige bilder hjelper utydelige, og beskjæringer du har tegnet, blir stående og angir størrelsen på de andre.
 
 Autobeskjæring krever at skannerlyset eller holderen er den lyseste delen av skanningen. Den lar et bilde være i fred når bildet er like lyst som lyset, eller når neste bilde fyller en stor del av én side. Beskjær et slikt bilde selv, eller bruk **Filmkant** og juster innover.
 
@@ -265,10 +266,16 @@ Fjerner støv, hår og riper. Hver reparasjon bygges opp fra den rene filmen run
 *   **Klon**: kopierer film fra et annet område over en feil som Lege ikke kan rette. Det første klikket (eller `Alt`-klikk) velger kilden; mal så. **Angi kilde** velger en ny. **Tilpass tone** henter lysheten og fargen rundt feilen. **Styrke** angir hvor mye den dekker, **Mykning** hvor myk kanten er.
 *   **Angre siste** og **Fjern alle** fjerner manuelle reparasjoner; høyreklikk en på bildet for å slette den.
 
-<!-- panel:finish src:0e98fdde -->
+<!-- panel:finish src:445bcea6 -->
 ### 7.2 Etterbehandling: vignett, negativholder, kant
 
 Hvordan kopien presenteres. De andre glidebryterne for hver effekt vises når den første glidebryteren ikke er 0.
+
+**Fargevitenskap**: kopiens fargerespons, brukt sist.
+
+*   **Trichroma (gjenskapt)**: det gjenskapte Frontier-utseendet fra SP-500/HR-500.
+*   **Noritsu (gjenskapt)**: den gjenskapte LS-600/RD5X-halen, tilpasset på jobbpar ved installatørgrensen.
+*   **Nøytral** (standard): ingen fargerespons for kopien. Bruk den til svart-hvitt, eller når du graderer andre steder.
 
 *   **Vignett**: **Etterbelysning** gjør kantene mørkere (positiv) eller lysere (negativ). **Størrelse** angir hvor langt den når. **Rundhet** går fra rund (0) til formen på kopien (1).
 *   **Filet negativholder**: **Bredde** tegner en grov svart ramme rundt bildet, slik en negativholder i mørkerommet som er filt bredere, gjør. **Ruhet**, **Lysspredning** (en grå glød utenfor rammen) og **Hjørner** former den.
@@ -585,20 +592,22 @@ NegPy holder macOS og Windows våkne mens den skanner. På Linux slår du av aut
 *   **Mål bilde…** (Coolscan): måler eksponeringen på ett bilde og bruker den for hver senere skanning, så alle bildene i en rull samsvarer. **Lås opp** avslutter det. Mål på nytt for hver rull.
 *   **Forhåndsskann…** (Plustek): en rask forhåndsvisning av hele området. Dra en beskjæring, så leser neste skanning bare det området.
 
-<!-- panel:scan_camera src:0145e5d1 -->
+<!-- panel:scan_camera src:ceb94780 -->
 ### Kamera
 
-Skanner med et kamera på et reprostativ, koblet til med USB i **PC Remote**-modus (macOS og Linux; det krever `python-gphoto2`). Med en NegPy **Scanlight** styrer NegPy også lyset. CAMERA_SCANNING.md forklarer oppsettet.
+Koble til et USB-kamera i **PC Remote**-modus. En Scanlight eller Lento Dock gir lysstyring; se CAMERA_SCANNING.md for oppsettet.
 
-*   **Kamera** / **Lys**: tilkoblingsstatusen. Lyset blir gult når det går varmt. På Linux krever Scanlight at brukeren din er i gruppen `dialout`.
-*   **Direktevisning**: et levende bilde fra kameraet. Klikk for å plassere fokusluppen, og fokuser til **Fokusmåler** viser **på topp**. Angi ISO, lukkertid og blender her eller på kameraet. Når den lukkes, går Scanlight tilbake til slik den var før.
-*   **Histogram** og **Sebraer**: histogrammet for bildet, og striper på deler som er i ferd med å klippes, i klippefargene som Fargesyn angir.
-*   **Måler**: angir lukkertiden slik at den lyseste delen som ikke må klippes (den klare filmen i et negativ, høylysene i et dias), havner like under klipping. Mål før første skanning. Uten en kalibrert forhåndsinnstilling bruker en skanning eksponeringen som er angitt på kameraet, og NegPy spør før den skanner uten lysmåling.
-*   **Skann** tar neste bilde og importerer det; **Ta på nytt** (gjør om-pilen) tar det siste bildet igjen. Når en skanning klipper, forteller statuslinjen hvor mye av bildet som ble klippet. I vinduet Direktevisning skanner `Space` eller `S`, og `R` tar på nytt. Med en Scanlight velger **R**, **G**, **B** og **IR** hvilke eksponeringer Ta på nytt gjentar.
-*   **Opptaksforsinkelse**: venter før den første eksponeringen, så et ustøtt bord rekker å falle til ro.
-*   **La lyset være på** (pæren): lar Scanlight lyse etter hver skanning, så du kan ramme inn neste bilde.
-*   **Film** (med en Lento Dock): hva holderen gjør når du klikker Skann. **Neste bilde** flytter filmen ett bilde etter hver skanning. **Hele stripen** skanner hvert bilde og mater så ut stripen; Stopp avslutter det. Ta på nytt flytter aldri filmen. **Mat ut** flytter stripen ut. S-knappen på holderen virker som Skann.
-*   **Ta flatfelt**: når en hel stripe er matet ut, fotograferes den tomme holderen og lagres som rullens flatfeltprofil.
+**Lab-skannvisning** har to trinn: **Skann** bruker direktevisning og tastaturtransport; **Korriger** bruker den tatte rullen eller økten. CMY- og tetthetsendringer gjelder bare gjeldende bilde. **Kopier til neste** og **Bruk på rull / økt** kopierer disse korreksjonene eksplisitt, og andre innstillinger beholdes.
+
+Med en **Lento Dock** velger du filmformat og **Sett inn** med tomme sensorer. Bruk bildesteg, skyv eller **Juster** for å sentrere filmen. **Autojuster** sentrerer før opptak. **Autorull** fortsetter etter hver framføring. **Forventede bilder** er hvor mange bilder stripen i vinduet har. Autorull teller bildene den skanner, fra start eller fra forrige rulleslutt, og stopper ikke før dette antallet. **Ukjent** overlater rulleslutten til Dock. **Tøm enden** tømmer vinduet ved rulleslutt. **Stopp** avbryter bevegelse og køede skanninger. Etter avbrutt kommunikasjon sjekker du filmen og velger **Koble til på nytt**, og starter så Skann bevisst.
+
+**Direktevisning** forhåndsviser beskjæringen automatisk. Bevegelse fjerner den gamle hjelpen; nye bilder beregner den på nytt. Autorull bruker en kontur; ellers skyggelegges det forkastede området. Lagrede RAW-filer får en beskjæringsberegning i full oppløsning. **Roter**, **Speilvend** og **Tilbakestill visning** påvirker bare forhåndsvisningen, også overlegg og fokusklikk. Valgfri **CV-toppmarkering** merker kanter i magenta. Kameraets toppmarkering blir synlig hvis den er med i USB-forhåndsvisningen; slå den av på kameraet for sammenligning. Korn og støy kan også gi topper: sjekk fokusmåleren og det forstørrede bildet.
+
+**Skann** tar opp og importerer; **Ta på nytt** gjentar uten å mate fram. **La lyset være på** gjenoppretter innrammingslyset etter vellykket opptak.
+
+**Flere Dock-kontroller** inneholder basemåling, lagring av referanselys og eksperimentell Dock-tidsstyrt RGB. Bruk vanlig tidsstyring hvis sekvenser mislykkes. **Diagnostikk** leser hastigheter, dvale, arbeidslys og fast avstand tilbake fra Dock og har en vindusplanlegger. NegPy oppdaterer ikke fastvaren.
+
+I **Korriger** forhåndsviser **Kontaktark…** filmkanter basert på filmtype, med rullens metadata. **Eksporter…** tilbyr ferdige bilder, flate masterfiler for gradering eller lineære skannedata, og åpner så innstillinger for format, fargeprofil og omfang. Forhåndsinnstillinger og prøvetrykk på skjerm finnes i samme meny.
 
 <!-- panel:scan_light src:6e486298 -->
 ### Forhåndsinnstilling
@@ -618,15 +627,25 @@ Vises mens en Scanlight er tilkoblet. En forhåndsinnstilling inneholder lysniv�
 *   **IR-lukker** og **Infrarød** (lys med infrarøde LED-er): legger til en infrarød eksponering i hver skanning for støvfjerning, lagret som en `_IR`-fil. Det krever et kamera som ser infrarødt (fullspekter eller konvertert) og manuell fokus. Bare fargefilm.
 *   **Kanalforsinkelse**: en pause mellom den røde, grønne og blå eksponeringen, for kameraer som trenger det.
 
-<!-- panel:scan_output src:3015443a -->
+<!-- panel:scan_output src:22e262be -->
 ### Utdata
 
-Felles for begge skannerne.
+Mappe og rull er felles for begge skannerne. Behold og Størrelse gjelder kameraet.
 
 *   **Mappe**: hvor skanninger lagres.
 *   **Skann som rull**: mappen åpnes som en rull, og bildene lastes inn etter hvert som de lagres.
 *   **Mappe som rull**: skanninger legges i selve mappen. Av skriver inn i en undermappe **Rull**, og et nytt rullnavn starter en ny rull. **+** ved siden av Rull går til neste navn (`Roll001` til `Roll002`).
+*   **Sett inn** på Lento Dock starter neste rull etter rulleslutt eller utmating. **Rull** øker med én (`Roll 7` til `Roll 8`, `Summer` til `Summer 2`) med egen mappe, og bildene telles fra 1. Behold, Størrelse, kamera, objektiv og filmtype videreføres. Gi **Rull** nytt navn før du skanner om nødvendig. Alle andre **Sett inn** beholder rullen.
+*   **Skann på nytt** (høyreklikk et bilde, eller ved siden av Ta på nytt) spoler Dock tilbake og tar et bilde av denne rullen igjen, med redigeringen beholdt. Er stripen ute, setter du den inn og trykker **Skann**.
 *   **Format** og **Filnavn** (filmskanner): TIFF, eller TIFF (mono) for S/H, og filnavnmønsteret (`{{ date }}`, `{{ seq }}`).
+*   **Behold** (kamera, Trichrome): hva hvert skannede bilde etterlater på disken.
+    *   **RAW-filer**: de tre RAW-filene, som tatt.
+    *   **TIFF-negativ**: én 16-bits TIFF. RAW-filene flyttes til papirkurven.
+    *   **TIFF-negativ + JPEG**: TIFF-en, og det ferdige bildet som JPEG.
+    *   **Bare JPEG**: bare JPEG-en. RAW-filene flyttes til papirkurven, så negativet kan ikke redigeres igjen, og bildet forlater filmstripen.
+*   **Størrelse** (kamera, Trichrome): krymper TIFF-en og JPEG-en til 50, 25 eller 12 megapiksler. Den viser bare størrelser under kameraets egen og forstørrer aldri. **Full** beholder hver piksel. Den venter på et Behold-valg som lager en TIFF eller en JPEG.
+
+NegPy konverterer ett bilde om gangen i bakgrunnen, så Skann og Autorull aldri venter. JPEG-en følger fanen Eksport: mappen, filnavnet, kvaliteten og fargen. Mislykkes en konvertering, blir RAW-filene liggende og bildet får et gult merke i filmstripen. Bilder som fortsatt venter når du avslutter, blir liggende som RAW-filer.
 
 <!-- panel:scan_strip src:135ca0e1 -->
 ### Stripeforhåndsvisning

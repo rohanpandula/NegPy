@@ -1123,7 +1123,7 @@ class ImageProcessor:
             # transparency transfer needs the matrix to reach the working space.
             metadata["cam_xyz"] = camera_xyz_matrix(raw)
             metadata["camera_wb"] = camera_wb
-            if positive_source and isinstance(raw, NonStandardFileWrapper) and metadata.get("color_space") == ColorSpace.SRGB.value:
+            if positive_decode and isinstance(raw, NonStandardFileWrapper) and metadata.get("color_space") == ColorSpace.SRGB.value:
                 from negpy.infrastructure.display.icc_profile import extract_primaries_matrix
 
                 profile_path = ColorSpaceRegistry.get_icc_path(ColorSpace.SRGB.value)

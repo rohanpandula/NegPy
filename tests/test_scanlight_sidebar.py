@@ -2967,6 +2967,8 @@ def test_fine_nudge_buttons_follow_on_screen_direction():
     w._on_transport_done("nudge 1.0")
     buttons["-0.1 mm"].click()
     w.controller.capture_transport.assert_called_with("nudge -0.1", ANY)
+
+
 def test_a_decimal_shutter_ladder_shows_fractions_and_keeps_the_camera_label(tmp_path, monkeypatch):
     import json
 
@@ -3258,6 +3260,8 @@ def test_a_report_with_no_clipped_colour_leaves_the_status_alone():
     w._on_clipping([], 14, {})
 
     assert w.status_strip.message() == "Captured frame 014. Inverting in NegPy…"
+
+
 def _unmetered_camera_sidebar(tmp_path, monkeypatch, answers):
     """A camera-only sidebar with no exposure chosen; the confirmation answers from `answers`."""
     w = _sidebar()

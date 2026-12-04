@@ -1302,6 +1302,8 @@ def test_a_published_frame_wakes_the_waiting_reader_at_once(tmp_path, monkeypatc
     assert frame is not None and seq == 1
     assert time.monotonic() - started < 1.0
     timer.join()
+
+
 # ---- Bulb -------------------------------------------------------------------
 
 

@@ -19,7 +19,7 @@ import statistics
 from collections.abc import Hashable, Mapping
 from typing import Optional
 
-import cv2
+import negpy_core
 import numpy as np
 
 from negpy.domain.types import LUMA_COEFFS
@@ -53,6 +53,12 @@ def _region(image: np.ndarray, crop_rect: Optional[tuple[float, float, float, fl
     return image[round((cy - half_h) * h) : round((cy + half_h) * h), round((cx - half_w) * w) : round((cx + half_w) * w)]
 
 
+def _laplacian(img: np.ndarray) -> np.ndarray:
+    """The four-neighbour second difference over a reflected border (`cv2.Laplacian`, ksize=1)."""
+    p = np.pad(img, 1, mode="reflect")
+    return p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:] - 4.0 * img
+
+
 def sharpness_score(buffer: np.ndarray, crop_rect: Optional[tuple[float, float, float, float]] = None) -> float:
     """How sharp *buffer* is, as the ratio of its finest detail to the detail one octave coarser, over the half of its
     tiles that have the most detail: about 0.25 to 0.45 for a sharp 1600 px scan of film, a third of that for a clearly soft one.
@@ -67,16 +73,17 @@ def sharpness_score(buffer: np.ndarray, crop_rect: Optional[tuple[float, float, 
         region = region @ LUMA_COEFFS if region.shape[2] == 3 else region.mean(axis=2)
     scale = ANALYSIS_EDGE / max(image.shape[:2])
     if scale < 1.0:
-        region = cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        size = (max(1, round(region.shape[1] * scale)), max(1, round(region.shape[0] * scale)))
+        region = negpy_core.resize_area(np.ascontiguousarray(region, dtype=np.float32), size)
     gy, gx = region.shape[0] // _TILE, region.shape[1] // _TILE
     if min(gy, gx) < 2:
         return math.nan
     h, w = region.shape[0] // (2 * gy) * 2 * gy, region.shape[1] // (2 * gx) * 2 * gx  # whole tiles, each an even size
     fine = np.sqrt(np.clip(region[:h, :w], 0.0, None), dtype=np.float32)
-    coarse = cv2.resize(fine, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
-    # Laplacian energy per tile at each scale. ksize=1 is the plain four-neighbour second difference.
-    e1 = (cv2.Laplacian(fine, cv2.CV_32F, ksize=1) ** 2).reshape(gy, h // gy, gx, w // gx).mean(axis=(1, 3)).ravel()
-    e2 = (cv2.Laplacian(coarse, cv2.CV_32F, ksize=1) ** 2).reshape(gy, h // 2 // gy, gx, w // 2 // gx).mean(axis=(1, 3)).ravel()
+    coarse = negpy_core.resize_area(np.ascontiguousarray(fine), (w // 2, h // 2))
+    # Laplacian energy per tile at each scale.
+    e1 = (_laplacian(fine) ** 2).reshape(gy, h // gy, gx, w // gx).mean(axis=(1, 3)).ravel()
+    e2 = (_laplacian(coarse) ** 2).reshape(gy, h // 2 // gy, gx, w // 2 // gx).mean(axis=(1, 3)).ravel()
     # The median, not a pooled sum: a few specks or one hard edge cannot carry a frame's score.
     detailed = (e2 >= np.median(e2)) & (e2 > _FEATURELESS)
     return float(np.median(e1[detailed] / e2[detailed])) if detailed.any() else math.nan

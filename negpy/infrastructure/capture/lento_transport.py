@@ -875,7 +875,7 @@ class LentoDock:
             return None
         if len(cont) != 3:
             return None
-        return tuple(max(0, min(255, round(int(v) * 255 / 1000))) for v in cont)  # type: ignore[return-value]  # type: ignore[return-value]
+        return tuple(max(0, min(255, round(int(v) * 255 / 1000))) for v in cont)  # type: ignore
 
     def store_reference_light(self, r: int, g: int, b: int) -> None:
         """Persist a reference exposure in Dock flash so it travels with the Dock."""

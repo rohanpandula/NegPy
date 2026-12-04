@@ -153,7 +153,7 @@ def test_the_file_name_follows_the_key_and_the_decoder(tmp_path):
         replace(KEY, demosaic="LINEAR"),
         replace(KEY, highlight_mode=2),
         replace(KEY, bake_camera_wb=True),
-        replace(KEY, positive_source=True),
+        replace(KEY, positive_decode="slide"),
         replace(KEY, half=1, split_x=0.4),
         replace(KEY, file_hash="rgb|frame-a|rgb:/g.raf:10:20:abcd"),  # a triplet's token
     ]
