@@ -1,6 +1,7 @@
 from negpy.kernel.system.i18n import tr
 from negpy.kernel.system import timing
 from negpy.kernel.system.logging import get_logger
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import List, Optional, Any, Union
@@ -10,6 +11,7 @@ import os
 import tempfile
 import threading
 
+import negpy_core
 import numpy as np
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 from negpy.domain.models import (
@@ -37,6 +39,9 @@ from negpy.services.export.contact_sheet_layout import MM_PER_INCH, ContactSheet
 from negpy.services.film_edge.geometry import SheetFormat, film_geometry
 from negpy.services.export.contact_sheet_roll import SheetFrame, SheetLook, tile_params, turns_for
 from negpy.services.export.encoders import encode_jpeg
+from negpy.kernel.system.paths import apply_umask_mode, replace_file, safe_unlink
+from negpy.kernel.system.memory import available_system_memory_bytes
+from negpy.services.rendering.prefetch_policy import MIN_RAM_RESERVE_BYTES
 
 logger = get_logger(__name__)
 
@@ -88,9 +93,6 @@ class ExportTask:
     # The two halves' own edits, for a whole-frame scan that was worked on split.
     # Set means one file holding both frames; `params` is then only a naming/metadata carrier.
     diptych: Optional[tuple[WorkspaceConfig, WorkspaceConfig]] = None
-    # Subfolder of Source's base, overriding the source file's own directory, for a virtual
-    # roll with no single folder of its own. None everywhere else.
-    roll_export_root: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -146,21 +148,15 @@ _EXT = {
 }
 
 
-def resolve_output_dir(source_path: str, settings: ExportPreset, roll_export_root: Optional[str] = None) -> str:
+def resolve_output_dir(source_path: str, settings: ExportPreset) -> str:
     """Destination folder for one source file, per its output-mode rule. Linear Output
     calls this too, so every intent answers the destination question the same way.
-
-    `roll_export_root` replaces the source file's own directory as the Subfolder of
-    Source base. Same as Source and Absolute already name an explicit destination and
-    ignore it; only Subfolder of Source needs a stand-in when the file's directory is
-    not "the roll's folder" (a virtual roll with no single folder of its own).
-    """
+    Subfolder of Source is always under the file's own folder, whatever roll is open."""
     source_dir = os.path.dirname(source_path)
     output_mode = settings.output_mode
     if output_mode == ExportPresetOutputMode.SUBFOLDER_OF_SOURCE:
-        base_dir = source_dir if roll_export_root is None else roll_export_root
         subfolder = settings.output_subfolder or ""
-        return os.path.join(base_dir, subfolder) if subfolder else base_dir
+        return os.path.join(source_dir, subfolder) if subfolder else source_dir
     if output_mode == ExportPresetOutputMode.ABSOLUTE:
         return settings.output_path or source_dir
     return source_dir
@@ -168,7 +164,7 @@ def resolve_output_dir(source_path: str, settings: ExportPreset, roll_export_roo
 
 def resolve_export_dir(task: ExportTask) -> str:
     """Destination folder for a task, per its output-mode rule."""
-    return resolve_output_dir(task.file_info["path"], task.export_settings, task.roll_export_root)
+    return resolve_output_dir(task.file_info["path"], task.export_settings)
 
 
 def _looks_border_crushed(buffer, task: "ExportTask") -> bool:
@@ -177,12 +173,14 @@ def _looks_border_crushed(buffer, task: "ExportTask") -> bool:
     if task.params.geometry.crop_rect is not None:
         return False
     arr = buffer[:: max(1, buffer.shape[0] // 512), :: max(1, buffer.shape[1] // 512)]
-    arr = arr if arr.ndim == 2 else arr[..., :3].mean(axis=2)
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    arr = arr if arr.ndim == 2 else negpy_core.mean_channels(np.ascontiguousarray(arr[..., :3]))
     h, w = arr.shape[:2]
     m = max(2, int(0.04 * min(h, w)))
-    ring = np.concatenate([arr[:m].ravel(), arr[-m:].ravel(), arr[:, :m].ravel(), arr[:, -m:].ravel()])
-    inner = arr[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]
-    return float(np.median(ring)) < 0.02 and float(np.median(inner)) < 0.12
+    if 2 * m >= min(h, w):
+        return False
+    ring, inner = negpy_core.ring_inner_medians(arr, m)
+    return float(ring) < 0.02 and float(inner) < 0.12
 
 
 def _companion_source_paths(task: "ExportTask") -> tuple:
@@ -268,6 +266,18 @@ def find_export_conflicts(tasks: List[ExportTask]) -> List[str]:
     return [path for task in tasks if os.path.exists(path := resolve_export_target_path(task))]
 
 
+# Each encode runs on one core; more than a few at once only multiplies the held renders.
+_ENCODE_WORKERS = max(1, min(3, (os.cpu_count() or 1) // 4))
+
+
+def encode_slots(nbytes: int, available: Optional[int]) -> int:
+    """Renders that may wait for or run an encode at once: each holds its buffer and about as much
+    again in encoded bytes, above the RAM reserve. Unknown RAM gives one."""
+    if available is None:
+        return 1
+    return max(1, min(_ENCODE_WORKERS, (available - MIN_RAM_RESERVE_BYTES) // max(1, 2 * nbytes)))
+
+
 class ExportWorker(QObject):
     """
     Background batch export orchestrator.
@@ -281,12 +291,14 @@ class ExportWorker(QObject):
     # Advisory about files that were written; never counted as a failure.
     warning = pyqtSignal(str)
     contact_sheet_written = pyqtSignal(str)  # the folder the sheets went to
+    batch_written = pyqtSignal(str)  # the folder a finished batch wrote to, "" for several or none
 
     def __init__(self, processor: Optional[ImageProcessor] = None) -> None:
         super().__init__()
         self._processor = processor or ImageProcessor()
         self._cancel = threading.Event()
         self._written: set[str] = set()  # paths this batch wrote
+        self._names_lock = threading.Lock()  # finishers pick output names one at a time
 
     @pyqtSlot()
     def cancel(self) -> None:
@@ -300,14 +312,14 @@ class ExportWorker(QObject):
 
     @pyqtSlot(list)
     def run_batch(self, tasks: List[ExportTask]) -> None:
-        """Export the tasks pipelined: the next source prepares and the previous render encodes
-        while the current one renders, so at most two full-res buffers are held. A failed file
+        """Export the tasks pipelined: the next source prepares and earlier renders encode while
+        the current one renders. `encode_slots` bounds the renders held for encoding. A failed file
         never stops the batch, and every exit emits `finished` or `cancelled` to free the lane."""
         self._written = set()
         total = len(tasks)
-        finisher = ThreadPoolExecutor(max_workers=1)
+        finisher = ThreadPoolExecutor(max_workers=_ENCODE_WORKERS)
         prefetcher = ThreadPoolExecutor(max_workers=1)
-        pending: Optional[Future] = None
+        pending: deque[Future] = deque()
 
         def _drain(fut: Future) -> None:
             try:
@@ -384,23 +396,28 @@ class ExportWorker(QObject):
                         self.error.emit(status)
                         continue
 
-                    if pending is not None:
-                        _drain(pending)
-                    pending = finisher.submit(self._finish_task, task, buffer, status, embed_plan)
+                    while pending and len(pending) >= encode_slots(buffer.nbytes, available_system_memory_bytes()):
+                        _drain(pending.popleft())
+                    pending.append(finisher.submit(self._finish_task, task, buffer, status, embed_plan))
                 except Exception as e:
                     self.error.emit(tr("Export failed for {full_name}: {e}", full_name=full_name, e=e))
 
-            if pending is not None:
-                _drain(pending)
-                pending = None
+            while pending:
+                _drain(pending.popleft())
             if border_crushed:
                 self.warning.emit(
-                    f"{border_crushed} of {len(tasks)} exports rendered almost black with no crop set: "
-                    "the bright scan border drives automatic levels. Crop or Auto Crop, then re-export."
+                    tr(
+                        "{count} of {total} exports rendered almost black with no crop set: "
+                        "the bright scan border drives automatic levels. Crop or Auto Crop, then re-export.",
+                        count=border_crushed,
+                        total=len(tasks),
+                    )
                 )
             if self._cancel.is_set():
                 self.cancelled.emit()
             else:
+                folders = {os.path.dirname(path) for path in self._written}
+                self.batch_written.emit(folders.pop() if len(folders) == 1 else "")
                 self.finished.emit()
         except Exception as e:
             self.error.emit(str(e))
@@ -482,27 +499,31 @@ class ExportWorker(QObject):
 
         # Overwrite replaces files from before the batch, never another frame of it.
         counter = 2
-        while path in self._written or (not task.export_settings.overwrite and os.path.exists(path)):
-            path = os.path.join(out_dir, f"{filename}_{counter}.{ext}")
-            counter += 1
-        self._written.add(path)
+        with self._names_lock:
+            while path in self._written or (not task.export_settings.overwrite and os.path.exists(path)):
+                path = os.path.join(out_dir, f"{filename}_{counter}.{ext}")
+                counter += 1
+            self._written.add(path)
 
         if _export_target_is_a_source(path, task):
-            return f"Export skipped for {task.file_info['name']}: it would overwrite the source file. Change the filename pattern or destination."
+            return tr(
+                "Export skipped for {value}: it would overwrite the source file. Change the filename pattern or destination.",
+                value=task.file_info["name"],
+            )
 
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(dir=out_dir, delete=False, suffix=".part") as tmp:
                 tmp_path = tmp.name
                 tmp.write(bits)
-            os.replace(tmp_path, path)
+            apply_umask_mode(tmp_path)
+            replace_file(tmp_path, path)
             # The write above stamps the filesystem dates with the export time; the EXIF
             # dates are already right. Tools that sort by file date read the former.
             sync_export_filesystem_dates(path, task.file_info["path"])
             timing.lap("write")
         except Exception as write_err:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            safe_unlink(tmp_path)
             return str(write_err)
         return None
 
@@ -625,7 +646,8 @@ class ExportWorker(QObject):
                 del sheet
 
             for part, path in zip(parts, paths):
-                os.replace(part, path)
+                apply_umask_mode(part)
+                replace_file(part, path)
             parts.clear()
             self.contact_sheet_written.emit(job.out_dir)
             self.finished.emit()
@@ -634,9 +656,6 @@ class ExportWorker(QObject):
             self.finished.emit()
         finally:
             for part in parts:
-                try:
-                    os.unlink(part)
-                except OSError:
-                    pass
+                safe_unlink(part)
             # Release GPU resources once per batch, not per tile (avoids pool rebuild each frame).
             self._processor.cleanup()

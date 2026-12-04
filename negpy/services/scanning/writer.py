@@ -1,11 +1,13 @@
 import os
 import tempfile
 
+import negpy_core
 import numpy as np
 import tifffile
 
 from negpy.infrastructure.scanners.result import ScanResult
 from negpy.kernel.system.logging import get_logger
+from negpy.kernel.system.paths import apply_umask_mode, replace_file, safe_unlink
 
 logger = get_logger(__name__)
 
@@ -35,7 +37,7 @@ def _to_grey(rgb: np.ndarray) -> np.ndarray:
     """
     if rgb.ndim == 2:
         return rgb
-    return ((np.sum(rgb, axis=-1, dtype=np.uint32) + 1) // 3).astype(rgb.dtype)
+    return negpy_core.to_grey(np.ascontiguousarray(rgb))
 
 
 def write_tiff_16bit(result: ScanResult, path: str, *, mono: bool = False) -> str:
@@ -67,10 +69,10 @@ def write_tiff_16bit(result: ScanResult, path: str, *, mono: bool = False) -> st
             iccprofile=None if mono else result.icc_profile,
             **tags,
         )
-        os.replace(tmp_path, path)
+        apply_umask_mode(tmp_path)
+        replace_file(tmp_path, path)
     except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+        safe_unlink(tmp_path)
         raise
 
     if result.ir is not None:
@@ -81,10 +83,10 @@ def write_tiff_16bit(result: ScanResult, path: str, *, mono: bool = False) -> st
         os.close(fd_ir)
         try:
             tifffile.imwrite(tmp_ir, ir_data, photometric="minisblack", compression="zlib", predictor=True, **tags)
-            os.replace(tmp_ir, ir_path)
+            apply_umask_mode(tmp_ir)
+            replace_file(tmp_ir, ir_path)
         except Exception:
-            if os.path.exists(tmp_ir):
-                os.unlink(tmp_ir)
+            safe_unlink(tmp_ir)
             raise
 
     # Mask marking which IR pixels the scanner actually sampled. The loader fails closed on a
@@ -97,10 +99,10 @@ def write_tiff_16bit(result: ScanResult, path: str, *, mono: bool = False) -> st
         os.close(fd_v)
         try:
             tifffile.imwrite(tmp_v, valid_data, photometric="minisblack", compression="zlib", predictor=True)
-            os.replace(tmp_v, valid_path)
+            apply_umask_mode(tmp_v)
+            replace_file(tmp_v, valid_path)
         except Exception:
-            if os.path.exists(tmp_v):
-                os.unlink(tmp_v)
+            safe_unlink(tmp_v)
             raise
 
     return path

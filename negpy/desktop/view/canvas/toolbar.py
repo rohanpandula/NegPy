@@ -2,7 +2,7 @@ from negpy.kernel.system.i18n import tr
 from dataclasses import dataclass
 
 import qtawesome as qta
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt
 from PyQt6.QtGui import QActionGroup, QColor, QCursor, QIcon, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractButton,
@@ -27,10 +27,12 @@ from negpy.desktop.view.canvas.zone_legend import ZoneLegend
 from negpy.desktop.view.keyboard_shortcuts import _context_undo
 from negpy.desktop.view.widgets.granular_settings_dialog import open_paste_dialog, open_sync_bounds_dialog
 from negpy.desktop.view.shortcut_registry import label_with_shortcut, tooltip_with_shortcut
-from negpy.desktop.view.widgets.segmented_choice import MenuButton, SegmentedChoice, ToggleMenuButton
+from negpy.desktop.view.widgets.segmented_choice import MenuButton, RightClickToggleAll, SegmentedChoice, ToggleMenuButton
 from negpy.desktop.view.widgets.collapsible import hidden_by_gating, roll_revert_icon
 from negpy.desktop.view.styles.templates import (
     BAR_BUTTON_HEIGHT,
+    BAR_TRACK_BUTTON_HEIGHT,
+    BAR_TRACK_PAD,
     BAR_ICON_SIZE,
     EditedDot,
     default_button_height,
@@ -40,22 +42,27 @@ from negpy.desktop.view.styles.templates import (
     icon_text,
     labeled_action,
     section_subheader,
+    set_hint_kind,
     tool_toggle,
-    tool_toggle_qss,
+    name_labeled_button,
     wrap_tooltip,
 )
 from negpy.desktop.view.styles.theme import THEME
+from negpy.desktop.view.widgets.split_button import make_split_button
 from negpy.desktop.view.widgets.step_combo import StepCombo
 from negpy.features.exposure.papers import resolve_paper
+from negpy.features.process.models import ProcessMode
+from negpy.features.process.path import RenderPath, render_path
+from negpy.services.assets import rolls
 from negpy.kernel.system.text import count_of
 
 # The index is what is saved, so a new color goes at the end; Preferences shows them darkest first.
 CANVAS_COLORS = [
-    (THEME.canvas_bg_black, (0.02, 0.02, 0.02), tr("Black")),
-    (THEME.canvas_bg_dark_grey, (0.11, 0.11, 0.11), tr("Dark Gray")),
-    (THEME.canvas_bg_mid_grey, (0.25, 0.25, 0.25), tr("Mid Gray")),
-    (THEME.canvas_bg_white, (0.902, 0.902, 0.902), tr("White")),
-    (THEME.canvas_bg_light_grey, (0.627, 0.627, 0.627), tr("Light Gray")),
+    (THEME.canvas_bg_black, (0.027, 0.027, 0.027), tr("Black")),
+    (THEME.canvas_bg_dark_grey, (0.227, 0.227, 0.227), tr("Dark Gray")),
+    (THEME.canvas_bg_mid_grey, (0.435, 0.435, 0.435), tr("Mid Gray")),
+    (THEME.canvas_bg_white, (0.91, 0.91, 0.91), tr("White")),
+    (THEME.canvas_bg_light_grey, (0.667, 0.667, 0.667), tr("Light Gray")),
 ]
 
 
@@ -81,6 +88,7 @@ TOOLBAR_ITEMS: tuple[ToolbarItem, ...] = (
     ToolbarItem("undo", tr("Edit"), tr("Undo")),
     ToolbarItem("redo", tr("Edit"), tr("Redo")),
     ToolbarItem("source", tr("View"), tr("Print or Peek")),
+    ToolbarItem("average", tr("View"), tr("Roll Average")),
     ToolbarItem("overlays", tr("View"), tr("Overlays")),
     ToolbarItem("reference", tr("View"), tr("Reference View")),
     ToolbarItem("copy", tr("Settings"), tr("Copy Settings")),
@@ -93,6 +101,7 @@ TOOLBAR_ITEMS: tuple[ToolbarItem, ...] = (
     ToolbarItem("palette", tr("App"), tr("Find Control or Action…")),
     ToolbarItem("preferences", tr("App"), tr("Preferences…")),
     ToolbarItem("shortcuts", tr("App"), tr("Keyboard Shortcuts…")),
+    ToolbarItem("export", tr("Export"), tr("Export")),
 )
 
 TOOLBAR_ITEM_BY_ID = {item.id: item for item in TOOLBAR_ITEMS}
@@ -110,6 +119,8 @@ DEFAULT_TOOLBAR_IDS: tuple[str, ...] = (
     "undo",
     "redo",
     "source",
+    "average",
+    "export",
     "overlays",
 )
 
@@ -130,7 +141,7 @@ _RETIRED_IDS = {
 _TOOLBAR_SETTING_KEY = "toolbar_items"
 
 # A new item reaches a stored row once, before its anchor (else last); the record keeps a removed one out.
-_ADDED_IDS = {"tools": "undo"}
+_ADDED_IDS = {"tools": "undo", "export": "overlays", "average": "export"}
 _ADDED_SETTING_KEY = "toolbar_added_items"
 
 # A narrow bar hides these first to last; items not listed (menu actions put on the row) go
@@ -142,9 +153,11 @@ _COLLAPSE_ORDER = (
     "rot_l",
     "reference",
     "overlays",
+    "average",
     "redo",
     "undo",
     "tools",
+    "export",
     "source",
     "zoom",
     "position",
@@ -161,6 +174,13 @@ _MODE_SETTING_KEY = "toolbar_mode"
 # (state flag, icon, label, shortcut id, tooltip); index 0 is the edit itself.
 _VIEW_SOURCES: tuple[tuple[str, str, str, str, str], ...] = (
     ("", "fa5s.image", tr("Print"), "", tr("The edit, as it prints")),
+    (
+        "export_size_view",
+        "fa5s.ruler-combined",
+        tr("Export Size"),
+        "toggle_export_size_view",
+        tr("The frame as it exports, at the size the Export panel sets, to judge sharpening and grain"),
+    ),
     ("compare_mode", "fa5s.adjust", tr("Before / After"), "toggle_compare", tr("Split against the default conversion; drag the divider")),
     (
         "negative_peek",
@@ -168,6 +188,13 @@ _VIEW_SOURCES: tuple[tuple[str, str, str, str, str], ...] = (
         tr("Negative"),
         "toggle_negative_peek",
         tr("The scan as loaded, before inversion and edits."),
+    ),
+    (
+        "average_peek",
+        "mdi6.filmstrip",
+        tr("Roll Average"),
+        "toggle_average_peek",
+        tr("This frame printed on the roll's average, to try it before you apply it"),
     ),
     (
         "flat_peek",
@@ -214,6 +241,8 @@ _TOOL_ROWS: dict[ToolMode, tuple[str, str, str]] = {
     ToolMode.LOCAL_GRADIENT: (tr("Card Edge"), tr("Drag from the full-exposure edge to where it fades out"), ""),
     ToolMode.ANALYSIS_DRAW: (tr("Draw Region"), tr("Drag the area the meters read"), ""),
     ToolMode.FILM_BASE: (tr("Film Base"), tr("Click the clear rebate to set the roll's film base"), ""),
+    ToolMode.DMIN_PICK: (tr("Dmin"), tr("Click the thinnest spot of the negative: the film base or the deepest shadow"), ""),
+    ToolMode.DMAX_PICK: (tr("Dmax"), tr("Click the densest spot of the negative: the brightest highlight"), ""),
     ToolMode.STRAIGHTEN: (tr("Level"), tr("Draw a line along a horizon or an edge to level the frame"), _FINE_ROTATION),
     ToolMode.KEYSTONE_LINES: (
         tr("Keystone Lines"),
@@ -227,6 +256,8 @@ _CLONE_SOURCE_HINT = tr("Click the photo to pick the area to copy from")
 # The Tools menu, in panel order: a panel section's title, then its tools as (tool, action id, sidebar button
 # path from MainWindow). Zone Placement has no entry: it arms only with a zone picked on the zone strip.
 _CANVAS_TOOLS: tuple[tuple[ToolMode, str, str] | str, ...] = (
+    tr("Analysis"),
+    (ToolMode.FILM_BASE, "film_base", "right_panel.film_base_btn"),
     tr("Crop"),
     (ToolMode.CROP_MANUAL, "manual_crop", "controls_panel.autocrop_sidebar.manual_crop_btn"),
     tr("Straighten"),
@@ -234,7 +265,8 @@ _CANVAS_TOOLS: tuple[tuple[ToolMode, str, str] | str, ...] = (
     (ToolMode.KEYSTONE_LINES, "keystone_lines", "controls_panel.geometry_sidebar.keystone_lines_btn"),
     tr("Metering"),
     (ToolMode.ANALYSIS_DRAW, "analysis_draw", "controls_panel.process_sidebar.analysis_region_btn"),
-    (ToolMode.FILM_BASE, "film_base", "controls_panel.process_sidebar.film_base_btn"),
+    (ToolMode.DMIN_PICK, "dmin_pick", "controls_panel.process_sidebar.dmin_btn"),
+    (ToolMode.DMAX_PICK, "dmax_pick", "controls_panel.process_sidebar.dmax_btn"),
     tr("Filtration"),
     (ToolMode.WB_PICK, "pick_wb", "controls_panel.color_sidebar.pick_wb_btn"),
     tr("Dodge & Burn"),
@@ -344,7 +376,7 @@ class ActionToolbar(QWidget):
         v_layout.addWidget(self._view_row, 0, Qt.AlignmentFlag.AlignHCenter)
 
         icon_size = QSize(BAR_ICON_SIZE, BAR_ICON_SIZE)
-        btn_height = BAR_BUTTON_HEIGHT
+        btn_height = BAR_TRACK_BUTTON_HEIGHT
         self._shortcut_tips: list = []
         self._shortcut_labels: list = []
 
@@ -354,7 +386,7 @@ class ActionToolbar(QWidget):
         self.mode_switch = SegmentedChoice((("fa5s.image", tr("Photo")), ("fa5s.film", tr("Roll"))), mode_tip, data=_MODES)
         self._tip(self.mode_switch, mode_tip, "toggle_toolbar_mode")
         self.mode_switch.setCurrentIndex(_MODES.index(self._mode))
-        self.mode_switch.setFixedHeight(btn_height)
+        self.mode_switch.setFixedHeight(BAR_BUTTON_HEIGHT)
         self.mode_switch.currentChanged.connect(lambda _i: self.set_mode(self.mode_switch.currentData()))
 
         # Not checkable: an open panel is the resting state, and the checked look means armed.
@@ -429,13 +461,35 @@ class ActionToolbar(QWidget):
         self.btn_zoom.setMinimumWidth(self._zoom_min_width)
 
         # Every source here takes the whole canvas, and the controller keeps them exclusive.
-        self.source_choice = StepCombo.of(
-            [label for _flag, _icon, label, _key, _tip in _VIEW_SOURCES],
-            tr("What the canvas shows: the print, a before/after split, or a peek."),
+        self.source_choice = MenuButton(tr("What the canvas shows: the print, a before/after split, or a peek."))
+        source_group = QActionGroup(self)
+        self._source_actions = []
+        for i, (_flag, icon, label, key, tip) in enumerate(_VIEW_SOURCES):
+            action = self.source_choice.choice_menu.addAction(_icon(icon), label)
+            action.setCheckable(True)
+            source_group.addAction(action)
+            if key:
+                self._menu_tip(action, tip, key)
+            else:
+                action.setToolTip(tip)
+            action.triggered.connect(lambda _checked=False, i=i: self._on_source_chosen(i))
+            self._source_actions.append(action)
+        # Sized for the longest view, so changing it does not move the row.
+        source_width = 0
+        for _flag, _icon_name, label, _key, _tip in _VIEW_SOURCES:
+            self.source_choice.setText(icon_text(label))
+            source_width = max(source_width, self.source_choice.sizeHint().width())
+        self.source_choice.setMinimumWidth(source_width)
+        self._show_source(0)
+
+        # Mirrors the Export panel's button once MainWindow calls mirror_export.
+        self._export_menu = QMenu(self)
+        self._export_menu.setToolTipsVisible(True)
+        self.export_split, self.btn_export, self.btn_export_menu = make_split_button(
+            tr("Export"), "mdi6.export-variant", self._export_menu, primary=True
         )
-        for i, (_flag, icon, _label, _key, _tip) in enumerate(_VIEW_SOURCES):
-            self.source_choice.setItemIcon(i, _icon(icon))
-        self._sync_source_tips()
+        self.export_split.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.btn_export.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
         self.overlays_menu = ToggleMenuButton("fa5s.layer-group", "", tr("Overlays: marks drawn over the frame that never change the edit"))
         self._overlay_actions = {}
@@ -469,7 +523,7 @@ class ActionToolbar(QWidget):
                 "fa5s.search-plus",
                 tr("Grain Focuser"),
                 "toggle_grain_focuser",
-                tr("Grain focuser: magnifies the frame's pixels at the pointer, with a sharpness number to compare areas."),
+                tr("Grain focuser: shows the exported pixels at the pointer at their true size, with a sharpness number to compare areas."),
                 self.controller.toggle_grain_focuser,
             ),
             (
@@ -501,6 +555,18 @@ class ActionToolbar(QWidget):
         self._info_actions[0].setToolTip(tr("No corner pills"))
         self._info_actions[1].setToolTip(tr("File name, scan size and film mode"))
         self._info_actions[2].setToolTip(tr("Adds the frame's place in the strip, film, camera and lens, the proof and the export size"))
+
+        # Opens the Roll Average row; checked while the frame uses an average.
+        self._average_icon = _icon("mdi6.filmstrip", checkable=True)
+        self.btn_average = self._action_button(
+            self._average_icon,
+            tr("Roll Average: try the average on this frame; right-click turns every average on or off."),
+            "toggle_average_peek",
+            self._on_average_clicked,
+        )
+        self.btn_average.setCheckable(True)
+        self._average_right_click = RightClickToggleAll([self.btn_average], self._frame_average_states)
+        self._average_right_click.toggledAll.connect(self._on_use_all_averages)
 
         self.btn_tools = MenuButton(tr("Tools: crop, straighten, the pickers, masks and retouching, each with its own row here"))
         self.btn_tools.setIcon(_icon("fa5s.tools"))
@@ -657,7 +723,7 @@ class ActionToolbar(QWidget):
         self._ov_loupe_action.setCheckable(True)
         self._menu_tip(
             self._ov_loupe_action,
-            tr("Grain focuser: magnifies the frame's pixels at the pointer, with a sharpness number to compare areas."),
+            tr("Grain focuser: shows the exported pixels at the pointer at their true size, with a sharpness number to compare areas."),
             "toggle_grain_focuser",
         )
         self._ov_notes_action = view_menu.addAction(overlay_icon["printing_notes"], tr("Printing Notes"))
@@ -747,6 +813,7 @@ class ActionToolbar(QWidget):
             self.btn_redo,
             self.btn_reference,
             self.btn_light_table,
+            self.btn_average,
             self.btn_copy,
             self.btn_copy_bounds,
             self.btn_paste,
@@ -774,7 +841,14 @@ class ActionToolbar(QWidget):
             btn.setFixedHeight(btn_height)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(wrap_tooltip(btn.toolTip()))
-        for btn in (self.btn_zoom, self.btn_tools, self.source_choice, self.overlays_menu):
+        for btn in (
+            self.btn_zoom,
+            self.btn_tools,
+            self.source_choice,
+            self.overlays_menu,
+            self.btn_export,
+            self.btn_export_menu,
+        ):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(btn_height)
             btn.setIconSize(icon_size)
@@ -793,6 +867,7 @@ class ActionToolbar(QWidget):
             "undo": self.btn_undo,
             "redo": self.btn_redo,
             "source": self.source_choice,
+            "average": self.btn_average,
             "overlays": self.overlays_menu,
             "reference": self.btn_reference,
             "copy": self.btn_copy,
@@ -805,6 +880,7 @@ class ActionToolbar(QWidget):
             "palette": self.btn_palette,
             "preferences": self.btn_preferences,
             "shortcuts": self.btn_shortcuts,
+            "export": self.export_split,
         }
         self._row_sequence: list[tuple[QWidget, bool]] = []
         self._available_width = 0
@@ -815,6 +891,7 @@ class ActionToolbar(QWidget):
         self._build_tool_row(v_layout, icon_size, btn_height)
         self._build_paper_row(v_layout, btn_height)
         self._build_zone_row(v_layout)
+        self._build_average_row(v_layout)
         self._build_light_table_row(v_layout, icon_size, rotate_icon_size, btn_height)
 
         main_layout.addWidget(self.mode_switch)
@@ -836,7 +913,7 @@ class ActionToolbar(QWidget):
         layout.setSpacing(THEME.space_md)
         self._tool_layout = layout
         self._shown_tool = ToolMode.NONE
-        self._shown_rows = (False, False, False)  # (tool row, paper row, zone row); none means the view row
+        self._shown_rows = (False, False, False, False)  # (tool, paper, zone, average); none means the view row
         self._tool_slider = None
         self._tool_slider_source = None
 
@@ -859,12 +936,8 @@ class ActionToolbar(QWidget):
             btn.setFixedHeight(btn_height)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_tool_done = labeled_action("fa5s.check", tr("Done"), "", primary=True)
-        self._tip(
-            self.btn_tool_done,
-            tr("Finish the line or shape in progress and leave the tool"),
-            "cancel_tool",
-        )
-        self.btn_tool_done.setFixedHeight(btn_height)
+        self.btn_tool_done.setToolTip(wrap_tooltip(tr("Finish the line or shape in progress and leave the tool, keeping its changes")))
+        self.btn_tool_done.setFixedHeight(BAR_BUTTON_HEIGHT)
         # A narrow bar lays out at minimum widths, which would cut the label down to the icon.
         self.btn_tool_done.setMinimumWidth(self.btn_tool_done.sizeHint().width())
         self.btn_tool_done.clicked.connect(self._on_tool_done)
@@ -907,14 +980,16 @@ class ActionToolbar(QWidget):
         self.btn_paper_back.clicked.connect(lambda: self.controller.show_paper_strip(None))
         self.btn_paper_keep = labeled_action("fa5s.check", tr("Keep"), tr("Print on this paper: make it the Print stock"), primary=True)
         self.btn_paper_keep.clicked.connect(lambda: self.controller.keep_paper_strip())
+        self.btn_paper_back.setFixedHeight(btn_height)
+        self.btn_paper_keep.setFixedHeight(BAR_BUTTON_HEIGHT)
         for btn in (self.btn_paper_back, self.btn_paper_keep):
-            btn.setFixedHeight(btn_height)
             # A narrow bar lays out at minimum widths, which would cut the label down to the icon.
             btn.setMinimumWidth(btn.sizeHint().width())
         self.btn_paper_close = icon_button("fa5s.times", tr("Close the Paper Test Strip"))
         self.btn_paper_close.clicked.connect(lambda: self.controller.toggle_paper_strip(force=False))
-        for widget in (self.paper_layout, self.paper_strip_combo, self.btn_paper_close):
-            widget.setFixedHeight(btn_height)
+        for widget in (self.paper_layout, self.paper_strip_combo):
+            widget.setFixedHeight(BAR_BUTTON_HEIGHT)
+        self.btn_paper_close.setFixedHeight(btn_height)
         layout.addWidget(field_label(tr("Paper test strip")))
         for widget in (
             self.paper_layout,
@@ -930,7 +1005,7 @@ class ActionToolbar(QWidget):
 
     def _sync_paper_row(self) -> None:
         combo = self.paper_strip_combo
-        labels = [resolve_paper(key).label for key in self.controller.paper_strip_keys()]
+        labels = [tr(resolve_paper(key).label) for key in self.controller.paper_strip_keys()]
         state = self.session.state
         shown = state.test_strip_expanded
         self.paper_layout.blockSignals(True)
@@ -969,8 +1044,8 @@ class ActionToolbar(QWidget):
         self.zone_legend.zone_hovered.connect(self.controller.highlight_zone)
         self.btn_zone_close = icon_button("fa5s.times", tr("Close the Zone Overlay"))
         self.btn_zone_close.clicked.connect(lambda: self.controller.toggle_zones_overlay(force=False))
-        for widget in (self.zone_style, self.btn_zone_close):
-            widget.setFixedHeight(BAR_BUTTON_HEIGHT)
+        self.zone_style.setFixedHeight(BAR_BUTTON_HEIGHT)
+        self.btn_zone_close.setFixedHeight(BAR_TRACK_BUTTON_HEIGHT)
         self._zone_label = field_label(tr("Zone overlay"))
         layout.addWidget(self._zone_label)
         layout.addWidget(self.zone_style)
@@ -978,6 +1053,100 @@ class ActionToolbar(QWidget):
         layout.addWidget(self.zone_legend)
         layout.addWidget(self.btn_zone_close)
         v_layout.addWidget(self._zone_row, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def _build_average_row(self, v_layout: QVBoxLayout) -> None:
+        """While the Roll Average peek is up the bar names the baseline, holds the averages it
+        prints with, and keeps them or leaves the frame as it was."""
+        self._average_row = QWidget()
+        self._average_row.hide()
+        layout = QHBoxLayout(self._average_row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(THEME.space_md)
+        self._average_label = field_label(tr("Roll average"))
+        self.average_scope = SegmentedChoice(
+            (("mdi6.select-group", tr("Scene")), ("fa5s.film", tr("Roll"))),
+            tr("Which average the peek prints with: the scene's or the roll's"),
+            data=("scene", "roll"),
+        )
+        self.average_scope.setFixedHeight(BAR_BUTTON_HEIGHT)
+        self.average_scope.currentChanged.connect(
+            lambda _i: self.controller.set_average_peek_scope("roll" if self.average_scope.currentData() == "roll" else None)
+        )
+        self.average_hint = hint_label()
+        self.average_hint.setWordWrap(False)
+        self._average_toggles = {
+            "use_luma_average": tool_toggle(
+                "mdi6.brightness-6", tr("Luma"), tr("The roll's average black and white points; right-click turns every average on or off.")
+            ),
+            "use_color_average": tool_toggle("mdi6.palette-outline", tr("Color"), tr("The roll's average color balance.")),
+            "use_cast_average": tool_toggle("mdi6.scale-balance", tr("Cast"), tr("The roll's gray balance for Cast Removal.")),
+        }
+        for field_name, toggle in self._average_toggles.items():
+            toggle.setFixedHeight(BAR_BUTTON_HEIGHT)
+            toggle.toggled.connect(lambda on, f=field_name: self.controller.set_average_peek_axes(**{f: on}))
+        self._average_row_right_click = RightClickToggleAll(list(self._average_toggles.values()))
+        self._average_row_right_click.toggledAll.connect(self._on_average_all)
+        self.btn_average_keep = labeled_action("fa5s.check", tr("Apply"), "", primary=True)
+        self.btn_average_keep.setToolTip(wrap_tooltip(tr("Apply these averages to this frame, as one edit")))
+        self.btn_average_keep.setMinimumWidth(self.btn_average_keep.sizeHint().width())
+        self.btn_average_keep.clicked.connect(self.controller.keep_average_peek)
+        self.btn_average_close = icon_button("fa5s.times", tr("Leave the frame as it was"))
+        self.btn_average_close.clicked.connect(lambda: self.controller.toggle_average_peek(force=False))
+        self.btn_average_keep.setFixedHeight(BAR_BUTTON_HEIGHT)
+        self.btn_average_close.setFixedHeight(BAR_TRACK_BUTTON_HEIGHT)
+        layout.addWidget(self._average_label)
+        layout.addWidget(self.average_scope)
+        layout.addWidget(self.average_hint)
+        for toggle in self._average_toggles.values():
+            layout.addWidget(toggle)
+        layout.addWidget(self._create_separator())
+        layout.addWidget(self.btn_average_keep)
+        layout.addWidget(self.btn_average_close)
+        v_layout.addWidget(self._average_row, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def _on_average_all(self, on: bool) -> None:
+        shown = {f: on for f, t in self._average_toggles.items() if not t.isHidden() and t.isEnabled()}
+        self.controller.set_average_peek_axes(**shown)
+
+    def _sync_average_row(self) -> None:
+        state = self.session.state
+        process = state.config.process
+        cast = process.process_mode == ProcessMode.C41
+        self._average_toggles["use_cast_average"].setVisible(cast)
+        for field_name, toggle in self._average_toggles.items():
+            toggle.blockSignals(True)
+            toggle.setChecked(bool(state.average_peek_axes.get(field_name)))
+            toggle.blockSignals(False)
+        scopes = self.controller.average_scopes()
+        self.average_scope.setVisible(bool(scopes))
+        self.average_scope.blockSignals(True)
+        self.average_scope.setCurrentIndex(1 if state.average_peek_scope == "roll" else 0)
+        self.average_scope.blockSignals(False)
+        found = self._saved_baseline(state, state.average_peek_scope or "scene")
+        self._average_label.setText(rolls.source_label(self.session.repo, found[1]) if found else tr("Roll average"))
+        outlier = self._average_outlier(state, found)
+        scene = found is not None and found[1].startswith("scene:")
+        # The toggles show what Apply gives, so the hint says what the frame has now.
+        names = {"use_luma_average": tr("Luma"), "use_color_average": tr("Color"), "use_cast_average": tr("Cast")}
+        applied = [name for f, name in names.items() if getattr(process, f) and (cast or f != "use_cast_average")]
+        lines = [tr("Applied: {value}", value=", ".join(applied)) if applied else tr("Applied: none")]
+        if outlier:
+            lines.append(tr("Far from the scene color") if scene else tr("Far from the roll color"))
+        self.average_hint.setText(" · ".join(lines))
+        set_hint_kind(self.average_hint, "warning" if outlier else "muted")
+        self.average_hint.setVisible(True)
+
+    def _saved_baseline(self, state, scope=None):
+        """The baseline the frame's averages read, or the one *scope* names."""
+        scope = scope or rolls.average_scope(state.config.process)
+        return rolls.frame_saved_baseline(self.session.repo, state.active_roll_id, state.current_file_hash or "", scope)
+
+    def _average_outlier(self, state, found) -> bool:
+        """Whether the baseline *found* for this frame measured it far from the roll color."""
+        if found is None:
+            return False
+        h = state.current_file_hash or ""
+        return bool({h, rolls.unforked_hash(h)} & set(found[0].get("outliers", ())))
 
     def _build_light_table_row(self, v_layout: QVBoxLayout, icon_size: QSize, rotate_icon_size: QSize, btn_height: int) -> None:
         """While the Light Table is open, Photo mode acts on the selected frames: Keep and Reject,
@@ -1011,7 +1180,7 @@ class ActionToolbar(QWidget):
         self.btn_lt_auto_crop = labeled_action("fa5s.magic", tr("Auto Crop"), "")
         self._tip(self.btn_lt_auto_crop, tr("Auto Crop the selected frames; crops you drew stay"), None)
         self.btn_lt_auto_crop.clicked.connect(lambda: self.controller.request_batch_auto_crop(assets=self._selected_frames()))
-        self.btn_lt_export = labeled_action("fa5s.file-export", tr("Export"), "")
+        self.btn_lt_export = labeled_action("mdi6.export-variant", tr("Export"), "")
         self._tip(self.btn_lt_export, tr("Export the selected frames with the Export tab's settings, skipping rejected frames"), None)
         self.btn_lt_export.clicked.connect(self.controller.request_export_selected)
         self.btn_lt_more = self._action_button(
@@ -1085,10 +1254,7 @@ class ActionToolbar(QWidget):
 
     def _name_light_table_buttons(self, named: bool) -> None:
         for btn, text, sheet in self._lt_labeled:
-            btn.setText(text if named else "")
-            btn.setStyleSheet(sheet if named else tool_toggle_qss(icon_only=True))
-            # A narrow bar lays out at minimum widths, which would cut a name down to the icon.
-            btn.setMinimumWidth(btn.sizeHint().width())
+            name_labeled_button(btn, text, sheet, named)
 
     def set_light_table(self, on: bool) -> None:
         self._light_table = on
@@ -1135,9 +1301,12 @@ class ActionToolbar(QWidget):
         # An armed tool outranks the paper strip, which outranks the Zone Overlay, which outranks
         # the view row.
         paper = spec is None and state.test_strip_kind == "paper" and bool(state.test_strip)
-        rows = (spec is not None, paper, spec is None and not paper and bool(state.zones_overlay))
+        average = spec is None and not paper and state.average_peek
+        rows = (spec is not None, paper, spec is None and not paper and not average and bool(state.zones_overlay), average)
         if paper:
             self._sync_paper_row()
+        if average:
+            self._sync_average_row()
         if rows != self._shown_rows:
             self._shown_rows = rows
             if rows[2]:
@@ -1145,6 +1314,7 @@ class ActionToolbar(QWidget):
             self._tool_row.setVisible(rows[0])
             self._paper_row.setVisible(rows[1])
             self._zone_row.setVisible(rows[2])
+            self._average_row.setVisible(rows[3])
             self._sync_rows()
         if self._tool_slider is not None:
             self._tool_slider.setEnabled(self._tool_slider_source.isEnabled())
@@ -1288,15 +1458,39 @@ class ActionToolbar(QWidget):
         """Mirror the canvas source and the overlays from state, which the controller sets before it signals."""
         state = self.session.state
         active = next((i for i, (flag, *_rest) in enumerate(_VIEW_SOURCES) if flag and getattr(state, flag)), 0)
-        self.source_choice.blockSignals(True)
-        self.source_choice.setCurrentIndex(active)
-        self.source_choice.blockSignals(False)
-        self.source_choice.set_item_enabled(_SOURCE_INDEX["flatfield_peek"], bool(state.config.flatfield.profile_id))
+        self._show_source(active)
+        self._source_actions[_SOURCE_INDEX["flatfield_peek"]].setEnabled(bool(state.config.flatfield.profile_id))
         for flag, action in self._overlay_actions.items():
             action.setChecked(bool(getattr(state, flag)))
         for flag, action in self._ov_view_actions.items():
             action.setChecked(bool(getattr(state, flag)))
         self._info_actions[state.canvas_info_level].setChecked(True)
+
+    def _show_source(self, index: int) -> None:
+        _flag, icon, label, _key, _tip = _VIEW_SOURCES[index]
+        self._source_actions[index].setChecked(True)
+        self.source_choice.setIcon(_icon(icon))
+        self.source_choice.setText(icon_text(label))
+
+    def mirror_export(self, source: QPushButton, scope_menu: QMenu) -> None:
+        """The bar's Export clicks the Export panel's button and opens its scope menu, so both share one scope."""
+        self.btn_export.clicked.connect(source.click)
+        self._export_menu.addActions(scope_menu.actions())
+        # The menu lists the current, selected and all-visible scopes in that order.
+        labels = (tr("Frame"), tr("Selected"), tr("Roll"))
+        width = 0
+        for label in labels:
+            self._show_export_scope(label)
+            width = max(width, self.btn_export.sizeHint().width())
+        self.btn_export.setMinimumWidth(width)
+        for action, label in zip(scope_menu.actions(), labels, strict=True):
+            action.toggled.connect(lambda checked, label=label: checked and self._show_export_scope(label))
+            if action.isChecked():
+                self._show_export_scope(label)
+        _ExportMirror(source, self.btn_export, self.btn_export_menu)
+
+    def _show_export_scope(self, label: str) -> None:
+        self.btn_export.setText(icon_text(label))
 
     def _on_source_chosen(self, index: int) -> None:
         state = self.session.state
@@ -1331,9 +1525,11 @@ class ActionToolbar(QWidget):
         controller = self.controller
         self._peek_toggles = {
             "negative_peek": controller.toggle_negative_peek,
+            "average_peek": controller.toggle_average_peek,
             "flat_peek": controller.toggle_flat_peek,
             "embedded_peek": controller.toggle_embedded_peek,
             "flatfield_peek": controller.toggle_flatfield_peek,
+            "export_size_view": controller.toggle_export_size_view,
         }
         self._ov_view_actions = {
             "compare_mode": self._ov_compare_action,
@@ -1346,13 +1542,14 @@ class ActionToolbar(QWidget):
             "printing_notes": self._ov_notes_action,
             "cursor_probe": self._ov_probe_action,
         }
-        self.source_choice.currentIndexChanged.connect(self._on_source_chosen)
         for signal in (
             controller.compare_changed,
             controller.flat_peek_changed,
             controller.negative_peek_changed,
+            controller.average_peek_changed,
             controller.embedded_peek_changed,
             controller.flatfield_peek_changed,
+            controller.export_size_view_changed,
             controller.zones_overlay_changed,
             controller.clipping_overlay_changed,
             controller.printing_notes_changed,
@@ -1364,10 +1561,12 @@ class ActionToolbar(QWidget):
         controller.zoom_changed.connect(self._on_zoom_changed)
 
         self.session.state_changed.connect(self._update_ui_state)
+        controller.config_updated.connect(lambda: "average" in self._item_ids and self._sync_average_button())
         self.session.asset_model.layoutChanged.connect(self._update_ui_state)
         self.session.files_changed.connect(self._sync_light_table_row)
         controller.tool_sync_requested.connect(self._sync_tool_row)
         controller.zones_overlay_changed.connect(lambda _on: self._sync_tool_row())
+        controller.average_peek_changed.connect(lambda _on: self._sync_tool_row())
         controller.test_strip_changed.connect(lambda _up: self._sync_tool_row())
         controller.zones_style_changed.connect(lambda _style: self._sync_zone_row())
         self.session.color_vision_changed.connect(self._sync_zone_row)
@@ -1589,10 +1788,65 @@ class ActionToolbar(QWidget):
         # A roll lookup on every state change, so only while the button is on the row.
         if "reset_to_roll" in self._item_ids:
             self.btn_reset_to_roll.setEnabled(bool(self.controller.can_revert_frame_to_roll()))
+        if "average" in self._item_ids:
+            self._sync_average_button()
+
+    def _on_average_clicked(self) -> None:
+        self.controller.toggle_average_peek(force=True)
+        self._sync_average_button()
+
+    def _average_fields(self) -> list[str]:
+        """The averages that apply to this frame: Cast only on a color negative with a neutral axis to use."""
+        state = self.session.state
+        process = state.config.process
+        fields = ["use_luma_average", "use_color_average"]
+        if process.process_mode == ProcessMode.C41:
+            found = self._saved_baseline(state) if state.active_roll_id else None
+            if (found is not None and found[0]["axis"] is not None) or process.use_cast_average:
+                fields.append("use_cast_average")
+        return fields
+
+    def _frame_average_states(self) -> list[bool]:
+        process = self.session.state.config.process
+        return [bool(getattr(process, f)) for f in self._average_fields()]
+
+    def _on_use_all_averages(self, on: bool) -> None:
+        self.controller.set_roll_average(**{f: on for f in self._average_fields()})
+
+    def _sync_average_button(self) -> None:
+        """Checked while the frame uses an average; usable once the roll has a baseline for the frame, or to turn one off."""
+        state = self.session.state
+        process = state.config.process
+        found = self._saved_baseline(state) if state.active_roll_id else None
+        on = process.use_luma_average or process.use_color_average or process.use_cast_average
+        self.btn_average.setChecked(on)
+        # The transfer path prints from a fixed window, with no measurement to average.
+        printed = render_path(process) is RenderPath.PRINT
+        self.btn_average.setEnabled(printed and (found is not None or on))
+        outlier = self._average_outlier(state, found)
+        self.btn_average.setIcon(qta.icon("mdi6.alert", color=THEME.warn_amber) if outlier else self._average_icon)
+        if self.btn_average.isEnabled() or not printed:
+            tip = tooltip_with_shortcut(
+                tr("Roll Average: try the average on this frame; right-click turns every average on or off."), "toggle_average_peek"
+            )
+        elif state.active_roll_id and self.controller.measuring_baseline() is True:
+            tip = tr("Measuring the average…")
+        else:
+            tip = tr("No average for this frame yet")
+        self.btn_average.setToolTip(wrap_tooltip(tip))
 
     def _activate_layout(self) -> None:
         # Innermost first: an outer layout reads its rows' size hints as of their last activation.
-        for widget in (self._view_row, self._tool_row, self._paper_row, self._zone_row, self._light_table_row, self._rows, self):
+        for widget in (
+            self._view_row,
+            self._tool_row,
+            self._paper_row,
+            self._zone_row,
+            self._average_row,
+            self._light_table_row,
+            self._rows,
+            self,
+        ):
             layout = widget.layout()
             if layout is not None:
                 layout.activate()
@@ -1628,13 +1882,7 @@ class ActionToolbar(QWidget):
         self._label(action, action.text(), action_id)
         action.setToolTip(text)
 
-    def _sync_source_tips(self) -> None:
-        """Each view's tooltip in the list carries its key chip."""
-        for i, (_flag, _icon, _label, key, tip) in enumerate(_VIEW_SOURCES):
-            self.source_choice.set_item_tooltip(i, wrap_tooltip(tooltip_with_shortcut(tip, key or None)))
-
     def apply_shortcut_tooltips(self) -> None:
-        self._sync_source_tips()
         for target, text, ids in self._shortcut_tips:
             target.setToolTip(wrap_tooltip(tooltip_with_shortcut(text, ids)))
         for action, text, action_id in self._shortcut_labels:
@@ -1735,7 +1983,7 @@ class ActionToolbar(QWidget):
     def _track_rects(self) -> list[QRect]:
         """Each run of buttons in bar coordinates, with a label between two of them (the frame
         count between Previous and Next). A separator, a field, a slider or a primary button
-        ends a run; a segmented control carries its own track."""
+        ends a run; a segmented control carries its own track, and Export takes a track of its own."""
         rects: list[QRect] = []
 
         def walk(layout) -> None:
@@ -1766,6 +2014,9 @@ class ActionToolbar(QWidget):
                     continue
                 elif isinstance(widget, (QAbstractButton, QLabel)) and not widget.property("primary"):
                     run.append(widget)
+                elif widget is self.export_split:
+                    flush()
+                    rects.append(QRect(widget.mapTo(self, QPoint(0, 0)), widget.size()))
                 else:
                     flush()
             flush()
@@ -1779,7 +2030,7 @@ class ActionToolbar(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(QColor(THEME.border_primary), 1))
         p.setBrush(QColor(THEME.bg_input))
-        pad = THEME.space_xs + 0.5
+        pad = BAR_TRACK_PAD
         for rect in self._track_rects():
             p.drawRoundedRect(QRectF(rect).adjusted(-pad, -pad, pad, pad), THEME.radius_lg, THEME.radius_lg)
 
@@ -1802,6 +2053,17 @@ class ActionToolbar(QWidget):
             optional = [widget for widget in (self.tool_hint, self._tool_slider) if widget is not None]
             for widget in optional:
                 widget.setVisible(True)
+            for widget in optional:
+                if self._bar_width() <= w:
+                    break
+                widget.setVisible(False)
+            self._activate_layout()
+            return
+        if not self._average_row.isHidden():
+            # The name goes first, then the hint; the averages, Apply and close always stay.
+            optional = (self._average_label, self.average_hint)
+            for widget in optional:
+                widget.setVisible(widget is self._average_label or bool(self.average_hint.text()))
             for widget in optional:
                 if self._bar_width() <= w:
                     break
@@ -1854,3 +2116,23 @@ class ActionToolbar(QWidget):
             self._sync_separators()
 
         self._activate_layout()
+
+
+class _ExportMirror(QObject):
+    """Copies the Export panel button's tooltip and enabled state to the bar's split button."""
+
+    def __init__(self, source: QPushButton, main: QPushButton, menu_btn: QToolButton):
+        super().__init__(main)
+        self._source, self._main, self._menu_btn = source, main, menu_btn
+        source.installEventFilter(self)
+        self._sync()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() in (QEvent.Type.EnabledChange, QEvent.Type.ToolTipChange):
+            self._sync()
+        return False
+
+    def _sync(self) -> None:
+        self._main.setEnabled(self._source.isEnabled())
+        self._menu_btn.setEnabled(self._source.isEnabled())
+        self._main.setToolTip(self._source.toolTip())

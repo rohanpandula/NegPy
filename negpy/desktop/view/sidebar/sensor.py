@@ -1,3 +1,6 @@
+from typing import Optional
+
+from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
 from negpy.kernel.system.i18n import tr
 from PyQt6.QtWidgets import QDialog, QHBoxLayout
 
@@ -15,7 +18,6 @@ from negpy.features.stitch.models import stitch_has_triplets
 from negpy.services.assets.crosstalk import CrosstalkProfiles
 from negpy.services.assets.sensor import SensorProfiles
 
-
 _UNMIX_CHOICES = (
     (
         SensorUnmix.LINEAR,
@@ -31,6 +33,8 @@ _UNMIX_CHOICES = (
     ),
 )
 
+_CROSSTALK_FIELDS = ("crosstalk_profile", "crosstalk_matrix", "crosstalk_strength", "crosstalk_process")
+
 
 class SensorSidebar(BaseSidebar):
     """
@@ -41,14 +45,19 @@ class SensorSidebar(BaseSidebar):
 
     def _init_ui(self) -> None:
         conf = self.state.config.process
+        default = DEFAULT_WORKSPACE_CONFIG.process
+        self._crosstalk_dialog: Optional[QDialog] = None
+        self._crosstalk_snapshot: dict = {}  # the frame's crosstalk fields when the editor opened
+        self._crosstalk_previewed: dict = {}  # the fields the editor's last preview set
 
         row = QHBoxLayout()
         self.sensor_label = field_label(tr("Profile"))
         self.sensor_combo = StepCombo()
-        self.sensor_combo.addItems(SensorProfiles.list_profiles())
+        self._fill_sensor_combo(SensorProfiles.list_profiles())
         self.sensor_combo.setToolTip(
             tr(
-                "Sensor profile: removes the color leak between channels in single-shot narrowband scans; run Roll Analysis again after a change."
+                "Sensor crosstalk profile: removes the color leak between channels in a single exposure under narrowband light; "
+                "run Roll Analysis again after a change."
             )
         )
         self.calibrate_sensor_btn = self._icon_action(
@@ -74,10 +83,10 @@ class SensorSidebar(BaseSidebar):
         # Muted, not warning: this is the normal state for anyone not using Linear RAW, so it
         # explains the greyed controls rather than flagging a problem. Text and tooltip are set
         # per reason in _apply_gate.
-        self.sensor_hint = hint_label(tr("Requires Linear RAW."))
+        self.sensor_hint = hint_label("")
         narrowband_header, self.narrowband_fold = group_fold(
             "sensor_narrowband",
-            tr("Single-Shot Narrowband Calibration"),
+            tr("Sensor Crosstalk Profile"),
             row,
             unmix_row,
             self.sensor_hint,
@@ -107,7 +116,9 @@ class SensorSidebar(BaseSidebar):
         self.crosstalk_hint.setToolTip(
             wrap_tooltip(tr("A matrix shows only for the film type that it was saved for, so open the editor to make one."))
         )
-        self.crosstalk_strength_slider = CompactSlider(tr("Strength"), 0.0, 1.0, conf.crosstalk_strength, has_neutral=True)
+        self.crosstalk_strength_slider = CompactSlider(
+            tr("Strength"), 0.0, 1.0, default.crosstalk_strength, value=conf.crosstalk_strength, has_neutral=True
+        )
         self.crosstalk_strength_rail = SliderGroup(self.crosstalk_strength_slider)
         crosstalk_header, crosstalk_fold = group_fold(
             "sensor_crosstalk",
@@ -121,7 +132,9 @@ class SensorSidebar(BaseSidebar):
         self.layout.addLayout(crosstalk_header)
         self.layout.addWidget(crosstalk_fold)
 
-        self.hue_trim_slider = CompactSlider(tr("Hue Trim"), -30.0, 30.0, conf.hue_trim, step=0.5, precision=10, has_neutral=True, unit="°")
+        self.hue_trim_slider = CompactSlider(
+            tr("Hue Trim"), -30.0, 30.0, default.hue_trim, value=conf.hue_trim, step=0.5, precision=10, has_neutral=True, unit="°"
+        )
         self.hue_trim_slider.setToolTip(
             tr("Rotates all hues, for a light that turns yellows orange or greens olive; keep 0 for white light.")
         )
@@ -167,8 +180,8 @@ class SensorSidebar(BaseSidebar):
     # the hint label rather than the combo it describes.
     _SENSOR_BLOCKED = {
         "linear_raw": (
-            tr("Requires Linear RAW."),
-            tr("Sensor profiles need Linear RAW, so the profile is skipped while it is off and your choice is kept."),
+            tr("Requires Linear RAW, for a Single Exposure under narrowband light."),
+            tr("A sensor crosstalk profile needs Linear RAW, so the profile is skipped while it is off and your choice is kept."),
         ),
         "triplet": (
             tr("Not used for a Trichrome triplet."),
@@ -185,15 +198,15 @@ class SensorSidebar(BaseSidebar):
 
         Display-only: conf.sensor_profile is left alone, so the selection comes back intact
         after a Linear RAW or film-process round-trip. Crosstalk and Hue Trim depend on
-        neither the decode basis nor the light, so they stay enabled.
+        neither the decode basis nor the light, so they stay enabled. Calibrate stays enabled too: it
+        reads its own three shots, not this frame.
         """
-        config = self.state.config
-        triplet = is_rgb_triplet(config.rgbscan) or stitch_has_triplets(config.stitch)
-        reason = ("triplet" if triplet else "") or unmix_block_reason(conf)  # the frame's own reason first: a decode change cannot lift it
+        reason = self._unmix_reason()
         available = not reason
-        self.sensor_combo.setCurrentText(conf.sensor_profile if available else SensorProfiles.NONE_NAME)
+        self.sensor_combo.setCurrentIndex(
+            max(0, self.sensor_combo.findData(conf.sensor_profile if available else SensorProfiles.NONE_NAME))
+        )
         self.sensor_combo.setEnabled(available)
-        self.calibrate_sensor_btn.setEnabled(available)
         self.unmix_btn.setEnabled(available and conf.sensor_matrix is not None)
         self.sensor_hint.setVisible(bool(reason))
         if reason:
@@ -201,17 +214,32 @@ class SensorSidebar(BaseSidebar):
             self.sensor_hint.setText(text)
             self.sensor_hint.setToolTip(wrap_tooltip(tip))
 
+    def _unmix_reason(self) -> str:
+        config = self.state.config
+        triplet = is_rgb_triplet(config.rgbscan) or stitch_has_triplets(config.stitch)
+        return ("triplet" if triplet else "") or unmix_block_reason(
+            config.process
+        )  # the frame's own reason first: a decode change cannot lift it
+
+    def _fill_sensor_combo(self, profiles: list) -> None:
+        """Profile names as data; the built-in "None" entry shows translated."""
+        for name in profiles:
+            self.sensor_combo.addItem(tr("None") if name == SensorProfiles.NONE_NAME else name, name)
+
     def _connect_signals(self) -> None:
-        self.sensor_combo.currentTextChanged.connect(self._on_sensor_profile_changed)
+        self.sensor_combo.currentIndexChanged.connect(
+            lambda _i: self._on_sensor_profile_changed(self.sensor_combo.currentData() or SensorProfiles.NONE_NAME)
+        )
         self.unmix_btn.currentIndexChanged.connect(self._on_unmix_changed)
         self.calibrate_sensor_btn.clicked.connect(self._open_sensor_calibration)
 
         self.crosstalk_combo.currentTextChanged.connect(self._on_crosstalk_profile_changed)
         self.manage_crosstalk_btn.clicked.connect(self._open_crosstalk_editor)
+        self.controller.session.frame_previews_ending.connect(self._end_crosstalk_editor)
+        self.controller.session.session_emptied.connect(self._end_crosstalk_editor)
         self.measure_chart_btn.clicked.connect(self._open_chart_calibration)
         self.crosstalk_strength_slider.valueChanged.connect(lambda v: self._on_crosstalk_strength_changed(v, persist=False))
         self.crosstalk_strength_slider.valueCommitted.connect(lambda v: self._on_crosstalk_strength_changed(v, persist=True))
-
         self.hue_trim_slider.valueChanged.connect(lambda v: self._on_hue_trim_changed(v, persist=False))
         self.hue_trim_slider.valueCommitted.connect(lambda v: self._on_hue_trim_changed(v, persist=True))
 
@@ -242,8 +270,12 @@ class SensorSidebar(BaseSidebar):
         dlg.exec()
 
     def _on_sensor_profile_saved(self, name: str) -> None:
-        self._on_sensor_profile_changed(name)
-        self.sync_ui()  # rebuild the combo (now includes the new profile) and select it
+        # Linear RAW off keeps the choice, as the gate does; a slide or a triplet never uses one.
+        if self.state.current_file_hash and self._unmix_reason() in ("", "linear_raw"):
+            self._on_sensor_profile_changed(name)
+        else:
+            self.controller.set_status(tr("Saved sensor profile “{name}”. Select it on a single-shot negative.", name=name), 6000)
+        self.sync_ui()  # rebuild the combo, which now lists the new profile
 
     def _on_crosstalk_profile_changed(self, name: str) -> None:
         # Bake the matrix into the config, so saved edits stay reproducible if the profile file is
@@ -272,8 +304,13 @@ class SensorSidebar(BaseSidebar):
     def _open_crosstalk_editor(self) -> None:
         from negpy.desktop.view.widgets.crosstalk_editor_dialog import CrosstalkEditorDialog
 
+        if self._crosstalk_dialog is not None:
+            self._crosstalk_dialog.raise_()
+            self._crosstalk_dialog.activateWindow()
+            return
         conf = self.state.config.process
-        self._crosstalk_snapshot = (conf.crosstalk_profile, conf.crosstalk_matrix, conf.crosstalk_strength, conf.crosstalk_process)
+        self._crosstalk_snapshot = {f: getattr(conf, f) for f in _CROSSTALK_FIELDS}
+        self._crosstalk_previewed = {}
         dlg = CrosstalkEditorDialog(
             conf.crosstalk_profile, conf.crosstalk_strength, conf.process_mode, parent=self, repo=self.controller.session.repo
         )
@@ -308,19 +345,43 @@ class SensorSidebar(BaseSidebar):
     def _on_crosstalk_preview(self, matrix: object, strength: float, process: str) -> None:
         # The process rides along: the render gates the unmix on it, so a preview without it shows
         # nothing whenever the edited profile is for another film.
+        self._crosstalk_previewed = {
+            "crosstalk_matrix": tuple(matrix) if matrix is not None else None,
+            "crosstalk_strength": strength,
+            "crosstalk_process": process,
+        }
         self.controller.set_roll_default(
-            "sensor",
-            persist=False,
-            crosstalk_matrix=tuple(matrix) if matrix is not None else None,
-            crosstalk_strength=strength,
-            crosstalk_process=process,
-            **invalidate_local_bounds(self.state.config.process),
+            "sensor", persist=False, **self._crosstalk_previewed, **invalidate_local_bounds(self.state.config.process)
         )
 
+    def _end_crosstalk_editor(self) -> None:
+        """Close the editor and take its preview back, so the frame's edit is stored without it."""
+        dlg = self._crosstalk_dialog
+        if dlg is None:
+            return
+        self._crosstalk_dialog = None
+        self._take_back_preview(self._crosstalk_snapshot, self._crosstalk_previewed)
+        dlg.reject()
+
+    def _take_back_preview(self, snapshot: dict, previewed: dict) -> None:
+        """Drop an editor's pending preview from the active frame before its edit is stored."""
+        if not (self.state.current_file_hash and previewed):
+            return
+        self.controller.session.discard_preview()
+        # A persisted edit made during the preview stored it too; only a field the user has not
+        # changed since goes back, and the bounds re-meter instead of taking stale values.
+        conf = self.state.config.process
+        changes = {f: snapshot[f] for f, v in previewed.items() if getattr(conf, f) == v != snapshot[f]}
+        if changes:
+            self.update_config_section("process", render=False, **changes, **invalidate_local_bounds(conf))
+
     def _on_crosstalk_editor_finished(self, dlg, result: int) -> None:
+        if dlg is not self._crosstalk_dialog:
+            return  # ended by _end_crosstalk_editor, which restored the frame
+        self._crosstalk_dialog = None
         if result == QDialog.DialogCode.Accepted:
             name = dlg.selected_name() or CrosstalkProfiles.DEFAULT_NAME
-            snap_strength = self._crosstalk_snapshot[2]
+            snap_strength = self._crosstalk_snapshot["crosstalk_strength"]
             self.controller.set_roll_default(
                 "sensor",
                 crosstalk_profile=name,
@@ -332,15 +393,7 @@ class SensorSidebar(BaseSidebar):
                 **invalidate_local_bounds(self.state.config.process),
             )
         else:
-            profile, matrix, strength, process = self._crosstalk_snapshot
-            self.controller.set_roll_default(
-                "sensor",
-                crosstalk_profile=profile,
-                crosstalk_matrix=matrix,
-                crosstalk_strength=strength,
-                crosstalk_process=process,
-                **invalidate_local_bounds(self.state.config.process),
-            )
+            self.controller.set_roll_default("sensor", **self._crosstalk_snapshot, **invalidate_local_bounds(self.state.config.process))
         self.sync_ui()
 
     def _on_hue_trim_changed(self, val: float, persist: bool = True) -> None:
@@ -352,9 +405,9 @@ class SensorSidebar(BaseSidebar):
         self.block_signals(True)
         try:
             profiles = SensorProfiles.list_profiles()
-            if profiles != [self.sensor_combo.itemText(i) for i in range(self.sensor_combo.count())]:
+            if profiles != [self.sensor_combo.itemData(i) for i in range(self.sensor_combo.count())]:
                 self.sensor_combo.clear()
-                self.sensor_combo.addItems(profiles)
+                self._fill_sensor_combo(profiles)
             self.unmix_btn.setCurrentIndex(max(0, self.unmix_btn.findData(str(conf.sensor_unmix))))
             self._apply_gate(conf)
 
@@ -382,7 +435,7 @@ class SensorSidebar(BaseSidebar):
 
             self.hue_trim_slider.setValue(conf.hue_trim)
 
-            # Only a single-shot narrowband camera rig leaks between bands or turns hues; a group
+            # Only a single-exposure narrowband camera rig leaks between bands or turns hues; a group
             # that holds a setting stays in view whatever the rig.
             camera_narrowband = resolved_rig(self.controller.session.repo, self.state) == ("camera", "narrowband")
             narrowband = camera_narrowband or conf.sensor_matrix is not None

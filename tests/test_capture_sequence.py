@@ -11,9 +11,9 @@ from typing import Optional
 
 import pytest
 
-from negpy.infrastructure.capture import lento_dock
+from negpy.infrastructure.capture import lento_transport as lento_dock
 from negpy.infrastructure.capture.base import CaptureSettings
-from negpy.infrastructure.capture.lento_dock import LentoDock
+from negpy.infrastructure.capture.lento_transport import LentoDock
 from negpy.services.capture.service import CaptureService
 
 

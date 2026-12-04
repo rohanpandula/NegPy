@@ -1,8 +1,8 @@
 import sys
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from PyQt6.QtWidgets import QApplication, QDialog
+from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QPushButton
 
 from negpy.desktop.view.canvas.toolbar import DEFAULT_TOOLBAR_IDS, TOOLBAR_ITEM_BY_ID, TOOLBAR_ITEMS, ActionToolbar, load_toolbar_items
 from negpy.desktop.session import ToolMode
@@ -21,8 +21,10 @@ def _make_toolbar() -> ActionToolbar:
     controller.session.state.compare_mode = False
     controller.session.state.flat_peek = False
     controller.session.state.negative_peek = False
+    controller.session.state.average_peek = False
     controller.session.state.embedded_peek = False
     controller.session.state.flatfield_peek = False
+    controller.session.state.export_size_view = False
     controller.session.state.flat_output = False
     controller.session.state.config.flatfield.profile_id = ""
     controller.session.state.zones_overlay = False
@@ -49,11 +51,12 @@ def _make_toolbar() -> ActionToolbar:
     controller.session.asset_model.rowCount.return_value = 1
     controller.session.repo.get_global_setting.return_value = 1.0
     controller.canvas = None
+    controller.average_scopes.return_value = {}
     controller.render_worker.processor.backend_name = "CPU"
     return ActionToolbar(controller)
 
 
-def _repo(stored, added=("tools",)) -> MagicMock:
+def _repo(stored, added=("tools", "export", "average")) -> MagicMock:
     """A stored row whose new items were already offered, unless *added* says otherwise."""
     repo = MagicMock()
     settings = {"toolbar_items": stored, "toolbar_added_items": list(added)}
@@ -349,14 +352,18 @@ class TestToolbarCustomization(unittest.TestCase):
         repo.save_global_setting.assert_not_called()
 
     def test_a_stored_row_gets_tools_once_before_undo(self):
-        repo = _repo(["prev", "undo", "redo"], added=())
+        repo = _repo(["prev", "undo", "redo"], added=("export", "average"))
         self.assertEqual(load_toolbar_items(repo), ["prev", "tools", "undo", "redo"])
         repo.save_global_settings.assert_called_once_with(
-            {"toolbar_items": ["prev", "tools", "undo", "redo"], "toolbar_added_items": ["tools"]}
+            {"toolbar_items": ["prev", "tools", "undo", "redo"], "toolbar_added_items": ["average", "export", "tools"]}
         )
 
+    def test_a_stored_row_gets_roll_average_once_before_export(self):
+        repo = _repo(["prev", "source", "export"], added=("tools", "export"))
+        self.assertEqual(load_toolbar_items(repo)[-3:], ["source", "average", "export"])
+
     def test_a_stored_row_without_undo_gets_tools_last(self):
-        self.assertEqual(load_toolbar_items(_repo(["prev", "next"], added=())), ["prev", "next", "tools"])
+        self.assertEqual(load_toolbar_items(_repo(["prev", "next"], added=("average",))), ["prev", "next", "tools", "export"])
 
     def test_a_removed_tools_button_stays_removed(self):
         repo = _repo(["prev", "undo"])
@@ -629,8 +636,7 @@ class TestFrameCounter(unittest.TestCase):
 
 class TestViewChooser(unittest.TestCase):
     def _choose(self, tb: ActionToolbar, label: str) -> None:
-        index = next(i for i in range(tb.source_choice.count()) if tb.source_choice.itemText(i).startswith(label))
-        tb.source_choice.setCurrentIndex(index)
+        next(a for a in tb._source_actions if a.text().startswith(label)).trigger()
 
     def test_a_peek_drives_the_controller(self):
         tb = _make_toolbar()
@@ -659,23 +665,68 @@ class TestViewChooser(unittest.TestCase):
         tb = _make_toolbar()
         tb.session.state.embedded_peek = True
         tb._sync_view_state()
-        self.assertEqual(tb.source_choice.currentText(), "Embedded")
+        self.assertEqual(tb.source_choice.text().strip(), "Embedded")
         tb.controller.toggle_embedded_peek.assert_not_called()
 
     def test_a_refused_peek_falls_back_to_print(self):
         """A file with no embedded preview leaves the state off; the chooser must not claim it is on."""
         tb = _make_toolbar()
         self._choose(tb, "Embedded")
-        self.assertEqual(tb.source_choice.currentText(), "Print")
+        self.assertEqual(tb.source_choice.text().strip(), "Print")
 
     def test_flat_scan_needs_no_flat_output(self):
         """The peek renders the flat master from any frame, like its key."""
         tb = _make_toolbar()
         tb.session.state.flat_output = False
         tb._sync_view_state()
-        flat = next(i for i in range(tb.source_choice.count()) if tb.source_choice.itemText(i).startswith("Flat Scan"))
-        self.assertTrue(tb.source_choice.is_item_enabled(flat))
+        flat = next(a for a in tb._source_actions if a.text().startswith("Flat Scan"))
+        self.assertTrue(flat.isEnabled())
         self.assertTrue(tb._ov_flat_peek_action.isEnabled())
+
+
+class TestExportMirror(unittest.TestCase):
+    def _mirrored(self):
+        tb = _make_toolbar()
+        source = QPushButton()
+        source.setToolTip("Export the current frame")
+        menu = QMenu()
+        for text in ("Frame", "Selected", "Roll"):
+            menu.addAction(text).setCheckable(True)
+        menu.actions()[0].setChecked(True)
+        tb.mirror_export(source, menu)
+        return tb, source, menu
+
+    def test_clicks_the_panel_button_and_shares_its_scope_menu(self):
+        tb, source, menu = self._mirrored()
+        clicked = []
+        source.clicked.connect(lambda: clicked.append(True))
+        tb.btn_export.click()
+        self.assertEqual(clicked, [True])
+        self.assertEqual(tb._export_menu.actions(), menu.actions())
+
+    def test_the_label_names_the_chosen_scope(self):
+        tb, _source, menu = self._mirrored()
+        self.assertEqual(tb.btn_export.text().strip(), "Frame")
+        menu.actions()[2].setChecked(True)
+        self.assertEqual(tb.btn_export.text().strip(), "Roll")
+        menu.actions()[1].setChecked(True)
+        self.assertEqual(tb.btn_export.text().strip(), "Selected")
+
+    def test_follows_the_panel_buttons_state(self):
+        tb, source, _menu = self._mirrored()
+        source.setEnabled(False)
+        source.setToolTip("Export every visible frame")
+        self.assertFalse(tb.btn_export.isEnabled())
+        self.assertFalse(tb.btn_export_menu.isEnabled())
+        self.assertEqual(tb.btn_export.toolTip(), "Export every visible frame")
+
+    def test_a_stored_row_gets_export_once_before_overlays(self):
+        repo = _repo(["source", "overlays"], added=("tools", "average"))
+        self.assertEqual(load_toolbar_items(repo), ["source", "export", "overlays"])
+
+    def test_on_the_stock_row_and_hideable(self):
+        self.assertIn("export", DEFAULT_TOOLBAR_IDS)
+        self.assertIn("export", TOOLBAR_ITEM_BY_ID)
 
 
 class TestOverlaysMenu(unittest.TestCase):
@@ -912,7 +963,7 @@ class TestToolsMenu(unittest.TestCase):
 
         tb = _make_toolbar()
         headers = [a.defaultWidget().text() for a in tb.btn_tools.choice_menu.actions() if isinstance(a, QWidgetAction)]
-        self.assertEqual(headers, ["CROP", "STRAIGHTEN", "METERING", "FILTRATION", "DODGE & BURN", "RETOUCH"])
+        self.assertEqual(headers, ["ANALYSIS", "CROP", "STRAIGHTEN", "METERING", "FILTRATION", "DODGE & BURN", "RETOUCH"])
 
     def test_tools_is_on_the_stock_row_and_collapses(self):
         from negpy.desktop.view.canvas.toolbar import _COLLAPSE_ORDER
@@ -1088,7 +1139,7 @@ def test_each_run_of_buttons_sits_flat_in_one_track():
     def rect(w):
         return QRect(w.mapTo(tb, QPoint(0, 0)), w.size())
 
-    buttons = [b for b in tb._view_row.findChildren(QAbstractButton) if b.isVisible()]
+    buttons = [b for b in tb._view_row.findChildren(QAbstractButton) if b.isVisible() and not b.property("primary")]
     assert buttons and all(any(t.contains(rect(b)) for t in tracks) for b in buttons)
     assert not any(t.intersects(rect(tb.mode_switch)) for t in tracks)
     assert tb.btn_tools.isFlat() and not tb.btn_tool_done.isFlat()
@@ -1117,3 +1168,92 @@ def test_every_track_shows_its_side_edges():
         assert image.pixelColor(t.left() - 3, y) == QColor(THEME.border_primary), t
         assert image.pixelColor(t.right() + 3, y) == QColor(THEME.border_primary), t
     tb.close()
+
+
+def test_the_average_peek_shows_its_row_and_right_click_turns_every_average_on(qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    tb = _make_toolbar()
+    state = tb.session.state
+    state.average_peek = True
+    state.average_peek_axes = {"use_luma_average": True, "use_color_average": False, "use_cast_average": False}
+    state.config.process.process_mode = "B&W Negative"
+    tb.controller.session.repo = MagicMock()
+    with patch("negpy.desktop.view.canvas.toolbar.rolls.frame_saved_baseline", return_value=None):
+        tb._sync_tool_row()
+
+    assert not tb._average_row.isHidden()
+    assert tb._average_toggles["use_luma_average"].isChecked()
+    assert not tb._average_toggles["use_color_average"].isChecked()
+    QTest.mouseClick(tb._average_toggles["use_color_average"], Qt.MouseButton.RightButton)
+    tb.controller.set_average_peek_axes.assert_called_with(use_luma_average=True, use_color_average=True)
+
+
+def test_the_average_row_says_what_the_frame_has_applied(qapp):
+    """The toggles show what Apply gives; the hint says what the frame prints with now."""
+    from dataclasses import replace
+
+    tb = _make_toolbar()
+    state = tb.session.state
+    state.average_peek = True
+    state.average_peek_axes = {"use_luma_average": True, "use_color_average": True, "use_cast_average": False}
+    state.config.process = WorkspaceConfig().process
+    tb.controller.average_scopes.return_value = {}
+    with patch("negpy.desktop.view.canvas.toolbar.rolls.frame_saved_baseline", return_value=None):
+        tb._sync_tool_row()
+        assert tb.average_hint.text() == "Applied: none"
+        state.config.process = replace(state.config.process, use_luma_average=True)
+        tb._sync_tool_row()
+    assert tb.average_hint.text() == "Applied: Luma"
+
+
+def _average_toolbar(baseline):
+    tb = _make_toolbar()
+    process = WorkspaceConfig().process
+    tb.session.state.config.process = process
+    tb.session.state.active_roll_id = "r1"
+    tb.session.state.current_file_hash = "h1"
+    tb.controller.measuring_baseline.return_value = False
+    with patch("negpy.desktop.view.canvas.toolbar.rolls.frame_saved_baseline", return_value=baseline):
+        tb._sync_average_button()
+    return tb
+
+
+def test_the_average_row_offers_scene_or_roll_on_a_scene_frame(qapp):
+    tb = _make_toolbar()
+    state = tb.session.state
+    state.average_peek = True
+    state.average_peek_scope = None
+    state.average_peek_axes = {"use_luma_average": True, "use_color_average": True, "use_cast_average": False}
+    state.config.process = WorkspaceConfig().process
+    tb.controller.average_scopes.return_value = {"scene": "Scene “Woods”", "roll": "Roll “Portra”"}
+    with patch("negpy.desktop.view.canvas.toolbar.rolls.frame_saved_baseline", return_value=None):
+        tb._sync_tool_row()
+
+    assert not tb.average_scope.isHidden()
+    tb.average_scope.setCurrentIndex(1)
+    tb.controller.set_average_peek_scope.assert_called_with("roll")
+
+
+def test_the_bar_average_button_waits_for_a_roll_baseline(qapp):
+    tb = _average_toolbar(None)
+    assert not tb.btn_average.isEnabled()
+    assert "No average" in tb.btn_average.toolTip()
+
+
+def test_the_bar_average_button_opens_the_row_and_right_click_writes_all(qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    baseline = ({"floors": (0.0,) * 3, "ceils": (1.0,) * 3, "axis": None, "outliers": ()}, "roll:r1")
+    tb = _average_toolbar(baseline)
+    assert tb.btn_average.isEnabled()
+    assert not tb.btn_average.isChecked()
+    with patch("negpy.desktop.view.canvas.toolbar.rolls.frame_saved_baseline", return_value=baseline):
+        tb.btn_average.click()
+        tb.controller.toggle_average_peek.assert_called_once_with(force=True)
+        assert not tb.btn_average.isChecked()
+        QTest.mouseClick(tb.btn_average, Qt.MouseButton.RightButton)
+    # Cast waits for a neutral axis, so right-click leaves it out.
+    tb.controller.set_roll_average.assert_called_with(use_luma_average=True, use_color_average=True)

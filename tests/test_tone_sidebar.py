@@ -5,6 +5,7 @@ import pytest
 
 from negpy.desktop.session import AppState
 from negpy.desktop.view.sidebar.tone import ToneSidebar
+from negpy.desktop.view.styles.theme import THEME
 from negpy.features.process.models import ProcessMode
 
 
@@ -221,6 +222,26 @@ def test_both_autos_toggle_together(qapp):
     assert not off.auto_exposure and not off.auto_normalize_contrast
 
 
+def test_a_right_click_on_auto_turns_both_autos_on_then_off(qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    controller, sidebar = _metered_sidebar()
+    conf = controller.state.config
+    controller.state.config = replace(conf, exposure=replace(conf.exposure, auto_exposure=True, auto_normalize_contrast=False))
+    sidebar.sync_ui()
+
+    QTest.mouseClick(sidebar.auto_btn, Qt.MouseButton.RightButton)
+    on = controller.apply_config.call_args.args[0].exposure
+    assert on.auto_exposure and on.auto_normalize_contrast
+
+    controller.state.config = controller.apply_config.call_args.args[0]
+    sidebar.sync_ui()
+    QTest.mouseClick(sidebar.auto_btn, Qt.MouseButton.RightButton)
+    off = controller.apply_config.call_args.args[0].exposure
+    assert not off.auto_exposure and not off.auto_normalize_contrast
+
+
 def test_bake_writes_shown_values_and_turns_both_autos_off(qapp):
     from negpy.desktop.auto_sliders import shown_values
 
@@ -287,19 +308,28 @@ def test_confirmed_target_change_warns_but_no_change_does_not(qapp, monkeypatch)
     assert len(warned) == 0
 
 
-def test_mask_spacer_folds_and_grays_out_at_a_neutral_contrast_mask(qapp):
+def test_flat_negative_shows_the_softest_grade_hint(qapp):
     controller = MagicMock()
     controller.state = AppState()
+    controller.state.current_file_hash = "flat"
     sidebar = ToneSidebar(controller)
-    sidebar.sync_ui()
-    fold = sidebar.mask_spacer_fold
-    assert not fold.is_open()
-    fold.set_open(True)
-    assert not sidebar.mask_spacer_slider.isEnabled()
 
-    sidebar.contrast_mask_slider.setValue(0.2)
-    sidebar.contrast_mask_slider.valueChanged.emit(0.2)
-    assert sidebar.mask_spacer_slider.isEnabled()
+    def warns() -> bool:
+        spin = sidebar.grade_slider.spin
+        return "Flat negative" in spin.toolTip() and THEME.warn_amber in spin.styleSheet()
+
+    sidebar.sync_ui()
+    assert not warns()
+
+    flat = {"metered_anchor": 0.507, "textural_range": 0.221, "norm_density_range": 0.509, "shadow_point": 1.062, "highlight_point": 0.15}
+    controller.state.auto_meters["flat"] = flat
+    sidebar.sync_ui()
+    assert not warns()
+
+    cfg = controller.state.config
+    controller.state.config = replace(cfg, exposure=replace(cfg.exposure, grade=170.0))
+    sidebar.sync_ui()
+    assert warns()
 
     sidebar.ch_btn.setCurrentIndex(1)
-    assert not sidebar.mask_spacer_slider.isEnabled()
+    assert not warns()

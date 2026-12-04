@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Optional
 
 from negpy.infrastructure import simulated
-from negpy.infrastructure.capture.lento_dock import VID, PID, LentoDock, discover_port as discover_dock
+from negpy.infrastructure.capture.lento_transport import VID, PID, LentoDock, discover_port as discover_dock
 from negpy.infrastructure.capture.scanlight import Scanlight, discover_port as discover_scanlight
 
 

@@ -1,17 +1,18 @@
 from negpy.kernel.system.text import plural
-from negpy.kernel.system.i18n import tr
+from negpy.kernel.system.i18n import mark, tr
+import functools
 import os
 import re
 import threading
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
 from contextlib import contextmanager
-from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import numpy as np
 from PyQt6.QtCore import QAbstractListModel, QModelIndex, QObject, Qt, pyqtSignal
 
-from negpy.desktop.settings_catalog import GLOBAL_TIER_SECTIONS, apply_selected_fields
+from negpy.desktop.settings_catalog import BW_UNUSED_LAB_FIELDS, GLOBAL_TIER_SECTIONS, ROLL_CARD_LABELS, apply_selected_fields
 from negpy.features.retouch.models import HEAL_SIZE_MAX, HEAL_SIZE_MIN
 from negpy.services.capture.presets import PresetStore
 from negpy.desktop.sticky import (
@@ -24,6 +25,7 @@ from negpy.desktop.sticky import (
     load_sticky_rows,
     migrate_legacy,
     migrate_auto_crop_sticky_row,
+    migrate_carried_chroma_zero,
     migrate_square_before_crop_sticky_row,
     migrate_legacy_export_destination,
     sticky_snapshot,
@@ -31,8 +33,19 @@ from negpy.desktop.sticky import (
 from negpy.desktop.view.canvas.crop_guides import CropGuide
 from negpy.domain.models import PROOF_INTENT_LABELS, ExportPreset, ProofIntent, WorkspaceConfig
 from negpy.features.exposure.models import apply_targets
+from negpy.features.process.capture_color import is_source_profile
+from negpy.features.process.path import is_mono
 from negpy.features.geometry.logic import flip_geometry_and_analysis, has_manual_crop, rotate_geometry_and_analysis
-from negpy.features.process.models import invalidate_local_bounds, mode_aware_exposure_reset, with_process_mode
+from negpy.features.process.models import (
+    SCAN_SETUP_PAPERS,
+    ProcessMode,
+    invalidate_local_bounds,
+    mode_aware_exposure_reset,
+    scan_setup_rig,
+    scan_setup_values,
+    with_process_mode,
+)
+from negpy.infrastructure.loaders.source_kind import is_scanned_positive_source, with_scanner_positive_default
 from negpy.features.rgbscan.models import RgbScanConfig, is_rgb_triplet
 from negpy.features.hdr.logic import resolve_anchor, seed_shadow_density
 from negpy.features.hdr.models import ANCHOR_EV_UNSET, HdrConfig, hdr_frame_paths
@@ -42,8 +55,9 @@ from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
 from negpy.infrastructure.storage.repository import StorageRepository
 from negpy.kernel.system.config import APP_CONFIG, DEFAULT_WORKSPACE_CONFIG
 from negpy.kernel.system.text import count_of
+from negpy.services.assets.capture_modes import BLEND, SINGLE, capture_modes
 from negpy.services.assets.composites import remember_composites
-from negpy.services.assets.triplets import remember_triplets
+from negpy.services.assets.triplets import remember_triplets, triplet_record
 from negpy.services.assets.flatfield import FlatFieldProfiles
 from negpy.services.assets import rolls
 from negpy.services.assets import semantic_model
@@ -70,13 +84,22 @@ class ToolMode(Enum):
     KEYSTONE_LINES = auto()
     ZONE_PLACE = auto()
     FILM_BASE = auto()
+    DMIN_PICK = auto()
+    DMAX_PICK = auto()
 
 
 # These tools' renders carry crop_preview_full, which skips the crop, the border and the filed carrier.
 # Film Base shows the whole scan too: the rebate it reads lies outside the crop.
-UNCROPPED_PREVIEW_TOOLS = frozenset({ToolMode.CROP_MANUAL, ToolMode.ANALYSIS_DRAW, ToolMode.KEYSTONE_LINES, ToolMode.FILM_BASE})
+UNCROPPED_PREVIEW_TOOLS = frozenset(
+    {ToolMode.CROP_MANUAL, ToolMode.ANALYSIS_DRAW, ToolMode.KEYSTONE_LINES, ToolMode.FILM_BASE, ToolMode.DMIN_PICK, ToolMode.DMAX_PICK}
+)
+# Esc puts back what these changed since they opened: each adjusts one thing as often as it likes.
+REVERTIBLE_TOOLS = frozenset({ToolMode.CROP_MANUAL, ToolMode.ANALYSIS_DRAW})
 
 # Zone Overlay looks, by stored key and menu label.
+# Settings that describe a camera, which carry to camera frames only.
+_CAMERA_ONLY_FIELDS = frozenset(rolls.card_fields("lens") + rolls.card_fields("flatfield") + ("highlight_reconstruction",))
+
 ZONE_STYLES = {"false_color": tr("Color"), "zone_map": tr("Grayscale"), "grid": tr("Grid")}
 
 
@@ -119,13 +142,17 @@ class AppState:
     source_exif: Dict[str, Any] = field(default_factory=dict)  # file_hash -> piexif dict
     selected_file_idx: int = -1
     selected_indices: List[int] = field(default_factory=list)
+    # Detect Scenes' groups waiting for Accept or Discard: {"roll", "name", "hashes"} each, never saved.
+    found_scenes: List[Dict[str, Any]] = field(default_factory=list)
     # The roll (negpy.services.assets.rolls) the loaded frames came from, if any -- a
     # plain Add Files pick or a clear leaves this None. Files appended while it is set
-    # join that roll's membership so reopening it later still shows them.
+    # join it when it is a virtual roll; a folder roll holds only its folder's files.
     active_roll_id: Optional[str] = None
     # Where the scan panel writes its frames, as (folder, roll name); None without a Lento Dock. The Film Strip offers Rescan
     # for the frames of that roll.
     capture_target: Optional[Tuple[str, str]] = None
+    # Half Frame for frames in no roll: this session's choice, saved with it, cleared by Unload All.
+    half_frame_loose: bool = False
     active_adjustment_idx: int = 0
     last_metrics: Dict[str, Any] = field(default_factory=dict)
     metrics_lock: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
@@ -133,7 +160,8 @@ class AppState:
     auto_meters: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     preview_raw: Optional[Any] = None
     # Decoder XYZ->camera matrix for preview_raw. Only the transparency transfer reads it.
-    # None for sources that carry no camera matrix (scanner TIFF, JPEG).
+    # None for sources that carry no camera matrix (scanner TIFF, JPEG). A Positive decode carries
+    # its profile's primaries here instead (source_cam_xyz), so a camera is camera_raw_preview().
     preview_cam_xyz: Optional[list] = None
     preview_camera_wb: Optional[list] = None
     # EXIF orientation the decode baked into preview_raw; the flat-field gain takes it.
@@ -159,8 +187,10 @@ class AppState:
     ir_degenerate: bool = False  # IR plane carries image content (B&W/Kodachrome) → IR restore disabled
     original_res: tuple[int, int] = (0, 0)
     clipboard: Optional[WorkspaceConfig] = None
-    # The rows a card copy holds; Paste writes them with no picker. None after a whole copy.
+    # The rows a card copy holds; Paste offers only them. None after a whole copy.
     clipboard_rows: Optional[list] = None
+    # A Roll tab card copy: its values are one unit, so Paste starts with every row on.
+    clipboard_whole_card: bool = False
 
     # ICC Management
     icc_input_path: Optional[str] = None
@@ -211,6 +241,8 @@ class AppState:
     canvas_bg_index: int = 2
     # Render the thumbnails of frames a bulk edit wrote without opening them; off marks them stale
     auto_thumbnail_refresh: bool = False
+    # Measure the roll average in the background when a frame lacks it; off waits for Roll Analysis
+    auto_roll_average: bool = True
     # Preferences > Accessibility, a key into styles.color_vision.PALETTES
     color_vision: str = "standard"
 
@@ -252,7 +284,7 @@ class AppState:
     grain_focuser: bool = False
     # Densitometer reading in a chip beside the pointer. A persisted preference.
     cursor_probe: bool = False
-    # Canvas corner pills: 0 off, 1 basic, 2 full (hud.INFO_*). A persisted preference.
+    # Canvas strip frame info: 0 off, 1 basic, 2 full (hud.INFO_*). A persisted preference.
     canvas_info_level: int = 1
 
     # Printing notes: the dodge/burn map and print recipe over the frame. Display-only and
@@ -327,6 +359,10 @@ class AppState:
     compare_split: float = 0.5
     # True while the compare key is held: the whole picture shows the baseline.
     compare_hold: bool = False
+    # A history step or work print the split compares against instead of the default
+    # conversion, and its badge text. Held as a config: a later edit can delete the step.
+    compare_reference: Optional[Any] = None
+    compare_reference_label: str = ""
 
     # Export presets (globally managed, not per-file)
     export_presets: List[ExportPreset] = field(default_factory=list)
@@ -338,10 +374,20 @@ class AppState:
     flat_peek: bool = False
     # Transient: preview is showing the decoded source as loaded, un-inverted.
     negative_peek: bool = False
+    # Transient: preview is printing the frame on the roll average, with average_peek_axes on.
+    average_peek: bool = False
+    average_peek_axes: dict = field(default_factory=dict)
+    # "roll" while a scene frame peeks at the roll's average instead of its scene's.
+    average_peek_scope: Optional[str] = None
     # Transient: preview is showing the camera's own embedded preview, as a reference.
     embedded_peek: bool = False
     # Transient: preview is showing the selected Flat Field profile's self-check.
     flatfield_peek: bool = False
+    # Transient: preview is showing the frame as it exports, at the export size.
+    export_size_view: bool = False
+    # The open frame's export render for the current edit, for Export Size and the loupe:
+    # {"key", "buffer", "content_rect"}. None while it renders or nothing asks for it.
+    export_view: Optional[Dict[str, Any]] = None
     # A painted peek's canvas keys (negative, embedded, Check Flat Field), apart from last_metrics,
     # which holds the print. Stays until the print is painted again, not until the peek flag drops.
     peek_frame: Optional[Dict[str, Any]] = None
@@ -392,6 +438,16 @@ class AppState:
         return self.last_metrics.get(key, default)
 
 
+def _row_fields(rows: Iterable[Any]) -> frozenset:
+    """The config field names that catalog *rows* write."""
+    return frozenset(f for row in rows for f in row.fields)
+
+
+def camera_raw_preview(state: Any) -> bool:
+    """The open frame carries a camera's matrix, not a Positive decode's source primaries."""
+    return state.preview_cam_xyz is not None and not is_source_profile(state.preview_cam_xyz)
+
+
 def _asset_key(asset: Dict[str, Any]) -> tuple:
     """A file's stable identity: its content hash, plus which half for a half-frame pair
     sharing that hash. Survives `uploaded_files` gaining or losing rows, unlike its position."""
@@ -430,11 +486,32 @@ def composite_kind(asset: Dict[str, Any]) -> str:
     return ""
 
 
+def can_edit_triplet(asset: Dict[str, Any]) -> bool:
+    """Edit Trichrome rebuilds a plain frame or a triplet; it would drop a composite's parts or a half's split."""
+    return composite_kind(asset) in ("", "rgb") and not asset.get("half")
+
+
+def is_plain_triplet(asset: Dict[str, Any]) -> bool:
+    return composite_kind(asset) == "rgb" and not asset.get("half")
+
+
+def trichrome_merge_indices(files: List[Dict[str, Any]], indices: Collection[int]) -> List[int]:
+    """The selection Merge Exposures (Trichrome) joins: three plain frames of three files, else []."""
+    picked = sorted({i for i in indices if 0 <= i < len(files)})
+    if len(picked) != 3 or any(composite_kind(files[i]) for i in picked):
+        return []
+    return picked if len({files[i]["path"] for i in picked}) == 3 else []
+
+
+#: Part rows a stitch tooltip lists before it folds the rest into "+N more".
+STITCH_TOOLTIP_PARTS = 8
+
+
 def composite_summary(asset: Dict[str, Any]) -> str:
-    """One tooltip line naming what a frame is built from. Empty for a plain frame."""
+    """Tooltip text naming what a frame is built from, or how a capture shot it. Empty for a plain frame."""
     kind = composite_kind(asset)
     if kind == "stitch":
-        return tr("Stitched composite of {value}", value=count_of(len(asset["stitch_paths"]) + 1, "frame"))
+        return _stitch_summary(asset)
     if kind == "hdr":
         return tr("HDR merge of {value}", value=count_of(len(hdr_frame_paths(asset)), "exposure"))
     if kind == "rgb":
@@ -443,6 +520,10 @@ def composite_summary(asset: Dict[str, Any]) -> str:
         return tr("Half-frame split ({value} of 2)", value=int(asset["half"]))
     if kind == "diptych":
         return tr("Diptych: both halves, each with its own edit")
+    if asset.get("capture") == BLEND:
+        return tr("Blend capture")
+    if asset.get("capture") == SINGLE:
+        return tr("Single Exposure capture")
     return ""
 
 
@@ -456,6 +537,19 @@ def needs_a_look(asset: Dict[str, Any]) -> bool:
 def flagged_count(assets: Collection[Dict[str, Any]]) -> int:
     """How many of *assets* need a look: the number on the Roll row's Needs You button."""
     return sum(1 for asset in assets if needs_a_look(asset))
+def _stitch_summary(asset: Dict[str, Any]) -> str:
+    """The part count, then one file name per part. A Trichrome part shows by its red file only."""
+    parts = [asset["path"], *asset["stitch_paths"]]
+    count = count_of(len(parts), "frame")
+    if any(green and blue for green, blue in asset.get("stitch_triplets") or ()):
+        header = tr("Stitched composite of {value} (Trichrome)", value=count)
+    else:
+        header = tr("Stitched composite of {value}", value=count)
+    shown = parts if len(parts) <= STITCH_TOOLTIP_PARTS else parts[: STITCH_TOOLTIP_PARTS - 1]
+    lines = [header, *(f"  {os.path.basename(p)}" for p in shown)]
+    if len(shown) < len(parts):
+        lines.append("  " + tr("+{value} more", value=len(parts) - len(shown)))
+    return "\n".join(lines)
 
 
 class AssetListModel(QAbstractListModel):
@@ -469,7 +563,7 @@ class AssetListModel(QAbstractListModel):
         # Returns {asset hash: facts}. Without one, plain queries see file facts only
         # (name, ext, date), which is all a model built outside a session can know.
         self._facts_provider = facts_provider
-        self._sort_order = "name"  # "name" | "date" | "scene"
+        self._sort_order = "name"  # "name" | "date" | "scene" | "frame"
         self._sort_descending = False
         self._filter_text: str = ""
         self._filter_regex: bool = False
@@ -506,6 +600,9 @@ class AssetListModel(QAbstractListModel):
         order = self.effective_sort_order
         if order == "date":
             indices.sort(key=lambda i: _asset_mtime(files[i]), reverse=self._sort_descending)
+        elif order == "frame":
+            facts = self._facts_provider() if self._facts_provider else {}
+            indices.sort(key=lambda i: self._frame_rank(files[i], facts), reverse=self._sort_descending)
         else:
             indices.sort(key=lambda i: files[i]["name"].lower(), reverse=self._sort_descending)
         if order == "scene":
@@ -587,14 +684,18 @@ class AssetListModel(QAbstractListModel):
         return self._filter_text
 
     def set_sort_order(self, order: str) -> None:
-        if order not in ("name", "date", "scene"):
+        if order not in ("name", "date", "scene", "frame"):
             order = "name"
         self._sort_order = order
         self._apply_reindex()
 
     @property
     def has_scenes(self) -> bool:
-        return any(f.get("scene") for f in self._state.uploaded_files)
+        return any(f.get("scene") or f.get("found_scene") for f in self._state.uploaded_files)
+
+    @property
+    def has_found_scenes(self) -> bool:
+        return any(f.get("found_scene") for f in self._state.uploaded_files)
 
     @property
     def effective_sort_order(self) -> str:
@@ -606,10 +707,16 @@ class AssetListModel(QAbstractListModel):
 
     def _scene_rank(self, file_info: dict) -> tuple:
         """Scene sort's outer key. Frames in no scene come last in either direction."""
-        scene = file_info.get("scene")
+        scene = file_info.get("scene") or file_info.get("found_scene")
         if not scene:
             return (1, 0)
         return (0, -scene[0] if self._sort_descending else scene[0])
+
+    def _frame_rank(self, file_info: dict, facts: dict) -> tuple:
+        """Frame No. sort: the frame's metadata Roll, then its Frame No., the name a tie."""
+        f = facts.get(file_info["hash"]) or {}
+        num = f.get("frame")
+        return (f.get("capture_roll", ""), num if num is not None else 0, file_info["name"].lower())
 
     def scene_runs(self) -> list[tuple[Optional[int], int, int]]:
         """``(scene ordinal or None, first row, last row)`` for each scene's block of display
@@ -619,7 +726,7 @@ class AssetListModel(QAbstractListModel):
         files = self._state.uploaded_files
         runs: list[tuple[Optional[int], int, int]] = []
         for row, i in enumerate(self._sorted_indices):
-            scene = files[i].get("scene")
+            scene = files[i].get("scene") or files[i].get("found_scene")
             ordinal = scene[0] if scene else None
             if runs and runs[-1][0] == ordinal:
                 runs[-1] = (ordinal, runs[-1][1], row)
@@ -698,13 +805,23 @@ class AssetListModel(QAbstractListModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             failed = file_info.get("decode_failed")
             if failed:
-                return f"{file_info['path']}\nFailed to load: {failed}\nClick to retry."
+                return file_info["path"] + "\n" + tr("Failed to load: {error}", error=failed) + "\n" + tr("Click to retry.")
             lines = [file_info["path"]]
             summary = composite_summary(file_info)
             if summary:
                 lines.append(summary)
             if file_info.get("scene"):
                 lines.append(tr("Scene: {name}", name=file_info["scene"][2]))
+            average = file_info.get("average")
+            if average:
+                lines.append(
+                    tr("Prints on the roll average. Its color is far from the other frames.")
+                    if average == "outlier"
+                    else tr("Prints on the roll average.")
+                )
+            if file_info.get("own_cards"):
+                names = dict.fromkeys(ROLL_CARD_LABELS.get(k, k) for k in file_info["own_cards"])
+                lines.append(tr("Keeps its own value on: {value}", value=", ".join(names)))
             if asset_thumbnail_key(file_info) in self._state.stale_thumbnails:
                 lines.append(tr("Thumbnail predates a settings change; open the frame or use Update Thumbnails to refresh it."))
             return "\n".join(lines)
@@ -801,6 +918,21 @@ def resolve_asset_process_mode(params: WorkspaceConfig, asset: dict) -> Workspac
     return with_process_mode(params, str(mode))
 
 
+def resolve_asset_capture(params: WorkspaceConfig, asset: dict) -> WorkspaceConfig:
+    """Open a fresh Blend or Single Exposure frame as its capture imported it: C-41, with the
+    narrowband rig's decode and print stock. The import applies these only to a frame opened in
+    the capture session; a trichrome needs no such record, because its triplet decides its decode.
+    Applied only when the frame has no saved edit, so a later change on it still wins."""
+    if asset.get("capture") not in (BLEND, SINGLE):
+        return params
+    linear_raw, paper = scan_setup_values("camera", "narrowband")
+    params = with_process_mode(params, ProcessMode.C41)
+    params = replace(params, process=replace(params.process, linear_raw=linear_raw))
+    if params.exposure.paper_profile in SCAN_SETUP_PAPERS:
+        params = replace(params, exposure=replace(params.exposure, paper_profile=paper))
+    return params
+
+
 def resolve_asset_hdr_seed(params: WorkspaceConfig, asset: dict) -> WorkspaceConfig:
     """Open a fresh merge with its recovered shadow range already dialled in.
 
@@ -862,6 +994,61 @@ def resolve_asset_stitch(params: WorkspaceConfig, asset: dict) -> WorkspaceConfi
     return replace(params, stitch=StitchConfig())
 
 
+@dataclass
+class FrameBatch:
+    """What a change to several frames overwrote: each frame's config before it, the open frame's,
+    each frame's card locks per roll, and the roll's values a push replaced (`roll_undo` puts them back).
+    `after` holds what the batch wrote to each frame."""
+
+    label: str
+    active_hash: Optional[str]
+    active_before: WorkspaceConfig
+    frames: Dict[str, WorkspaceConfig] = field(default_factory=dict)
+    locks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    after: Dict[str, WorkspaceConfig] = field(default_factory=dict)
+    roll_undo: Optional[Callable[[], None]] = None
+
+
+_AVERAGE_CHOICES = ("use_luma_average", "use_color_average", "use_cast_average")
+
+
+def _undo_batch_fields(
+    before: WorkspaceConfig, after: WorkspaceConfig, now: WorkspaceConfig, saved: WorkspaceConfig
+) -> tuple[WorkspaceConfig, set]:
+    """*now* with each field the batch changed from *before* to *after* put back, and the (section, field)
+    pairs that changed again since and keep their value. A later change is one in the *saved* edit, so a
+    value that only the open frame's roll and sticky overlays show is none. Returns *now* when nothing goes back."""
+    sections: Dict[str, Any] = {}
+    kept: set = set()
+    for section in fields(WorkspaceConfig):
+        old, wrote, stored = (getattr(c, section.name) for c in (before, after, saved))
+        changes = {}
+        for f in fields(old):
+            if not f.init or rolls.same_value(getattr(old, f.name), getattr(wrote, f.name)):
+                continue
+            if rolls.same_value(getattr(stored, f.name), getattr(wrote, f.name)):
+                changes[f.name] = getattr(old, f.name)
+            else:
+                kept.add((section.name, f.name))
+        if changes:
+            sections[section.name] = replace(getattr(now, section.name), **changes)
+    return (replace(now, **sections) if sections else now), kept
+
+
+def _records_batch(label: str):
+    """A session method that changes several frames, recorded as one batch for undo_last_batch."""
+
+    def wrap(method):
+        @functools.wraps(method)
+        def recorded(self, *args, **kwargs):
+            with self.recording_batch(tr(label)):
+                return method(self, *args, **kwargs)
+
+        return recorded
+
+    return wrap
+
+
 class DesktopSessionManager(QObject):
     """
     Manages application state, file list, and configuration persistence.
@@ -872,15 +1059,19 @@ class DesktopSessionManager(QObject):
     history_changed = pyqtSignal()  # Emitted when undo/redo/persist happens
     work_prints_changed = pyqtSignal()  # A named version was saved, renamed or deleted
     settings_saved = pyqtSignal()
+    frame_previews_ending = pyqtSignal()  # The live config is about to become a stored edit: a preview a tool owns ends here
     active_file_changing = pyqtSignal()  # Outgoing file about to be replaced — last chance to snapshot it
     settings_copied = pyqtSignal()
     settings_pasted = pyqtSignal()
     # A view that reads styles.color_vision repaints on this.
     color_vision_changed = pyqtSignal()
+    auto_thumbnail_refresh_changed = pyqtSignal(bool)
+    auto_roll_average_changed = pyqtSignal(bool)
     canvas_bg_changed = pyqtSignal()
     settings_synced = pyqtSignal(str)  # Bulk "Apply to selected" done — carries a status message
     frames_edited_offscreen = pyqtSignal(list)  # hashes whose saved edits changed without a render
     frame_flags_changed = pyqtSignal()  # A frame gained or lost a flag: the count of frames that need a look follows
+    batch_recorded = pyqtSignal()  # a change to several frames that undo_last_batch can take back
     file_selected = pyqtSignal(str)  # Emits file path when active file changes
     session_emptied = pyqtSignal()  # Last file removed — the viewer must blank the stale frame
 
@@ -897,6 +1088,8 @@ class DesktopSessionManager(QObject):
         self.repo = repo
         self.state = AppState()
         self._preview_history: Optional[Tuple[str, WorkspaceConfig]] = None
+        self._batch: Optional[FrameBatch] = None
+        self.last_batch: Optional[FrameBatch] = None
         self._search_facts: Optional[Dict[str, Dict[str, Any]]] = None
         self.asset_model = AssetListModel(self.state, self.search_facts)
         # Both signals already fire from every mutation that can change a frame's
@@ -916,6 +1109,7 @@ class DesktopSessionManager(QObject):
         migrate_legacy_export_destination(self.repo)
         migrate_auto_crop_sticky_row(self.repo)
         migrate_square_before_crop_sticky_row(self.repo)
+        migrate_carried_chroma_zero(self.repo)
 
         # Load global hardware settings
         saved_gpu = self.repo.get_global_setting("gpu_enabled")
@@ -936,6 +1130,7 @@ class DesktopSessionManager(QObject):
         if saved_bg is not None:
             self.state.canvas_bg_index = int(saved_bg)
         self.state.auto_thumbnail_refresh = bool(self.repo.get_global_setting("auto_thumbnail_refresh", False))
+        self.state.auto_roll_average = bool(self.repo.get_global_setting("auto_roll_average", True))
         self.state.color_vision = str(self.repo.get_global_setting("color_vision", "standard") or "standard")
         self.state.zone_hover_highlight = bool(self.repo.get_global_setting("zone_hover_highlight", True))
         self.state.cursor_probe = bool(self.repo.get_global_setting("cursor_probe", False))
@@ -1167,6 +1362,13 @@ class DesktopSessionManager(QObject):
         if self.state.auto_thumbnail_refresh != on:
             self.state.auto_thumbnail_refresh = on
             self.repo.save_global_setting("auto_thumbnail_refresh", on)
+            self.auto_thumbnail_refresh_changed.emit(on)
+
+    def set_auto_roll_average(self, on: bool) -> None:
+        if self.state.auto_roll_average != on:
+            self.state.auto_roll_average = on
+            self.repo.save_global_setting("auto_roll_average", on)
+            self.auto_roll_average_changed.emit(on)
 
     def set_color_vision(self, key: str) -> None:
         if self.state.color_vision != key:
@@ -1217,7 +1419,7 @@ class DesktopSessionManager(QObject):
         self.repo.save_global_setting("linear_format", self.state.linear_format)
         self.repo.save_global_setting("linear_jxl_effort", self.state.linear_jxl_effort)
 
-    def _apply_sticky_settings(self, config: WorkspaceConfig, only_global: bool = False) -> WorkspaceConfig:
+    def _apply_sticky_settings(self, config: WorkspaceConfig, only_global: bool = False, path: str = "") -> WorkspaceConfig:
         """
         Overlays globally persisted settings onto the config.
 
@@ -1230,9 +1432,11 @@ class DesktopSessionManager(QObject):
           gets bare WorkspaceConfig() defaults for every catalog field.
 
         The carries below are hard-coded because they are not plain config-value copies:
-        the rig-global flat-field profile, the Kelvin roll-locks, the export fields with no
+        the last chosen flat-field profile, the Kelvin roll-locks, the export fields with no
         catalog row, and the scan-setup preferences. They apply regardless of
         `sticky_settings_enabled`, which only gates the catalog-row overlay above.
+
+        A film scanner *path* (film_scanner_file) takes no _CAMERA_ONLY_FIELDS and no last chosen profile.
         """
         from negpy.features.metadata.models import resolve_description_fields
 
@@ -1243,18 +1447,6 @@ class DesktopSessionManager(QObject):
             if remainder:
                 config = replace(config, export=replace(config.export, **remainder))
 
-        # The flat-field profile is rig-global, so the active one always overrides the
-        # per-file id. New files default to enabled when a profile is active, and saved
-        # files keep their toggle.
-        active_ff = self.repo.get_global_setting("flatfield_active_profile")
-        ff_prof = FlatFieldProfiles.get(active_ff) if active_ff else None
-        ff_id = ff_prof.id if ff_prof else ""
-        config = replace(config, flatfield=replace(config.flatfield, profile_id=ff_id))
-        # Distortion left the profile for the per-image geometry; adopt a legacy rig value
-        # once, on frames that carry none of their own.
-        if config.geometry.distortion_k1 == 0.0 and ff_prof is not None and ff_prof.k1 != 0.0:
-            config = replace(config, geometry=replace(config.geometry, distortion_k1=ff_prof.k1))
-
         if only_global:
             rows = load_sticky_rows(self.repo)
             rows = [r for r in rows if r.section in GLOBAL_TIER_SECTIONS]
@@ -1262,6 +1454,21 @@ class DesktopSessionManager(QObject):
             rows = load_sticky_rows(self.repo)
         else:
             rows = []
+
+        active_ff = self.repo.get_global_setting("flatfield_active_profile")
+        ff_id = active_ff if active_ff and FlatFieldProfiles.get(active_ff) is not None else ""
+        camera_rows = [r for r in rows if _CAMERA_ONLY_FIELDS.intersection(r.fields)]
+        # Telling a Coolscan NEF from a camera NEF opens the file, so ask only when a camera setting would carry.
+        if (ff_id or camera_rows) and self.film_scanner_file(path):
+            ff_id = ""
+            rows = [r for r in rows if r not in camera_rows]
+        config = self._with_known_flatfield_profile(config, ff_id)
+        # Distortion left the profile for the per-image geometry; adopt a legacy value once,
+        # from the frame's own profile, on frames that carry none of their own.
+        own_ff = FlatFieldProfiles.get(config.flatfield.profile_id) if config.flatfield.profile_id else None
+        if config.geometry.distortion_k1 == 0.0 and own_ff is not None and own_ff.k1 != 0.0:
+            config = replace(config, geometry=replace(config.geometry, distortion_k1=own_ff.k1))
+
         # Description fields carry on their own key, so the last Description… confirm wins
         # for the roll rather than whichever frame was saved last.
         wants_desc = any("description_fields" in r.fields for r in rows)
@@ -1286,9 +1493,21 @@ class DesktopSessionManager(QObject):
         if only_global:
             return config
 
-        config = replace(config, flatfield=replace(config.flatfield, apply=bool(ff_id)))
+        # On with the last chosen profile, unless the user carries the Flat Field row itself.
+        if sticky_cfg is not None and any(r.section == "flatfield" for r in rows):
+            config = self._with_known_flatfield_profile(config, ff_id)
+        else:
+            config = replace(config, flatfield=replace(config.flatfield, profile_id=ff_id, apply=bool(ff_id)))
 
         return self._with_scan_setup(config)
+
+    @staticmethod
+    def _with_known_flatfield_profile(config: WorkspaceConfig, fallback_id: str) -> WorkspaceConfig:
+        """A frame keeps its own flat-field profile, because lights and film formats each need one.
+        A profile this machine does not have counts as none and takes *fallback_id*, the last chosen."""
+        if config.flatfield.profile_id and FlatFieldProfiles.get(config.flatfield.profile_id) is not None:
+            return config
+        return replace(config, flatfield=replace(config.flatfield, profile_id=fallback_id))
 
     def _empty_session_config(self) -> WorkspaceConfig:
         """The config with no frame loaded: what the next fresh frame gets. Any persisted
@@ -1333,16 +1552,20 @@ class DesktopSessionManager(QObject):
         from dataclasses import asdict
 
         snapshot = sticky_snapshot(config)
-        if PresetStore(self.repo).owns_sensor_profile(config.process.sensor_profile):
-            # A Scanlight preset's profile reaches a roll through that preset's scans. Carried
-            # from here it would land on rolls scanned another way.
+
+        def keep_stored(keys: Iterable[str]) -> None:
             stored = self.repo.get_global_setting(STICKY_CONFIG_KEY)
             stored = stored if isinstance(stored, dict) else {}
-            for key in ("sensor_profile", "sensor_matrix"):
+            for key in keys:
                 if key in stored:
                     snapshot[key] = stored[key]
                 else:
                     snapshot.pop(key, None)
+
+        if PresetStore(self.repo).owns_sensor_profile(config.process.sensor_profile):
+            # A Scanlight preset's profile reaches a roll through that preset's scans. Carried
+            # from here it would land on rolls scanned another way.
+            keep_stored(("sensor_profile", "sensor_matrix"))
         kept = []
         if has_manual_crop(config.geometry) or self._keep_carried_crop:
             kept.extend(("crop_from_auto", "crop_rect", "crop_detect_key"))
@@ -1350,13 +1573,12 @@ class DesktopSessionManager(QObject):
             kept.extend(("wb_cyan", "wb_magenta", "wb_yellow", "density"))
         if kept:
             # A hand-drawn crop, or a reset of one, is one frame's placement: the carried crop stays as it was, whole.
-            stored = self.repo.get_global_setting(STICKY_CONFIG_KEY)
-            stored = stored if isinstance(stored, dict) else {}
-            for key in kept:
-                if key in stored:
-                    snapshot[key] = stored[key]
-                else:
-                    snapshot.pop(key, None)
+            keep_stored(kept)
+        if self.film_scanner_file(self.state.current_file_path or ""):
+            keep_stored(_CAMERA_ONLY_FIELDS)
+        if is_mono(config.process):
+            # The color controls a black-and-white frame hides: a value there was never seen.
+            keep_stored(BW_UNUSED_LAB_FIELDS)
         self.repo.save_global_settings(
             {
                 STICKY_CONFIG_KEY: snapshot,
@@ -1391,6 +1613,7 @@ class DesktopSessionManager(QObject):
         sticky settings, a reset from bare defaults.
         """
         config = resolve_asset_process_mode(config, asset)
+        config = resolve_asset_capture(config, asset)
         config = resolve_asset_hdr_seed(config, asset)
         return resolve_asset_hdr(resolve_asset_stitch(resolve_asset_rgbscan(config, asset), asset), asset)
 
@@ -1403,28 +1626,29 @@ class DesktopSessionManager(QObject):
 
         Keyed on the unforked hash: a lock is about this physical frame's relationship
         to the roll, and must survive forking or unforking its edit identity.
-        A *fresh* frame, one with no saved edit, also takes the roll's frame seed.
+        A *fresh* frame, one with no saved edit, also takes the roll's frame seed. A frame in
+        no roll has no roll baseline to average, so an average it does not already ride is off.
         """
         roll_id = rolls.frame_roll(self.repo, self.state.active_roll_id, asset)
         if roll_id is None:
-            return config
+            return self._without_unbaselined_averages(config)
         if fresh and (seed := rolls.frame_seed(self.repo, roll_id)):
             config = with_frame_seed(config, seed)
         file_hash = unforked_hash(asset["hash"])
         config = rolls.resolve_roll_config(self.repo, roll_id, file_hash, config)
         return rolls.resolve_roll_baseline(self.repo, roll_id, file_hash, config)
 
-    def _keep_locked_flatfield_profile(self, saved: WorkspaceConfig, config: WorkspaceConfig, asset: dict) -> WorkspaceConfig:
-        """Put back the saved flat-field profile when that card is locked.
-
-        The rig-global profile replaces profile_id before the lock is read.
-        """
-        roll_id = rolls.frame_roll(self.repo, self.state.active_roll_id, asset)
-        if roll_id is None:
-            return config
-        if "flatfield" not in rolls.frame_override_cards(self.repo, roll_id, unforked_hash(asset["hash"])):
-            return config
-        return replace(config, flatfield=replace(config.flatfield, profile_id=saved.flatfield.profile_id))
+    @staticmethod
+    def _without_unbaselined_averages(config: WorkspaceConfig) -> WorkspaceConfig:
+        """Use Average off where nothing saved backs it: Luma and Color without a baseline, Cast
+        without a neutral axis. The render ignores such an average, so no pixel changes."""
+        proc = config.process
+        off = {}
+        if not proc.is_locked_initialized:
+            off.update({k: False for k in ("use_luma_average", "use_color_average") if getattr(proc, k)})
+        if proc.use_cast_average and proc.locked_neutral_axis is None:
+            off["use_cast_average"] = False
+        return replace(config, process=replace(proc, **off)) if off else config
 
     def load_edit_from_sidecar(self, path: str) -> bool:
         """Replace the active frame's edit with the sidecar at *path*, as an undoable
@@ -1437,9 +1661,10 @@ class DesktopSessionManager(QObject):
         if saved is None:
             return False
         asset = self.state.uploaded_files[idx]
-        config = self._apply_sticky_settings(saved, only_global=True)
+        config = self._apply_sticky_settings(saved, only_global=True, path=asset["path"])
+        before = self.state.config
         self.update_config(resolve_asset_hdr(resolve_asset_stitch(resolve_asset_rgbscan(config, asset), asset), asset), persist=True)
-        self.relock_diverged_cards()
+        self.relock_diverged_cards(before)
         return True
 
     def _hydrate_asset_config(self, asset: dict) -> WorkspaceConfig:
@@ -1455,16 +1680,28 @@ class DesktopSessionManager(QObject):
         if saved_config is not None:
             # A saved edit keeps its own process mode and shadow lift, which are the user's
             # now, so only the wiring overlays apply.
-            config = self._overlay_roll_defaults(self._apply_sticky_settings(saved_config, only_global=True), asset)
-            config = self._keep_locked_flatfield_profile(saved_config, config, asset)
+            config = self._overlay_roll_defaults(self._apply_sticky_settings(saved_config, only_global=True, path=asset["path"]), asset)
             return resolve_asset_hdr(resolve_asset_stitch(resolve_asset_rgbscan(config, asset), asset), asset)
         # Sticky settings include the global process mode, which a composite must not take over
         # the mode of the frames it was built from. _asset_defaults applies after.
         #
         # Not a bare WorkspaceConfig(): only this config holds the shipped autocrop fields, and the
         # print/transfer curves are an identity at it (transfer_grade_ref, test_transparency_transfer.py).
-        config = self._overlay_roll_defaults(self._apply_sticky_settings(DEFAULT_WORKSPACE_CONFIG, only_global=False), asset, fresh=True)
-        return self._asset_defaults(config, asset)
+        config = self._overlay_roll_defaults(
+            self._apply_sticky_settings(DEFAULT_WORKSPACE_CONFIG, only_global=False, path=asset["path"]), asset, fresh=True
+        )
+        config = self._asset_defaults(config, asset)
+        return config if self._roll_sets_positive(asset) else with_scanner_positive_default(config, asset["path"])
+
+    def film_scanner_file(self, path: str) -> bool:
+        """The Scanning Setup says Film Scanner, or *path* is not a camera RAW. A pick of Camera
+        does not cover a TIFF, because the Scan tab's source can differ from the Setup card."""
+        return scan_setup_rig(self.repo.get_global_setting("scan_setup"))[0] == "scanner" or is_scanned_positive_source(path)
+
+    def _roll_sets_positive(self, asset: dict) -> bool:
+        """The frame's roll holds a Positive value on its Film card, which beats the scanner default."""
+        roll_id = rolls.frame_roll(self.repo, self.state.active_roll_id, asset)
+        return roll_id is not None and "positive_source" in rolls.roll_defaults(self.repo, roll_id)
 
     def config_for_asset(self, asset: dict) -> WorkspaceConfig:
         """Return an asset's hydrated config without changing the active session state.
@@ -1504,6 +1741,7 @@ class DesktopSessionManager(QObject):
         if 0 <= index < len(self.state.uploaded_files):
             # Save current before switching, but only if user actually made explicit edits
             if self.state.current_file_hash:
+                self.end_frame_previews()
                 self._commit_preview()
                 if self._config_dirty:
                     self.repo.save_file_settings(
@@ -1581,17 +1819,98 @@ class DesktopSessionManager(QObject):
             self.select_file(advance_to)
 
     def _stamp_scenes(self) -> None:
-        by_hash = rolls.scene_by_hash(self.repo, self.state.active_roll_id)
+        """Marks each loaded frame with its scene, ``(ordinal, scene_id, name)``, or its found scene,
+        ``(ordinal, index, name)`` numbered on from the scenes. Found scenes of another roll drop."""
+        roll_id = self.state.active_roll_id
+        by_hash = rolls.scene_by_hash(self.repo, roll_id)
+        self.state.found_scenes = [s for s in self.state.found_scenes if s["roll"] == roll_id]
+        first = len(rolls.roll_scenes(self.repo, roll_id)) + 1
+        found = {h: (first + k, k, s["name"]) for k, s in enumerate(self.state.found_scenes) for h in s["hashes"]}
         for f in self.state.uploaded_files:
-            hit = by_hash.get(unforked_hash(f["hash"]))
-            if hit:
-                f["scene"] = hit
+            for key, hit in (("scene", by_hash.get(unforked_hash(f["hash"]))), ("found_scene", found.get(f["hash"]))):
+                if hit:
+                    f[key] = hit
+                else:
+                    f.pop(key, None)
+
+    def _stamp_averages(self, hashes: Optional[Collection[str]] = None) -> bool:
+        """Marks each loaded frame (or each of *hashes*) that uses the roll average, ``average`` "on"
+        or "outlier", for the Film Strip. True when a mark changed."""
+        files = [f for f in self.state.uploaded_files if hashes is None or f["hash"] in hashes]
+        saved = self.repo.load_file_settings_many([f["hash"] for f in files])
+        # The roll's Use Average default reaches every frame that has not locked Roll Analysis,
+        # a saved edit included, as hydration lays it over the edit.
+        defaults = rolls.roll_defaults(self.repo, self.state.active_roll_id) if self.state.active_roll_id else {}
+        roll_rides = any(rolls.config_value(defaults[k]) for k in rolls.card_fields("baseline") if k in defaults)
+        changed = False
+        for f in files:
+            if f["hash"] == self.state.current_file_hash:
+                process = self.state.config.process
+            elif f["hash"] in saved:
+                process = (self._overlay_roll_defaults(saved[f["hash"]], f) if roll_rides else saved[f["hash"]]).process
+            elif roll_rides:
+                process = self.config_for_asset(f).process
             else:
-                f.pop("scene", None)
+                process = None
+            mark = None
+            if process is not None and (process.use_luma_average or process.use_color_average or process.use_cast_average):
+                mark = "outlier" if rolls.frame_is_outlier(self.repo, process, f["hash"]) else "on"
+            if mark != f.get("average"):
+                changed = True
+                if mark:
+                    f["average"] = mark
+                else:
+                    f.pop("average", None)
+        return changed
+
+    def _stamp_capture_modes(self) -> None:
+        """Marks each loaded single-file frame that a Blend or Single Exposure capture shot, ``capture``."""
+        modes = capture_modes(self.repo, [f["path"] for f in self.state.uploaded_files if f.get("path")])
+        for f in self.state.uploaded_files:
+            mode = modes.get(f.get("path", ""))
+            if mode:
+                f["capture"] = mode
+            else:
+                f.pop("capture", None)
+
+    def refresh_capture_marks(self) -> None:
+        self._stamp_capture_modes()
+        self.asset_model.refresh()
+        self.files_changed.emit()
+
+    def refresh_average_marks(self, hashes: Optional[Collection[str]] = None) -> None:
+        changed = self._stamp_averages(hashes)
+        if self._stamp_own_cards() or changed:
+            self.asset_model.refresh()
+            self.files_changed.emit()
+
+    def refresh_own_marks(self) -> None:
+        """Re-reads which loaded frames keep their own value on a Roll-tab card."""
+        if self._stamp_own_cards():
+            self.asset_model.refresh()
+            self.files_changed.emit()
+
+    def _stamp_own_cards(self) -> bool:
+        """Stamps each loaded frame with the cards it locks away from the active roll, ``own_cards``,
+        for the Film Strip. True when a mark changed."""
+        entry = rolls.roll_for_id(self.repo, self.state.active_roll_id) if self.state.active_roll_id else None
+        overrides = (entry or {}).get("frame_overrides", {})
+        changed = False
+        for f in self.state.uploaded_files:
+            own = tuple(sorted(overrides.get(unforked_hash(f["hash"]), ())))
+            if own != f.get("own_cards", ()):
+                changed = True
+                if own:
+                    f["own_cards"] = own
+                else:
+                    f.pop("own_cards", None)
+        return changed
 
     def refresh_scene_marks(self) -> None:
         """Re-reads the active roll's scenes onto the loaded frames after a scene edit."""
         self._stamp_scenes()
+        self._stamp_averages()
+        self._stamp_capture_modes()
         self.asset_model.refresh()
         self.files_changed.emit()
 
@@ -1611,6 +1930,7 @@ class DesktopSessionManager(QObject):
         visible = set(ordered)
         return [i for i in self.state.selected_indices if i in visible]
 
+    @_records_batch(mark("Apply to Frames"))
     def sync_selected_settings(self, rows, bounds_flags: tuple[bool, bool] = (False, False), scope: str = "selection") -> int:
         """
         Apply the active frame's chosen settings to other frames. Returns the count changed.
@@ -1658,21 +1978,22 @@ class DesktopSessionManager(QObject):
                 synced = replace(synced, process=replace(synced.process, **changes))
             self.push_external_history(target_hash, target_config, synced)
             self.repo.save_file_settings(target_hash, synced, file_path=target_path)
-            self._lock_diverged_cards(self.state.uploaded_files[idx], synced)
+            self._lock_diverged_cards(self.state.uploaded_files[idx], synced, target_config, applied=_row_fields(rows))
             changed_hashes.append(target_hash)
             count += 1
 
         if count:
             settings = count_of(len(rows) + int(luma) + int(color), "setting")
             if scope == "roll":
-                msg = tr("{value} synced to the whole roll ({value1})", value=settings, value1=count_of(count, "frame"))
+                msg = tr("{value} applied to the whole roll ({value1})", value=settings, value1=count_of(count, "frame"))
             else:
-                msg = tr("{value} synced to {value1}", value=settings, value1=count_of(count, "frame"))
+                msg = tr("{value} applied to {value1}", value=settings, value1=count_of(count, "frame"))
             self.settings_synced.emit(msg)
             self.settings_saved.emit()
             self.frames_edited_offscreen.emit(changed_hashes)
         return count
 
+    @_records_batch(mark("Apply Settings"))
     def apply_preset_fields(
         self,
         source: WorkspaceConfig,
@@ -1699,9 +2020,10 @@ class DesktopSessionManager(QObject):
             if not (0 <= idx < len(self.state.uploaded_files)):
                 continue
             if idx == self.state.selected_file_idx:
-                overlaid = apply_selected_fields(source, self.state.config, rows)
+                before = self.state.config
+                overlaid = apply_selected_fields(source, before, rows)
                 self.update_config(finish(overlaid) if finish else overlaid, persist=True, render=False)
-                self.relock_diverged_cards()
+                self.relock_diverged_cards(before, applied=_row_fields(rows))
                 count += 1
                 continue
             target_hash = self.state.uploaded_files[idx]["hash"]
@@ -1711,7 +2033,7 @@ class DesktopSessionManager(QObject):
                 synced = finish(synced)
             self.push_external_history(target_hash, target_config, synced)
             self.repo.save_file_settings(target_hash, synced, file_path=self.state.uploaded_files[idx]["path"])
-            self._lock_diverged_cards(self.state.uploaded_files[idx], synced)
+            self._lock_diverged_cards(self.state.uploaded_files[idx], synced, target_config, applied=_row_fields(rows))
             changed_hashes.append(target_hash)
             count += 1
 
@@ -1749,7 +2071,12 @@ class DesktopSessionManager(QObject):
             # even when the multi-selection was built without it (a Ctrl-toggle range).
             indices = set(self.state.selected_indices)
             indices.add(self.state.selected_file_idx)
-            target_indices = sorted(indices)
+            # Number visible, selected frames in Film Strip display order; a selected
+            # frame a filter hid stays a target, after the visible ones, in index order.
+            visible = self.asset_model.visible_actual_indices_ordered()
+            visible_set = set(visible)
+            target_indices = [i for i in visible if i in indices]
+            target_indices += sorted(i for i in indices if i not in visible_set)
         if skip_rejected:
             target_indices = [
                 i for i in target_indices if 0 <= i < len(self.state.uploaded_files) and not self.state.uploaded_files[i].get("excluded")
@@ -1783,6 +2110,7 @@ class DesktopSessionManager(QObject):
                 self.frames_edited_offscreen.emit(changed_hashes)
         return count
 
+    @_records_batch(mark("Reset Frames"))
     def reset_roll_settings(self, scope: str = "roll") -> int:
         """Reset every frame in scope to its own asset defaults, same as Reset Settings
         but for many frames. Each frame keeps what it *is* (_asset_defaults).
@@ -1796,12 +2124,14 @@ class DesktopSessionManager(QObject):
             if not (0 <= idx < len(self.state.uploaded_files)):
                 continue
             asset = self.state.uploaded_files[idx]
+            # Read before the reset unlocks the cards, which makes the frame resolve to the roll.
+            target_config = self.config_for_asset(asset)
+            self._note_card_locks(asset)
             defaults = self._reset_frame(asset)
             if idx == self.state.selected_file_idx:
                 self.update_config(defaults, persist=True, render=False)
             else:
                 target_hash = asset["hash"]
-                target_config = self.config_for_asset(asset)
                 self.push_external_history(target_hash, target_config, defaults)
                 self.repo.save_file_settings(target_hash, defaults, file_path=asset["path"])
                 changed_hashes.append(target_hash)
@@ -1936,6 +2266,9 @@ class DesktopSessionManager(QObject):
         """
         Updates global config and optionally saves to disk.
         """
+        if persist and record_history and self._batch is None:
+            # An edit after a batch: undoing the batch now would take this edit with it.
+            self.last_batch = None
         history_requested = record_history
         before = self.state.config
         if self._preview_history is not None:
@@ -1979,9 +2312,23 @@ class DesktopSessionManager(QObject):
             if self.state.current_file_hash:
                 self.repo.save_file_settings(self.state.current_file_hash, config, file_path=self.state.current_file_path or "")
                 self.settings_saved.emit()
+                self.refresh_average_marks({self.state.current_file_hash})
 
         if render:
             self.state_changed.emit()
+
+    def end_frame_previews(self) -> None:
+        """Call before the active frame is left or its live config is copied to another edit row,
+        so a tool that previews on the frame takes its preview back first."""
+        self.frame_previews_ending.emit()
+
+    def discard_preview(self) -> bool:
+        """Return the active frame to its config before its unsaved preview. False when there is none."""
+        if self._preview_history is None or self._preview_history[0] != self.state.current_file_hash:
+            return False
+        self.state.config = self._preview_history[1]
+        self._preview_history = None
+        return True
 
     def _commit_preview(self) -> None:
         if self._preview_history is not None:
@@ -1991,7 +2338,7 @@ class DesktopSessionManager(QObject):
         """Persist the active frame's Auto-crop all frames result before it goes live in memory,
         so a storage error never leaves an unsaved crop live."""
         if not self.state.current_file_hash:
-            raise RuntimeError("Cannot persist batch settings without an active file")
+            raise RuntimeError(tr("Cannot persist batch settings without an active file"))
         self.repo.save_file_settings(
             self.state.current_file_hash,
             config,
@@ -1999,12 +2346,131 @@ class DesktopSessionManager(QObject):
         )
         self.update_config(config, persist=True, render=False)
 
+    @contextmanager
+    def recording_batch(self, label: str) -> Iterator[FrameBatch]:
+        """Records what a change to several frames overwrites, so undo_last_batch takes it all
+        back from any frame. A batch inside a batch joins the outer one."""
+        if self._batch is not None:
+            yield self._batch
+            return
+        batch = FrameBatch(label, self.state.current_file_hash, self.state.config)
+        self._batch = batch
+        idx = self.state.selected_file_idx
+        if batch.active_hash and 0 <= idx < len(self.state.uploaded_files):
+            self._note_card_locks(self.state.uploaded_files[idx])
+        try:
+            yield batch
+        finally:
+            self._batch = None
+            moved = (
+                bool(batch.active_hash) and batch.active_hash == self.state.current_file_hash and self.state.config != batch.active_before
+            )
+            if moved:
+                batch.after[batch.active_hash] = self.state.config
+            # An apply that changes no value can still release a lock, which Undo must give back.
+            relocked = any(rolls.card_locks_snapshot(self.repo, r, list(held)) != held for r, held in batch.locks.items())
+            if batch.frames or moved or batch.roll_undo or relocked:
+                self.last_batch = batch
+                self.batch_recorded.emit()
+
+    def undo_last_batch(self) -> tuple[int, int]:
+        """Puts back every setting the last batch changed, and the roll's values it pushed. A setting
+        changed again after the batch keeps that value; every other setting stays as it is now. Each
+        frame also gets an ordinary history step. Returns how many frames moved or got a lock back, and how many kept a later change."""
+        batch, self.last_batch = self.last_batch, None
+        if batch is None:
+            return 0, 0
+        current = self.state.current_file_hash
+        # A frame with no `after` is one the batch did not write, such as the source of Apply to Frames.
+        plans: Dict[str, tuple] = {}
+        for file_hash, after in batch.after.items():
+            before = batch.frames.get(file_hash, batch.active_before)
+            saved = self.repo.load_file_settings(file_hash)
+            now = self.state.config if file_hash == current else (saved or before)
+            plans[file_hash] = (now, *_undo_batch_fields(before, after, now, saved or now))
+
+        kept_cards: Dict[str, set] = {}
+        for file_hash, (_now, _undone, kept_fields) in plans.items():
+            cards = kept_cards.setdefault(unforked_hash(file_hash), set())
+            cards.update(c for c, (section, names) in rolls.ROLL_DEFAULT_FIELDS.items() if any((section, n) in kept_fields for n in names))
+        relocked = set()
+        for roll_id, locks in batch.locks.items():
+            for base, snapshot in locks.items():
+                cards = [c for c in rolls.ROLL_DEFAULT_FIELDS if c not in kept_cards.get(base, ())]
+                now_locks = rolls.card_locks_snapshot(self.repo, roll_id, [base])[base]
+                if any(now_locks[c] != snapshot[c] for c in cards):
+                    relocked.add(base)
+                rolls.restore_card_locks(self.repo, roll_id, cards, {base: snapshot})
+        if batch.roll_undo is not None:
+            batch.roll_undo()
+
+        paths = {f["hash"]: f.get("path", "") for f in self.state.uploaded_files}
+        changed = []
+        moved = kept = 0
+        for file_hash, (now, undone, kept_fields) in plans.items():
+            kept += bool(kept_fields)
+            if undone is now:
+                continue
+            moved += 1
+            if file_hash == current:
+                self.update_config(undone, persist=True)
+                continue
+            self.push_external_history(file_hash, now, undone)
+            self.repo.save_file_settings(file_hash, undone, file_path=paths.get(file_hash, ""))
+            changed.append(file_hash)
+        # A card that keeps a later change keeps the lock that change left, settled against the values Undo wrote.
+        for roll_id, locks in batch.locks.items():
+            for file_hash, (now, undone, _kept) in plans.items():
+                base = unforked_hash(file_hash)
+                for card_key in kept_cards.get(base, ()) if base in locks else ():
+                    section, names = rolls.ROLL_DEFAULT_FIELDS[card_key]
+                    values = {n: getattr(getattr(undone, section), n) for n in names}
+                    old = {n: getattr(getattr(now, section), n) for n in names}
+                    rolls.settle_card_lock(self.repo, roll_id, base, card_key, values, old, process=undone.process)
+        if changed:
+            self.frames_edited_offscreen.emit(changed)
+        moved_bases = {unforked_hash(h) for h, (now, undone, _kept) in plans.items() if undone is not now}
+        return moved + len(relocked - moved_bases), kept
+
+    def follow_last_batch(self, file_hash: str, config: WorkspaceConfig, names: Iterable[str]) -> None:
+        """An automatic write of process *names* to a frame whose baseline or Use Average choices the last
+        batch changed: the write follows from the batch, so its Undo takes the write back too."""
+        batch = self.last_batch
+        after = batch.after.get(file_hash) if batch is not None else None
+        if after is None:
+            return
+        names = tuple(names)
+        before = batch.frames.get(file_hash, batch.active_before)
+        if all(rolls.same_value(getattr(before.process, n), getattr(after.process, n)) for n in (*names, *_AVERAGE_CHOICES)):
+            return
+        batch.after[file_hash] = replace(after, process=replace(after.process, **{n: getattr(config.process, n) for n in names}))
+
+    def write_frame_fields(self, assets: list, section: str, changes: dict) -> list[str]:
+        """Writes *changes* into each of *assets*' own edits and settles its roll locks; every other field
+        stays. A frame that follows the roll already shows them and is skipped. Returns the written hashes."""
+        written = []
+        for asset in assets:
+            before = self.config_for_asset(asset)
+            after = replace(before, **{section: replace(getattr(before, section), **changes)})
+            if after == before:
+                continue
+            self.push_external_history(asset["hash"], before, after)
+            self.repo.save_file_settings(asset["hash"], after, file_path=asset["path"])
+            self._lock_diverged_cards(asset, after, before)
+            written.append(asset["hash"])
+        return written
+
     def push_external_history(self, file_hash: str, old_config: WorkspaceConfig, new_config: WorkspaceConfig) -> None:
         """Record a bulk apply (roll bake, apply-to-roll…) in a NON-ACTIVE file's
         history so plain Ctrl+Z recovers it after switching to that frame. Two steps
         are written (pre-apply, then post-apply) because undo() overwrites the top
         step with the live config when undo_index == max — a single appended step
         would be clobbered by the first Ctrl+Z."""
+        asset = next((f for f in self.state.uploaded_files if f.get("hash") == file_hash), None)
+        if self._batch is not None:
+            self._batch.frames.setdefault(file_hash, old_config)
+            self._note_card_locks(asset)
+            self._batch.after[file_hash] = new_config
         base = self.repo.get_max_history_index(file_hash)
         if base == 0 and self.repo.load_history_step(file_hash, 0) is None:
             first = 0
@@ -2013,30 +2479,50 @@ class DesktopSessionManager(QObject):
         self.repo.save_history_step(file_hash, first, old_config)
         self.repo.save_history_step(file_hash, first + 1, new_config)
 
-        asset = next((f for f in self.state.uploaded_files if f.get("hash") == file_hash), None)
         if asset is not None:
             # Written without a render; the filmstrip flags the cell until one lands.
             self.state.stale_thumbnails.add(asset_thumbnail_key(asset))
 
-    def relock_diverged_cards(self) -> None:
-        """Lock each roll card on which the restored config differs from the roll's: history, a work
-        print and a paste restore no locks, and an unlocked card takes the roll's values on load.
-        Never unlocks."""
-        idx = self.state.selected_file_idx
-        if not self.state.current_file_hash or not (0 <= idx < len(self.state.uploaded_files)):
+    def _note_card_locks(self, asset: Optional[dict]) -> None:
+        """Keeps *asset*'s card locks as the recording batch found them, before its first write there."""
+        if self._batch is None or not asset or not asset.get("hash"):
             return
-        self._lock_diverged_cards(self.state.uploaded_files[idx], self.state.config)
-
-    def _lock_diverged_cards(self, asset: dict, config: WorkspaceConfig) -> None:
         roll_id = rolls.frame_roll(self.repo, self.state.active_roll_id, asset)
         if roll_id is None:
             return
-        defaults = rolls.roll_defaults(self.repo, roll_id)
+        held = self._batch.locks.setdefault(roll_id, {})
+        base = unforked_hash(asset["hash"])
+        if base not in held:
+            held.update(rolls.card_locks_snapshot(self.repo, roll_id, [base]))
+
+    def relock_diverged_cards(self, before: Optional[WorkspaceConfig] = None, applied: frozenset = frozenset()) -> None:
+        """Lock each roll card on which the restored config differs from the roll's: history, a work
+        print and a paste restore no locks, and an unlocked card takes the roll's values on load.
+        A card that the step from *before* changed or *applied* covers also unlocks where it matches the roll again."""
+        idx = self.state.selected_file_idx
+        if not self.state.current_file_hash or not (0 <= idx < len(self.state.uploaded_files)):
+            return
+        self._lock_diverged_cards(self.state.uploaded_files[idx], self.state.config, before, applied)
+
+    def _lock_diverged_cards(
+        self, asset: dict, config: WorkspaceConfig, before: Optional[WorkspaceConfig] = None, applied: frozenset = frozenset()
+    ) -> None:
+        """*applied* holds the field names an apply wrote: a card it covers whole settles even when its values did
+        not change, so applying the roll's values releases a frame that already holds them."""
+        roll_id = rolls.frame_roll(self.repo, self.state.active_roll_id, asset)
+        if roll_id is None:
+            return
+        defaults = rolls.frame_roll_defaults(rolls.roll_defaults(self.repo, roll_id), config.process)
         base = unforked_hash(asset["hash"])
         locked = rolls.frame_override_cards(self.repo, roll_id, base)
         for card_key, (section, names) in rolls.ROLL_DEFAULT_FIELDS.items():
-            values = getattr(config, section)
-            if card_key not in locked and any(n in defaults and not rolls.same_value(getattr(values, n), defaults[n]) for n in names):
+            values = {n: getattr(getattr(config, section), n) for n in names}
+            old = None if before is None else {n: getattr(getattr(before, section), n) for n in names}
+            # A pin on a card the step did not touch stays.
+            touched = old is not None and not all(rolls.same_value(values[n], old[n]) for n in names)
+            if touched or (old is not None and applied.issuperset(names)):
+                rolls.settle_card_lock(self.repo, roll_id, base, card_key, values, old, process=config.process)
+            elif card_key not in locked and any(n in defaults and not rolls.same_value(values[n], defaults[n]) for n in names):
                 rolls.set_frame_override(self.repo, roll_id, base, card_key, True)
 
     def undo(self) -> None:
@@ -2048,9 +2534,10 @@ class DesktopSessionManager(QObject):
             self.state.undo_index -= 1
             prev_config = self.repo.load_history_step(self.state.current_file_hash, self.state.undo_index)
             if prev_config:
+                before = self.state.config
                 self.state.config = prev_config
                 self._config_dirty = True
-                self.relock_diverged_cards()
+                self.relock_diverged_cards(before)
                 self.state_changed.emit()
                 self.history_changed.emit()
 
@@ -2060,9 +2547,10 @@ class DesktopSessionManager(QObject):
             self.state.undo_index += 1
             next_config = self.repo.load_history_step(self.state.current_file_hash, self.state.undo_index)
             if next_config:
+                before = self.state.config
                 self.state.config = next_config
                 self._config_dirty = True
-                self.relock_diverged_cards()
+                self.relock_diverged_cards(before)
                 self.state_changed.emit()
                 self.history_changed.emit()
 
@@ -2076,9 +2564,9 @@ class DesktopSessionManager(QObject):
         """Default name offered for the next save: the first free `Work print N`."""
         taken = set(self.work_prints())
         n = 1
-        while f"Work print {n}" in taken:
+        while tr("Work print {n}", n=n) in taken:
             n += 1
-        return f"Work print {n}"
+        return tr("Work print {n}", n=n)
 
     def save_work_print(self, name: str) -> None:
         """Keep the live edit under `name`. Unlike a history step this is never pruned
@@ -2106,8 +2594,9 @@ class DesktopSessionManager(QObject):
         if config is not None:
             if not self.work_print_apply_metadata():
                 config = replace(config, metadata=self.state.config.metadata)
+            before = self.state.config
             self.update_config(config, persist=True)
-            self.relock_diverged_cards()
+            self.relock_diverged_cards(before)
 
     def rename_work_print(self, name: str, new_name: str, replace_existing: bool = False) -> None:
         if not (self.state.current_file_hash and new_name) or new_name == name:
@@ -2141,9 +2630,10 @@ class DesktopSessionManager(QObject):
         if config is None:
             return
         self.state.undo_index = index
+        before = self.state.config
         self.state.config = config
         self._config_dirty = True
-        self.relock_diverged_cards()
+        self.relock_diverged_cards(before)
         self.state_changed.emit()
         self.history_changed.emit()
 
@@ -2176,6 +2666,7 @@ class DesktopSessionManager(QObject):
         asset = self.state.uploaded_files[idx] if 0 <= idx < len(self.state.uploaded_files) else {}
         self.update_config(self._reset_frame(asset), persist=True)
 
+    @_records_batch(mark("Reset Frames"))
     def reset_roll(self, assets: List[Dict]) -> None:
         """`reset_settings`, applied to every one of *assets* at once. Each frame's reset
         is still an ordinary undo step; the active frame (if among them) re-renders via
@@ -2184,11 +2675,12 @@ class DesktopSessionManager(QObject):
         """
         changed_hashes: list[str] = []
         for f_info in assets:
+            old_p = self.config_for_asset(f_info)
+            self._note_card_locks(f_info)
             new_p = self._reset_frame(f_info)
             if f_info["hash"] == self.state.current_file_hash:
                 self.update_config(new_p, persist=True)
                 continue
-            old_p = self.config_for_asset(f_info)
             self.push_external_history(f_info["hash"], old_p, new_p)
             self.repo.save_file_settings(f_info["hash"], new_p, file_path=f_info["path"])
             changed_hashes.append(f_info["hash"])
@@ -2248,13 +2740,15 @@ class DesktopSessionManager(QObject):
             )
         self.state.clipboard = cfg
         self.state.clipboard_rows = None
+        self.state.clipboard_whole_card = False
         self.state_changed.emit()
         self.settings_copied.emit()
 
-    def copy_card_settings(self, rows) -> None:
+    def copy_card_settings(self, rows, whole_card: bool = False) -> None:
         """Copy one card: the clipboard holds the config, and Paste writes only these rows."""
         self.copy_settings()
         self.state.clipboard_rows = list(rows)
+        self.state.clipboard_whole_card = whole_card
 
     def copy_settings_with_bounds(self) -> None:
         self.copy_settings(include_bounds=True)
@@ -2286,11 +2780,12 @@ class DesktopSessionManager(QObject):
             self.apply_preset_fields(clip, rows, "selection", finish=with_bounds if bounds else None, label=tr("Pasted"))
             self.state_changed.emit()
             return
-        merged = apply_selected_fields(clip, self.state.config, rows)
+        before = self.state.config
+        merged = apply_selected_fields(clip, before, rows)
         if bounds:
             merged = with_bounds(merged)
         self.update_config(merged, persist=True)
-        self.relock_diverged_cards()
+        self.relock_diverged_cards(before)
         self.settings_pasted.emit()
 
     def persist_hidden_masks(self) -> None:
@@ -2316,14 +2811,19 @@ class DesktopSessionManager(QObject):
         paths = [f["path"] for f in self.state.uploaded_files]
         self.repo.save_global_setting("session_files", paths)
         self.repo.save_global_setting("session_active_path", self.state.current_file_path)
+        self.repo.save_global_setting("session_active_roll", self.state.active_roll_id or "")
         # RGB-scan triplets keep their green and blue exposures here so restore can rebuild the
-        # merged asset. Re-discovery from the red path alone cannot regroup it.
+        # merged asset. Re-discovery from the red path alone cannot regroup it. A composite's pair
+        # carries no member hashes: its own hash is not the red file's, and would refuse the restore.
         triplets = {
             f["path"]: [f["green_path"], f["blue_path"], bool(f.get("align", True))]
+            if f.get("stitch_paths") or f.get("hdr_paths")
+            else triplet_record(f)
             for f in self.state.uploaded_files
             if f.get("green_path") and f.get("blue_path")
         }
         self.repo.save_global_setting("session_triplets", triplets)
+        self.repo.save_global_setting("session_half_frame", self.state.half_frame_loose)
         # Stitch and HDR membership is not part of the manifest: a composite outlives the
         # file list it was made in, so it is upserted into its own store instead.
         remember_composites(self.repo, self.state.uploaded_files)
@@ -2392,6 +2892,8 @@ class DesktopSessionManager(QObject):
             f["keeper"] = m == "keeper"
             f["excluded"] = m == "excluded"
         self._stamp_scenes()
+        self._stamp_averages()
+        self._stamp_capture_modes()
 
         self.asset_model.refresh()
         self.files_changed.emit()
@@ -2401,7 +2903,7 @@ class DesktopSessionManager(QObject):
         """Replace the source assets with the composite built from them (inserted at the
         first source's position), then open it.
 
-        Stitch parts and HDR bracket frames both land here. Source edits stay in the DB
+        Stitch parts, HDR bracket frames and triplet exposures all land here. Source edits stay in the DB
         under their own content hashes, so an unstitch or unmerge restores them intact.
         """
         valid = sorted({i for i in indices if 0 <= i < len(self.state.uploaded_files)})
@@ -2411,9 +2913,11 @@ class DesktopSessionManager(QObject):
         for i in reversed(valid):
             self._drop_thumbnail(self.state.uploaded_files.pop(i))
         marks = self.repo.load_file_marks()
-        m = marks.get(composite["hash"])
+        m = marks.get(unforked_hash(composite["hash"]))
         composite = {**composite, "keeper": m == "keeper", "excluded": m == "excluded"}
         self.state.uploaded_files.insert(pos, composite)
+        self._stamp_scenes()
+        self._stamp_averages([composite["hash"]])
         self.asset_model.refresh()
         self.files_changed.emit()
         self._persist_session()
@@ -2439,6 +2943,8 @@ class DesktopSessionManager(QObject):
             m = marks.get(unforked_hash(asset["hash"]))
             self.state.uploaded_files[i] = {**asset, "keeper": m == "keeper", "excluded": m == "excluded"}
         self._stamp_scenes()
+        self._stamp_averages()
+        self._stamp_capture_modes()
         self.asset_model.refresh()
         self.files_changed.emit()
         self._persist_session()
@@ -2465,33 +2971,11 @@ class DesktopSessionManager(QObject):
         self.state.selected_file_idx = shifted(self.state.selected_file_idx)
         self.state.selected_indices = [shifted(i) for i in self.state.selected_indices]
         self._stamp_scenes()
+        self._stamp_averages()
+        self._stamp_capture_modes()
         self.asset_model.refresh()
         self.files_changed.emit()
         self._persist_session()
-
-    def set_triplet(self, index: int, red_path: str, green_path: str, blue_path: str, align: bool = True) -> None:
-        """Reassign the R/G/B exposures of an RGB-scan asset, then reload it."""
-        import os
-
-        from negpy.kernel.image.logic import calculate_file_hash
-
-        if not (0 <= index < len(self.state.uploaded_files)):
-            return
-        name = os.path.splitext(os.path.basename(red_path))[0] + tr(" (RGB)")
-        self.state.uploaded_files[index] = {
-            "name": name,
-            "path": red_path,
-            "hash": calculate_file_hash(red_path),
-            "green_path": green_path,
-            "blue_path": blue_path,
-            "green_hash": calculate_file_hash(green_path),
-            "blue_hash": calculate_file_hash(blue_path),
-            "align": align,
-        }
-        self.asset_model.refresh()
-        self.files_changed.emit()
-        self._persist_session()
-        self.select_file(index)
 
     def _reset_active_image_state(self) -> None:
         """Clears everything tied to the previously displayed image after the session
@@ -2507,6 +2991,7 @@ class DesktopSessionManager(QObject):
         self.state.preview_detect = None
         self.state.preview_embedded = None
         self.state.peek_frame = None
+        self.state.export_view = None
         self.state.has_ir = False
         self.state.config = self._empty_session_config()
         self._config_dirty = False
@@ -2523,6 +3008,7 @@ class DesktopSessionManager(QObject):
         self.state.thumbnails.clear()
         self.state.rendered_thumbnails.clear()
         self.state.active_roll_id = None
+        self.state.half_frame_loose = False
         self.state.stale_thumbnails.clear()
         self.state.duplicate_paths.clear()
         self.state.embeddings.clear()

@@ -5,12 +5,16 @@ PWM_MAX_SAFE. The injected demosaic scales by the camera's white level, never pe
 
 from __future__ import annotations
 
+from negpy.kernel.system.i18n import tr
+import math
 import re
+import statistics
 import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
+import negpy_core
 import numpy as np
 
 from negpy.features.process.sensor import build_sensor_matrix
@@ -148,9 +152,92 @@ def shutter_seconds(label: str) -> float:
             # Some bodies publish a bulb-like label with a zero denominator. Raise
             # ValueError, not ZeroDivisionError, so _available_shutters drops the label
             # instead of crashing the run.
-            raise ValueError(f"invalid shutter label {label!r}: zero denominator")
+            raise ValueError(tr("invalid shutter label {value!r}: zero denominator", value=label))
         return float(num) / denominator
     return float(label)
+
+
+# Marked speeds, in seconds: what a camera's own display shows on a third- or half-stop ladder.
+_THIRD_STOP_SPEEDS = (
+    tuple(1 / d for d in (8000, 6400, 5000, 4000, 3200, 2500, 2000, 1600, 1250, 1000, 800, 640, 500, 400, 320, 250, 200, 160))
+    + tuple(1 / d for d in (125, 100, 80, 60, 50, 40, 30, 25, 20, 15, 13, 10, 8, 6, 5, 4))
+    + (
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.8,
+        1,
+        1.3,
+        1.6,
+        2,
+        2.5,
+        3.2,
+        4,
+        5,
+        6,
+        8,
+        10,
+        13,
+        15,
+        20,
+        25,
+        30,
+    )
+)
+_HALF_STOP_SPEEDS = tuple(
+    1 / d for d in (8000, 6000, 4000, 3000, 2000, 1500, 1000, 750, 500, 350, 250, 180, 125, 90, 60, 45, 30, 20, 15, 10, 8, 6, 4)
+) + (0.3, 0.5, 0.7, 1, 1.5, 2, 3, 4, 6, 8, 10, 15, 20, 30)
+# A body that publishes decimal seconds rounds them to four places (Nikon: "0.0333s" for 1/30).
+_DECIMAL_SLACK_S = 0.00005
+
+
+def _marked_speeds(ladder: Sequence[str]) -> tuple[tuple[float, ...], ...]:
+    """The marked speeds to snap to, most likely first. Four-place decimals cannot tell 1/800
+    from 1/750, so the body's own step decides; an unknown spacing tries third stops first."""
+    rungs = sorted(set(shutter_seconds(label) for label in usable_ladder(tuple(ladder))))
+    if len(rungs) >= 3:
+        step = statistics.median(math.log2(b / a) for a, b in zip(rungs, rungs[1:]))
+        if abs(step - 1 / 3) < 0.08:
+            return (_THIRD_STOP_SPEEDS,)
+        if abs(step - 1 / 2) < 0.08:
+            return (_HALF_STOP_SPEEDS,)
+    return (_THIRD_STOP_SPEEDS, _HALF_STOP_SPEEDS)
+
+
+def shutter_display(label: str, ladder: Sequence[str] = ()) -> str:
+    """A shutter label as a camera shows it: '1/30' below 0.3 s, '0.4"' and '2"' from there up.
+    A '1/N' label stays as published. `ladder` is the body's list of labels, which tells a
+    third-stop body from a half-stop one.
+
+    Display only: the camera's own label is the value a write sends. A label that does not parse
+    (Bulb, Time) is returned as it is."""
+    return _display(label, _marked_speeds(ladder))
+
+
+def shutter_displays(ladder: Sequence[str]) -> list[str]:
+    """`shutter_display` of every label in the body's ladder."""
+    speeds = _marked_speeds(ladder)
+    return [_display(label, speeds) for label in ladder]
+
+
+def _display(label: str, marked_speeds: tuple[tuple[float, ...], ...]) -> str:
+    if re.fullmatch(r"\s*1/\d+\s*", label):
+        return label.strip()  # already as the camera marks it: a body may show 1/2 where another shows 0.5"
+    try:
+        seconds = shutter_seconds(label)
+    except (TypeError, ValueError):
+        return label
+    if seconds <= 0:
+        return label
+    for speeds in marked_speeds:
+        marked = min(speeds, key=lambda m: abs(m - seconds))
+        if abs(marked - seconds) <= _DECIMAL_SLACK_S + 0.02 * marked:
+            seconds = marked
+            break
+    if seconds < 0.29:
+        return f"1/{round(1 / seconds)}"
+    return f'{round(seconds, 1):g}"'
 
 
 def usable_ladder(candidates: tuple[str, ...]) -> tuple[str, ...]:
@@ -320,8 +407,8 @@ class CalibrationResult:
     channels: dict[str, ChannelCalibration]
     spread_stops: float = 0.0  # measured k spread in stops (confirms the shared-shutter assumption)
     single_capture: bool = False  # the levels are for R, G and B lit together in one exposure
-    # Sensor unmix from a single-capture run's probes (9 floats, row-major); None when they
-    # could not give one.
+    # Sensor unmix from a single-capture or sensor-measuring run (9 floats, row-major); None when
+    # the shots could not give one.
     sensor_matrix: Optional[tuple[float, ...]] = None
 
     @property
@@ -345,7 +432,7 @@ def meter_base(plane: np.ndarray, roi: Roi) -> float:
     patch = plane[y0:y1, x0:x1]
     if patch.size == 0:
         return 0.0
-    return float(np.percentile(patch, 99.9))
+    return negpy_core.patch_level_stats(np.ascontiguousarray(patch), 0.0, 99.9)[1]
 
 
 def clip_fraction(plane: np.ndarray, roi: Roi, saturation: float = SATURATION_VALUE) -> float:
@@ -359,7 +446,7 @@ def clip_fraction(plane: np.ndarray, roi: Roi, saturation: float = SATURATION_VA
     patch = plane[y0:y1, x0:x1]
     if patch.size == 0:
         return 0.0
-    return float(np.mean(patch >= saturation))
+    return negpy_core.patch_level_stats(np.ascontiguousarray(patch), float(saturation), 50.0)[0]
 
 
 def nearest_shutter(label: str, candidates: tuple[str, ...]) -> str:
@@ -436,14 +523,21 @@ class CalibrationService:
         progress: Optional[ProgressCb] = None,
         cancel=None,
         single_capture: bool = False,
+        measure_sensor: bool = False,
     ) -> CalibrationResult:
+        """`measure_sensor` (a triplet run) also reads every sensor channel in each LED's last shot, near target,
+        for a sensor unmix: a Blend exposure lights all three LEDs into one file."""
         candidates, start_shutter, _report, _check_cancel = _run_setup(candidates, start_shutter, progress, cancel)
         T = target_signal(target_fraction)
+        last_means: dict[int, np.ndarray] = {}
 
         def _shoot(i: int, ch, level: int, shutter: str) -> tuple[float, float, float]:
             """Light channel `ch` at `level`, capture at `shutter`, meter → (base p99.9,
             linearity_clip, plateau_clip). The demosaiced check joins the linearity budget: its
             ceiling is itself scaled from the calibrated linearity limit via user_sat."""
+            if measure_sensor:
+                signals, linearity, plateau, last_means[i] = self._meter_rgb(ch.rgb(level), shutter, roi, scratch_path, clip_channels=(i,))
+                return float(signals[i]), float(linearity[i]), float(plateau[i])
             self._light.set_color(*ch.rgb(level))
             self._sleep(self._settle_s)
             img, written = self._capture(scratch_path, shutter=shutter)
@@ -459,7 +553,7 @@ class CalibrationService:
             k: dict[str, float] = {}
             for i, ch in enumerate(CAPTURE_ORDER):
                 _check_cancel()
-                _report(0.1 + 0.2 * i, f"Probing {ch.letter}…")
+                _report(0.1 + 0.2 * i, tr("Probing {letter}…", letter=ch.letter))
                 k[ch.letter] = self._measure_response(i, ch, start_levels[i], start_shutter, candidates, _shoot)
                 # Reachability, settled at the probe: the most light this channel can get is
                 # k * PWM_MAX * slowest shutter. If that stays under target the verify would
@@ -471,18 +565,19 @@ class CalibrationService:
             logger.info("calibration response: kR=%.1f kG=%.1f kB=%.1f (spread %.2f stops)", k["R"], k["G"], k["B"], spread)
 
             # --- Phase 3: solve the shared shutter + per-channel levels analytically -----------
-            _report(0.7, "Solving…")
+            _report(0.7, tr("Solving…"))
             shutter, levels = _solve_shared(k, T, candidates)
 
             # --- Phase 4: verify + one trim + clip guard --------------------------------------
             channels: dict[str, ChannelCalibration] = {}
             for i, ch in enumerate(CAPTURE_ORDER):
                 _check_cancel()
-                _report(0.75 + 0.08 * i, f"Setting {ch.letter}…")
+                _report(0.75 + 0.08 * i, tr("Setting {letter}…", letter=ch.letter))
                 channels[ch.letter] = self._verify_channel(i, ch, levels[ch.letter], shutter, T, _shoot)
 
-            _report(1.0, "Calibration done")
-            return CalibrationResult(channels=channels, spread_stops=spread)
+            _report(1.0, tr("Calibration done"))
+            sensor = _sensor_matrix(np.column_stack([last_means[i] for i in range(3)])) if measure_sensor else None
+            return CalibrationResult(channels=channels, spread_stops=spread, sensor_matrix=sensor)
         finally:
             try:
                 self._light.off()
@@ -496,7 +591,7 @@ class CalibrationService:
         mean_response = np.zeros((3, 3))
         for i, ch in enumerate(CAPTURE_ORDER):
             check_cancel()
-            report(0.1 + 0.2 * i, f"Probing {ch.letter}…")
+            report(0.1 + 0.2 * i, tr("Probing {letter}…", letter=ch.letter))
             signals, means, level, shutter = self._probe_led(i, ch, start_levels[i], start_shutter, candidates, roi, scratch_path)
             m[:, i] = signals / (level * true_seconds(shutter, candidates))
             mean_response[:, i] = means
@@ -505,14 +600,14 @@ class CalibrationService:
         spread = _spread_stops(k)
         logger.info("single-capture response matrix (rows = sensor R/G/B, columns = LED R/G/B): %s", np.round(m, 2).tolist())
 
-        report(0.7, "Solving…")
+        report(0.7, tr("Solving…"))
         shutter, levels = _solve_single(m, T, candidates)
 
         check_cancel()
-        report(0.8, "Setting exposure…")
+        report(0.8, tr("Setting exposure…"))
         channels = self._verify_single(levels, shutter, T, m, candidates, roi, scratch_path, check_cancel)
 
-        report(1.0, "Calibration done")
+        report(1.0, tr("Calibration done"))
         return CalibrationResult(channels=channels, spread_stops=spread, single_capture=True, sensor_matrix=_sensor_matrix(mean_response))
 
     def _probe_led(self, i, ch, level, shutter, candidates, roi, scratch_path):
@@ -548,7 +643,7 @@ class CalibrationService:
         try:
             for i, ch in enumerate(CAPTURE_ORDER):
                 check_cancel()
-                report(i / 3.0, f"Measuring {ch.letter}…")
+                report(i / 3.0, tr("Measuring {letter}…", letter=ch.letter))
                 signals, means, level, shutter = self._probe_led(i, ch, start_levels[i], start_shutter, candidates, roi, scratch_path)
                 if signals[i] < _SENSOR_PROBE_LOW * T:
                     check_cancel()
@@ -556,10 +651,13 @@ class CalibrationService:
                     signals, means, level, shutter = self._probe_led(i, ch, level, shutter, candidates, roi, scratch_path)
                 if means[i] < MIN_PROFILE_SIGNAL:
                     raise RuntimeError(
-                        f"The {ch.letter} light is too dim to measure even at maximum exposure. Open the aperture or raise the ISO."
+                        tr(
+                            "The {value} light is too dim to measure even at maximum exposure. Open the aperture or raise the ISO.",
+                            value=ch.letter,
+                        )
                     )
                 response[:, i] = means
-            report(1.0, "Measured")
+            report(1.0, tr("Measured"))
             return response
         finally:
             try:
@@ -683,8 +781,10 @@ class CalibrationService:
         # Only "no signal even at maximum exposure" reaches here. Over-exposure returns above,
         # under-exposure is handled by the solver and _verify_channel.
         raise RuntimeError(
-            f"calibration failed: no signal from the {ch.letter} channel even at maximum exposure "
-            f"(check the ROI is on the clear film base and the Scanlight is on)"
+            tr(
+                "calibration failed: no signal from the {value} channel even at maximum exposure (check the ROI is on the clear film base and the Scanlight is on)",
+                value=ch.letter,
+            )
         )
 
     def _verify_channel(self, i, ch, level, shutter, T, shoot) -> ChannelCalibration:
@@ -746,10 +846,10 @@ class CalibrationService:
             try:
                 linearity, plateau = raw_channel_clip_fraction(path, channel_index, roi)
             except Exception as exc:
-                raise RuntimeError(f"calibration failed: raw source-clip check failed for {path}") from exc
+                raise RuntimeError(tr("calibration failed: raw source-clip check failed for {value}", value=path)) from exc
         linearity, plateau = float(linearity), float(plateau)
         if not (np.isfinite(linearity) and np.isfinite(plateau)):
-            raise RuntimeError(f"calibration failed: non-finite raw source-clip measurement for {path}")
+            raise RuntimeError(tr("calibration failed: non-finite raw source-clip measurement for {value}", value=path))
         return linearity, plateau
 
     def _capture(self, path: str, shutter: Optional[str]) -> tuple[np.ndarray, str]:
@@ -808,7 +908,7 @@ def _run_setup(candidates, start_shutter, progress, cancel):
 
     def check_cancel() -> None:
         if cancel is not None and cancel.is_set():
-            raise RuntimeError("calibration cancelled")
+            raise RuntimeError(tr("calibration cancelled"))
 
     return candidates, start_shutter, report, check_cancel
 
@@ -845,8 +945,9 @@ def _solve_single(m: np.ndarray, T: int, candidates: tuple[str, ...]) -> tuple[s
     except np.linalg.LinAlgError:
         weights = np.zeros(3)
     unbalanced = RuntimeError(
-        "calibration failed: the sensor channels overlap too much for one exposure to balance them "
-        "(check the ROI is on the clear film base, or calibrate a triplet preset)"
+        tr(
+            "calibration failed: the sensor channels overlap too much for one exposure to balance them (check the ROI is on the clear film base, or calibrate a triplet preset)"
+        )
     )
     if not (np.all(np.isfinite(weights)) and np.all(weights > 0)):
         raise unbalanced

@@ -11,6 +11,8 @@ GPU needed), with an AppState standing in for session hydration.
 """
 
 import os
+
+import pytest
 from dataclasses import replace
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
@@ -389,3 +391,15 @@ def test_a_report_with_no_clipped_colour_records_nothing():
     AppController._on_capture_clipping(c, ["Roll_Frame012_R.raf"], 12, {})
 
     c.session.repo.save_file_settings.assert_not_called()
+@pytest.mark.parametrize(
+    "req_kw,mode",
+    [({"blend_capture": True}, "blend"), ({"single_capture": True}, "single"), ({}, None)],
+)
+def test_a_blend_or_single_capture_records_its_mode_for_the_film_strip(monkeypatch, req_kw, mode):
+    import negpy.desktop.controller as controller_module
+
+    recorded = []
+    monkeypatch.setattr(controller_module, "record_capture_mode", lambda _repo, path, m: recorded.append((path, m)))
+    paths = ["frame.ARW"] if mode else ["r.ARW", "g.ARW", "b.ARW"]
+    _run(paths, rgb_mode=True, white_mode=False, **req_kw)
+    assert recorded == ([("frame.ARW", mode)] if mode else [])

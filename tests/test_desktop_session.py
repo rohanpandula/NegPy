@@ -53,6 +53,60 @@ class TestDesktopSessionSync(unittest.TestCase):
         # A scoped apply reads the visible set, which a real load always builds.
         self.session.asset_model.refresh()
 
+    def test_a_frame_in_no_roll_drops_an_average_nothing_saved_backs(self):
+        """With no roll there is no roll baseline: carried or saved averages go off unless a baseline backs them."""
+        base = WorkspaceConfig()
+        averages = replace(base.process, use_luma_average=True, use_color_average=True, use_cast_average=True)
+        unbacked = replace(base, process=averages)
+        backed = replace(
+            base, process=replace(averages, locked_floors=(-1.0, -1.0, -1.0), locked_neutral_axis=((0.1, 0.1, 0.1), (0.2, 0.2, 0.2), None))
+        )
+        self.session.state.active_roll_id = None
+        asset = {"name": "a.tif", "path": "/loose/a.tif", "hash": "h9"}
+        for saved, expected in ((unbacked, (False, False, False)), (backed, (True, True, True))):
+            with self.subTest(backed=saved is backed), patch("negpy.desktop.session.load_or_promote", return_value=saved):
+                proc = self.session.config_for_asset(asset).process
+                self.assertEqual((proc.use_luma_average, proc.use_color_average, proc.use_cast_average), expected)
+
+    def test_found_scenes_mark_their_frames_after_the_scenes_and_drop_with_their_roll(self):
+        from negpy.services.assets import rolls
+
+        self.session.state.active_roll_id = "roll-1"
+        self.session.state.found_scenes = [{"roll": "roll-1", "name": "Scene 2", "hashes": ["hash2"]}]
+        with (
+            patch.object(rolls, "scene_by_hash", return_value={"hash1": (1, "s1", "Beach")}),
+            patch.object(rolls, "roll_scenes", return_value=[("s1", {"name": "Beach"})]),
+        ):
+            self.session.refresh_scene_marks()
+            first, second = self.session.state.uploaded_files
+            self.assertEqual((first.get("scene"), first.get("found_scene")), ((1, "s1", "Beach"), None))
+            self.assertEqual((second.get("scene"), second.get("found_scene")), (None, (2, 0, "Scene 2")))
+
+            self.session.state.active_roll_id = "roll-2"
+            self.session.refresh_scene_marks()
+
+        self.assertEqual(self.session.state.found_scenes, [])
+        self.assertNotIn("found_scene", self.session.state.uploaded_files[1])
+
+    def test_frames_on_the_roll_average_carry_a_mark_and_an_outlier_is_flagged(self):
+        from negpy.services.assets import rolls
+
+        base = WorkspaceConfig()
+        riding = replace(base, process=replace(base.process, use_luma_average=True, baseline_source="roll:roll-1"))
+        self.session.state.active_roll_id = "roll-1"
+        self.mock_repo.load_file_settings_many.return_value = {"hash1": riding, "hash2": base}
+        heard = []
+        self.session.files_changed.connect(lambda: heard.append(1))
+        with (
+            patch.object(rolls, "roll_defaults", return_value={}),
+            patch.object(rolls, "frame_is_outlier", side_effect=lambda _repo, _p, h: h == "hash1"),
+        ):
+            self.session.refresh_average_marks()
+            first, second = self.session.state.uploaded_files
+            self.assertEqual((first.get("average"), second.get("average")), ("outlier", None))
+            self.session.refresh_average_marks()
+        self.assertEqual(heard, [1])
+
     def test_a_color_vision_choice_is_saved_and_announced(self):
         heard = []
         self.session.color_vision_changed.connect(lambda: heard.append(1))
@@ -61,6 +115,22 @@ class TestDesktopSessionSync(unittest.TestCase):
         self.assertEqual(self.session.state.color_vision, "tritan")
         self.mock_repo.save_global_setting.assert_called_once_with("color_vision", "tritan")
         self.assertEqual(heard, [1])
+
+    def test_automatic_thumbnail_updates_are_saved_and_announced(self):
+        heard = []
+        self.session.auto_thumbnail_refresh_changed.connect(heard.append)
+        self.session.set_auto_thumbnail_refresh(True)
+        self.session.set_auto_thumbnail_refresh(True)
+        self.mock_repo.save_global_setting.assert_called_once_with("auto_thumbnail_refresh", True)
+        self.assertEqual(heard, [True])
+
+    def test_automatic_roll_average_is_saved_and_announced(self):
+        heard = []
+        self.session.auto_roll_average_changed.connect(heard.append)
+        self.session.set_auto_roll_average(False)
+        self.session.set_auto_roll_average(False)
+        self.mock_repo.save_global_setting.assert_called_once_with("auto_roll_average", False)
+        self.assertEqual(heard, [False])
 
     def test_update_selection(self):
         self.session.update_selection([0, 1])
@@ -500,6 +570,31 @@ class TestDesktopSessionSync(unittest.TestCase):
         self.assertEqual((kept["sensor_profile"], kept["sensor_matrix"]), ("Hand Made", [2.0] * 9))
         self.assertEqual(persisted("Other Hand Made")["sensor_profile"], "Other Hand Made")
 
+    def test_a_bw_frame_does_not_carry_its_hidden_chroma(self):
+        from negpy.desktop.sticky import STICKY_CONFIG_KEY
+
+        store = {STICKY_CONFIG_KEY: {"saturation": 1.2}}
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: store.get(key, default)
+
+        def persisted(mode):
+            config = WorkspaceConfig(process=replace(WorkspaceConfig().process, process_mode=mode))
+            self.session._persist_sticky_settings(replace(config, lab=replace(config.lab, saturation=0.0)))
+            return self.mock_repo.save_global_settings.call_args.args[0][STICKY_CONFIG_KEY]["saturation"]
+
+        self.assertEqual(persisted(ProcessMode.BW), 1.2)
+        self.assertEqual(persisted(ProcessMode.C41), 0.0)
+
+    def test_a_color_roll_opened_after_a_bw_roll_is_in_color(self):
+        from negpy.desktop.sticky import STICKY_CONFIG_KEY, sticky_snapshot
+        from negpy.features.process.models import with_process_mode
+
+        bw = with_process_mode(WorkspaceConfig(), ProcessMode.BW)
+        store = {STICKY_CONFIG_KEY: sticky_snapshot(replace(bw, lab=replace(bw.lab, saturation=0.0)))}
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: store.get(key, default)
+        fresh = self.session._apply_sticky_settings(WorkspaceConfig(), only_global=False)
+        self.assertEqual((fresh.process.process_mode, fresh.lab.saturation), (ProcessMode.BW, 0.0))
+        self.assertEqual(with_process_mode(fresh, ProcessMode.C41).lab.saturation, 1.0)
+
     def test_persist_sticky_settings_does_not_write_description_fields(self):
         """Any metadata save must not clobber last Description… confirm."""
         config = WorkspaceConfig(
@@ -551,6 +646,140 @@ class TestDesktopSessionSync(unittest.TestCase):
 
         self.assertEqual(seeded.geometry.distortion_k1, -0.05)
         self.assertEqual(kept.geometry.distortion_k1, 0.012)
+
+    def _flatfield_after_load(self, config, only_global, carried_rows=(), sticky=None):
+        settings = {"flatfield_active_profile": "ff-35", "sticky_config": sticky or {}, "sticky_rows": list(carried_rows)}
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: settings.get(key, default)
+        with patch("negpy.desktop.session.FlatFieldProfiles.get", return_value=SimpleNamespace(id="ff-35", k1=0.0)):
+            ff = self.session._apply_sticky_settings(config, only_global=only_global).flatfield
+        return ff.profile_id, ff.apply
+
+    @staticmethod
+    def _with_flatfield(profile_id: str, apply: bool) -> WorkspaceConfig:
+        base = WorkspaceConfig()
+        return replace(base, flatfield=replace(base.flatfield, profile_id=profile_id, apply=apply))
+
+    def test_a_saved_frame_keeps_its_own_flat_field_profile(self):
+        self.assertEqual(self._flatfield_after_load(self._with_flatfield("ff-120", True), only_global=True), ("ff-120", True))
+
+    def test_a_saved_frame_without_a_profile_takes_the_last_chosen_one(self):
+        self.assertEqual(self._flatfield_after_load(self._with_flatfield("", False), only_global=True), ("ff-35", False))
+
+    def test_a_new_file_takes_the_last_chosen_flat_field_profile(self):
+        self.assertEqual(self._flatfield_after_load(WorkspaceConfig(), only_global=False), ("ff-35", True))
+
+    def test_a_carried_flat_field_row_wins_on_a_new_file(self):
+        carried = self._flatfield_after_load(
+            WorkspaceConfig(), only_global=False, carried_rows=["flatfield.apply"], sticky={"apply": True, "profile_id": "ff-120"}
+        )
+        self.assertEqual(carried, ("ff-120", True))
+
+    def _load_with_profiles(self, config, only_global, profiles, carried_rows=(), sticky=None):
+        """Load *config* while this machine holds *profiles* (id -> k1) and ff-35 is the last chosen."""
+        settings = {"flatfield_active_profile": "ff-35", "sticky_config": sticky or {}, "sticky_rows": list(carried_rows)}
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: settings.get(key, default)
+        get = lambda pid: SimpleNamespace(id=pid, k1=profiles[pid]) if pid in profiles else None  # noqa: E731
+        with patch("negpy.desktop.session.FlatFieldProfiles.get", side_effect=get):
+            return self.session._apply_sticky_settings(config, only_global=only_global)
+
+    def test_a_profile_this_machine_lacks_takes_the_last_chosen_one(self):
+        loaded = self._load_with_profiles(self._with_flatfield("from-elsewhere", True), True, {"ff-35": 0.0})
+        self.assertEqual((loaded.flatfield.profile_id, loaded.flatfield.apply), ("ff-35", True))
+
+    def test_a_carried_flat_field_row_with_a_missing_profile_takes_the_last_chosen_one(self):
+        loaded = self._load_with_profiles(
+            WorkspaceConfig(), False, {"ff-35": 0.0}, carried_rows=["flatfield.apply"], sticky={"apply": True, "profile_id": "deleted"}
+        )
+        self.assertEqual((loaded.flatfield.profile_id, loaded.flatfield.apply), ("ff-35", True))
+
+    def test_legacy_k1_comes_from_the_frames_own_profile(self):
+        profiles = {"ff-35": -0.05, "ff-120": 0.0}
+        own_120 = self._load_with_profiles(self._with_flatfield("ff-120", True), True, profiles)
+        own_35 = self._load_with_profiles(self._with_flatfield("ff-35", True), True, profiles)
+        self.assertEqual(own_120.geometry.distortion_k1, 0.0)
+        self.assertEqual(own_35.geometry.distortion_k1, -0.05)
+
+    def test_no_chosen_flat_field_profile_leaves_a_new_file_uncorrected(self):
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: default
+        ff = self.session._apply_sticky_settings(WorkspaceConfig(), only_global=False).flatfield
+        self.assertEqual((ff.profile_id, ff.apply), ("", False))
+
+    def _fresh_config(self, path, setup=None, roll_defaults=None):
+        """A first open of *path* with a camera rig's flat field and distortion carried."""
+        settings = {
+            "flatfield_active_profile": "ff-35",
+            "sticky_config": {"distortion_k1": 0.05, "highlight_reconstruction": 2},
+            "scan_setup": setup,
+            "rolls_by_id": {"r1": {"kind": "virtual", "name": "Portra", "defaults": roll_defaults}} if roll_defaults else {},
+        }
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: settings.get(key, default)
+        self.session.state.active_roll_id = "r1" if roll_defaults else None
+        with (
+            patch("negpy.desktop.session.load_or_promote", return_value=None),
+            patch("negpy.desktop.session.FlatFieldProfiles.get", return_value=SimpleNamespace(id="ff-35", k1=0.0)),
+            patch(
+                "negpy.desktop.session.load_sticky_rows",
+                return_value=[r for r in all_rows() if {"distortion_k1", "highlight_reconstruction"} & set(r.fields)],
+            ),
+            patch("negpy.desktop.session.is_scanned_positive_source", side_effect=lambda p: not p.endswith(".cr3")),
+        ):
+            return self.session.config_for_asset({"name": path, "path": path, "hash": "h"})
+
+    def test_a_new_camera_frame_takes_the_carried_optics(self):
+        config = self._fresh_config("/roll/a.cr3")
+        self.assertEqual((config.flatfield.profile_id, config.flatfield.apply), ("ff-35", True))
+        self.assertEqual(config.geometry.distortion_k1, 0.05)
+        self.assertEqual(config.process.highlight_reconstruction, 2)
+
+    def test_a_new_film_scanner_frame_takes_no_carried_camera_settings(self):
+        for path, setup in (("/roll/a.tif", None), ("/roll/a.tif", {"capture": "camera"}), ("/roll/a.cr3", {"capture": "scanner"})):
+            with self.subTest(path=path, setup=setup):
+                config = self._fresh_config(path, setup)
+                self.assertEqual(config.flatfield, WorkspaceConfig().flatfield)
+                self.assertEqual(config.geometry.distortion_k1, 0.0)
+                self.assertEqual(config.process.highlight_reconstruction, 0)
+
+    def _reopened_tiff(self, path="/roll/a.tif"):
+        """A saved frame with no profile, reopened while a legacy profile with a k1 is the last chosen."""
+        settings = {"flatfield_active_profile": "ff-35"}
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: settings.get(key, default)
+        self.session.state.active_roll_id = None
+        with (
+            patch("negpy.desktop.session.load_or_promote", return_value=WorkspaceConfig()),
+            patch("negpy.desktop.session.FlatFieldProfiles.get", return_value=SimpleNamespace(id="ff-35", k1=-0.05)),
+            patch("negpy.desktop.session.is_scanned_positive_source", side_effect=lambda p: not p.endswith(".cr3")),
+        ):
+            return self.session.config_for_asset({"name": path, "path": path, "hash": "h"})
+
+    def test_a_saved_film_scanner_frame_takes_no_last_chosen_profile(self):
+        config = self._reopened_tiff()
+        self.assertEqual(config.flatfield.profile_id, "")
+        self.assertEqual(config.geometry.distortion_k1, 0.0)
+
+    def test_a_saved_camera_frame_takes_the_last_chosen_profile(self):
+        self.assertEqual(self._reopened_tiff("/roll/a.cr3").flatfield.profile_id, "ff-35")
+
+    def test_the_file_is_not_read_when_no_camera_setting_carries(self):
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: default
+        with (
+            patch("negpy.desktop.session.is_scanned_positive_source") as scanned,
+            patch("negpy.desktop.session.load_sticky_rows", return_value=[]),
+        ):
+            self.session._apply_sticky_settings(WorkspaceConfig(), only_global=False, path="/roll/a.nef")
+        scanned.assert_not_called()
+
+    def test_a_film_scanner_frame_takes_optics_its_roll_holds(self):
+        config = self._fresh_config("/roll/a.tif", roll_defaults={"profile_id": "ff-35", "apply": True})
+        self.assertEqual((config.flatfield.profile_id, config.flatfield.apply), ("ff-35", True))
+
+    def test_a_film_scanner_frame_leaves_the_carried_values_for_the_next_camera_frame(self):
+        stored = {"distortion_k1": 0.05, "apply": True, "profile_id": "ff-35", "highlight_reconstruction": 2}
+        self.mock_repo.get_global_setting.side_effect = lambda key, default=None: stored if key == "sticky_config" else default
+        self.session.state.current_file_path = "/roll/a.tif"
+        with patch("negpy.desktop.session.is_scanned_positive_source", return_value=True):
+            self.session._persist_sticky_settings(WorkspaceConfig())
+        snapshot = self.mock_repo.save_global_settings.call_args.args[0]["sticky_config"]
+        self.assertEqual({k: snapshot[k] for k in stored}, stored)
 
     def test_paper_black_carries_to_new_files(self):
         """Sticky must carry an explicit value over the file's base."""
@@ -1192,7 +1421,7 @@ class TestDesktopSessionSync(unittest.TestCase):
         self.session.reset_section("process")
 
         self.assertEqual(self.session.state.config.process.process_mode, ProcessMode.C41)
-        self.assertEqual(self.session.state.config.exposure.cast_removal_strength, 1.0)
+        self.assertEqual(self.session.state.config.exposure.cast_removal_strength, 0.5)
 
     def test_reset_settings_is_recorded_not_wiping(self):
         self.session.select_file(0)
@@ -1560,6 +1789,13 @@ class TestDesktopSessionSync(unittest.TestCase):
         self.assertEqual(paths, ["path1", "path2"])
         self.assertEqual(active, "path2")
 
+    def test_the_manifest_records_the_open_roll(self):
+        for roll_id, saved in (("roll1", "roll1"), (None, "")):
+            self.session.state.active_roll_id = roll_id
+            self.session.persist_session()
+            last = {c.args[0]: c.args[1] for c in self.mock_repo.save_global_setting.call_args_list}
+            self.assertEqual(last["session_active_roll"], saved)
+
     def test_active_file_changing_snapshots_outgoing_when_dirty(self):
         # Fires before state mutates to the new file, carrying the outgoing identity.
         self.session.state.current_file_hash = "hash1"
@@ -1727,6 +1963,23 @@ class TestAssetListModelSceneSort(unittest.TestCase):
         self.assertEqual(self._names(), ["c.nef", "b.nef", "d.nef"])
         self.assertEqual(self.model.scene_runs(), [(1, 0, 0), (2, 1, 2)])
 
+    def test_found_scenes_follow_the_scenes_as_blocks(self):
+        self.state.uploaded_files[0]["found_scene"] = (3, 0, "Scene 3")
+        self.state.uploaded_files.append({"name": "f.nef", "path": "/r/f.nef", "hash": "h6", "found_scene": (3, 0, "Scene 3")})
+        self.model.refresh()
+
+        self.assertEqual(self._names(), ["c.nef", "e.nef", "b.nef", "d.nef", "a.nef", "f.nef"])
+        self.assertEqual(self.model.scene_runs(), [(1, 0, 1), (2, 2, 3), (3, 4, 5)])
+
+    def test_found_scenes_alone_sort_by_scene(self):
+        for f in self.state.uploaded_files:
+            f.pop("scene", None)
+        self.state.uploaded_files[3]["found_scene"] = (1, 0, "Scene 1")
+        self.model.refresh()
+
+        self.assertEqual(self.model.effective_sort_order, "scene")
+        self.assertEqual(self._names()[0], "d.nef")
+
     def test_no_blocks_under_other_orders_or_a_semantic_query(self):
         import numpy as np
 
@@ -1735,6 +1988,22 @@ class TestAssetListModelSceneSort(unittest.TestCase):
         self.model.set_sort_order("scene")
         self.model._semantic_query = np.zeros(4)
         self.assertEqual(self.model.scene_runs(), [])
+
+
+class TestFrameNumberSort(unittest.TestCase):
+    def test_frames_sort_by_roll_then_frame_number_then_name(self):
+        state = AppState()
+        state.uploaded_files = [{"name": n, "path": f"/r/{n}", "hash": n} for n in ("a.tif", "b.tif", "c.tif", "d.tif")]
+        facts = {
+            "a.tif": {"capture_roll": "02", "frame": 1},
+            "b.tif": {"capture_roll": "01", "frame": 10},
+            "c.tif": {"capture_roll": "01", "frame": 2},
+            "d.tif": {"capture_roll": "01", "frame": 2},
+        }
+        model = AssetListModel(state, facts_provider=lambda: facts)
+        model.set_sort_order("frame")
+        names = [state.uploaded_files[i]["name"] for i in model._sorted_indices]
+        self.assertEqual(names, ["c.tif", "d.tif", "b.tif", "a.tif"])
 
 
 class TestNavButtonBoundaries(unittest.TestCase):
@@ -2420,6 +2689,23 @@ class ResetKeepsScanSetup(unittest.TestCase):
         self.assertIn("demosaic", rolls.frame_override_cards(self.repo, roll_id, "hash1"))
         self.session.repo.save_file_settings("hash1", self.session.state.config, file_path=self.session.state.uploaded_files[0]["path"])
         self.assertFalse(self.session.config_for_asset(self.session.state.uploaded_files[0]).process.linear_raw)
+
+    def test_undo_to_the_rolls_value_unlocks_the_card_and_redo_locks_it(self):
+        from negpy.services.assets import rolls
+
+        roll_id = rolls.create_virtual_roll(self.repo, "Pakon", [f["path"] for f in self.session.state.uploaded_files])
+        self.session.state.active_roll_id = roll_id
+        start = self.session.state.config
+        rolls.set_roll_defaults(self.repo, roll_id, linear_raw=start.process.linear_raw)
+        self.session.update_config(replace(start, process=replace(start.process, linear_raw=not start.process.linear_raw)), persist=True)
+        self.session.relock_diverged_cards(start)
+        self.assertIn("demosaic", rolls.frame_override_cards(self.repo, roll_id, "hash1"))
+
+        self.session.undo()
+        self.assertNotIn("demosaic", rolls.frame_override_cards(self.repo, roll_id, "hash1"))
+        self.session.redo()
+
+        self.assertIn("demosaic", rolls.frame_override_cards(self.repo, roll_id, "hash1"))
 
     def test_undo_leaves_a_card_pinned_at_the_rolls_value_pinned(self):
         from negpy.services.assets import rolls

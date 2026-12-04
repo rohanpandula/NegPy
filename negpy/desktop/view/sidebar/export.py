@@ -6,10 +6,8 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QActionGroup
 from PyQt6.QtWidgets import (
     QApplication,
-    QFileDialog,
     QHBoxLayout,
     QInputDialog,
-    QLineEdit,
     QMenu,
     QPushButton,
     QSizePolicy,
@@ -18,10 +16,12 @@ from PyQt6.QtWidgets import (
 )
 
 from negpy.desktop.view.widgets.segmented_choice import SegmentedChoice
+from negpy.desktop.controller import ROLL_ANALYSIS_NEEDS_A_ROLL
 from negpy.desktop.view.sidebar.base import BaseSidebar
 from negpy.desktop.view.styles.templates import (
     field_label,
     FIELD_LABEL_WIDTH,
+    header_actions,
     hint_label,
     icon_button,
     icon_text,
@@ -31,6 +31,7 @@ from negpy.desktop.view.styles.templates import (
     wrap_tooltip,
 )
 from negpy.desktop.view.shortcut_registry import tooltip_with_shortcut
+from negpy.services.assets.flatfield import FlatFieldProfiles
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.collapsible import make_section
 from negpy.desktop.view.widgets.sliders import CompactSlider, SliderGroup, align_slider_columns
@@ -38,12 +39,24 @@ from negpy.desktop.view.widgets.export_settings_form import ExportSettingsForm, 
 from negpy.desktop.view.widgets.split_button import make_split_button
 from negpy.desktop.view.widgets.step_combo import StepCombo
 from negpy.desktop.view.widgets.sub_tabs import SubTabs, tab_page
-from negpy.domain.models import PROOF_INTENT_LABELS, ColorSpace, ProofIntent, preset_display_name
+from negpy.domain.models import (
+    PROOF_INTENT_LABELS,
+    ColorSpace,
+    ExportFormat,
+    ExportResolutionMode,
+    ProofIntent,
+    export_blocked,
+    preset_display_name,
+)
+from negpy.services.export.launch_recipe import GROUP_INTENT, recipe_groups, recipe_intent
 from negpy.infrastructure.display.color_spaces import ColorSpaceRegistry
 
 # The built-in baseline in the proof-preset combo. Empty rather than None so a saved preset
 # can never collide with it: a name is required and cannot be blank.
 _PROOF_PRESET_NONE = ""
+
+
+_FLAT_ROLL_WARNING = tr("For consistent masters across a roll, lock one baseline for every frame.")
 
 
 class ExportSidebar(BaseSidebar):
@@ -67,6 +80,14 @@ class ExportSidebar(BaseSidebar):
 
         # Shared FORMAT / SIZE / COLOR / DESTINATION rows.
         self.form = ExportSettingsForm()
+        self.export_size_btn = self._tool_toggle(
+            "fa5s.ruler-combined",
+            tr("Preview Export Size"),
+            tr("Show the frame at the export size, to judge sharpening and grain (does not change your edit)"),
+            align_left=True,
+        )
+        self.export_size_btn.setChecked(self.state.export_size_view)
+        self.form.add_size_row(self.export_size_btn)
         self.form.load(self._config_to_form_values())
         self._body.addWidget(self.form)
         self._add_proof_controls()
@@ -74,7 +95,6 @@ class ExportSidebar(BaseSidebar):
 
         self._add_presets_section()
         self._add_soft_proof_section()
-        self._add_contact_sheet_section()
         self._add_alongside_section()
         self.tabs = SubTabs(
             self.controller.session.repo,
@@ -83,7 +103,7 @@ class ExportSidebar(BaseSidebar):
                 ("file", tr("File"), "mdi6.file-image-outline", body),
                 ("proof", tr("Proof"), "mdi6.printer-outline", tab_page(self._soft_proof_section)),
                 ("presets", tr("Presets"), "mdi6.layers-triple-outline", tab_page(self._presets_section)),
-                ("alongside", tr("Alongside Exports"), "mdi6.puzzle-outline", tab_page(self.contact_sheet_section, self.alongside_section)),
+                ("alongside", tr("Alongside Exports"), "mdi6.puzzle-outline", tab_page(self.alongside_section)),
             ),
             icon_only=("presets", "alongside"),
         )
@@ -91,10 +111,9 @@ class ExportSidebar(BaseSidebar):
         # Pinned under every sub-tab, so the action never moves with the form above it.
         self._add_export_section()
         self._sync_flat_enabled()
-        self._sync_proof_mark()
 
         self._rebuild_preset_rows()
-        self._refresh_export_enabled()
+        self._sync_launch_recipe()
         align_slider_columns(body)
 
     def _connect_signals(self) -> None:
@@ -129,7 +148,10 @@ class ExportSidebar(BaseSidebar):
         self.flat_bake_btn.clicked.connect(self.controller.request_batch_normalization)
         self.controller.flat_output_changed.connect(self._on_flat_output_changed)
         self.controller.linear_output_changed.connect(self._on_linear_output_changed)
+        self.controller.launch_recipe_changed.connect(self._sync_launch_recipe)
         self.controller.flat_peek_changed.connect(self._on_flat_peek_changed)
+        self.export_size_btn.toggled.connect(self._on_export_size_clicked)
+        self.controller.export_size_view_changed.connect(self._on_export_size_view_changed)
 
         self.contact_sheet_btn.clicked.connect(self.controller.request_contact_sheet)
         self.printing_notes_btn.clicked.connect(self.controller.request_printing_notes_export)
@@ -195,6 +217,9 @@ class ExportSidebar(BaseSidebar):
         content_layout.addLayout(preset_btn_row)
         self.presets_linear_hint = hint_label(tr("Presets are off while the output intent is Linear."))
         content_layout.addWidget(self.presets_linear_hint)
+        self.presets_recipe_hint = hint_label(tr("Presets are off for a frame opened from the command line."))
+        self.presets_recipe_hint.setVisible(False)
+        content_layout.addWidget(self.presets_recipe_hint)
 
         self._presets_section = make_section(
             self.controller.session.repo, tr("Presets"), "export_presets", content, "fa5s.layer-group", collapsible=False
@@ -263,51 +288,22 @@ class ExportSidebar(BaseSidebar):
         self.bake_on_export_btn.setChecked(active)
         self.bake_on_export_btn.blockSignals(False)
 
-    def _add_contact_sheet_section(self) -> None:
-        conf = self.state.config.export
-
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(THEME.space_md)
-
-        cs_path_row = QHBoxLayout()
-        cs_path_label = field_label(tr("Path"), FIELD_LABEL_WIDTH)
-        cs_path_row.addWidget(cs_path_label)
-        self.cs_output_path_edit = QLineEdit(conf.contact_sheet_output_path)
-        self.cs_output_path_edit.setPlaceholderText(tr("Uses export destination"))
-        self.cs_output_path_edit.setToolTip(wrap_tooltip(tr("The folder for contact sheets, or the export folder when this is empty.")))
-        self.cs_output_path_edit.textChanged.connect(lambda _: self.update_timer.start())
-        self.cs_output_path_browse_btn = icon_button("fa5s.folder-open", tr("Choose contact sheet output folder"))
-        self.cs_output_path_browse_btn.clicked.connect(self._browse_contact_sheet_output_path)
-        cs_path_row.addWidget(self.cs_output_path_edit)
-        cs_path_row.addWidget(self.cs_output_path_browse_btn)
-        content_layout.addLayout(cs_path_row)
-
-        self.contact_sheet_btn = labeled_action(
-            "fa5s.th",
-            tr("Contact Sheet…"),
-            tr("Lay every visible frame out as film strips on photographic paper, then export the sheet"),
-        )
-        content_layout.addWidget(self.contact_sheet_btn)
-
-        self.contact_sheet_section = make_section(
-            self.controller.session.repo, tr("Contact Sheet"), "contact_sheet", content, "fa5s.th", collapsible=False
-        )
-
-    def _browse_contact_sheet_output_path(self) -> None:
-        start = self.cs_output_path_edit.text().strip() or self.state.config.export.export_path
-        path = QFileDialog.getExistingDirectory(self, tr("Select Contact Sheet Output Folder"), start)
-        if path:
-            self.cs_output_path_edit.setText(path)
-
     def apply_shortcut_tooltips(self) -> None:
         for btn, action in ((self.contact_sheet_btn, "contact_sheet"), (self.soft_proof_btn, "toggle_soft_proof")):
             btn.setToolTip(wrap_tooltip(tooltip_with_shortcut(btn.plain_tooltip, action)))
 
     def _add_flat_master_section(self) -> None:
         """Output-intent override: Print (default) or Flat digital intermediate."""
-        self._body.addWidget(section_subheader(tr("OUTPUT INTENT")))
+        self.recipe_hint = hint_label("")
+        self.recipe_hint.setVisible(False)
+        self._body.addWidget(self.recipe_hint)
+        self._intent_header = section_subheader(tr("OUTPUT INTENT"))
+        self.contact_sheet_btn = labeled_action(
+            "fa5s.th",
+            tr("Contact Sheet…"),
+            tr("Lay every visible frame out as film strips on photographic paper, then export the sheet"),
+        )
+        self._body.addLayout(header_actions(self._intent_header, self.contact_sheet_btn))
 
         # What Flat and Linear turn on rides a rail under the choice; Print has none.
         rail_body = QWidget()
@@ -343,7 +339,7 @@ class ExportSidebar(BaseSidebar):
         # Roll-consistency nudge: a flat master is identical across frames only once the roll
         # shares one normalization baseline (locked bounds). Until then, per-frame auto bounds
         # make each frame's tones drift.
-        self.flat_roll_warning = hint_label(tr("For consistent masters across a roll, lock one baseline for every frame."), kind="warning")
+        self.flat_roll_warning = hint_label(_FLAT_ROLL_WARNING, kind="warning")
         box.addWidget(self.flat_roll_warning)
 
         self.linear_hint_label = hint_label(
@@ -503,15 +499,73 @@ class ExportSidebar(BaseSidebar):
             self.linear_ice_btn.setVisible(False)
             self.linear_corrections_hint.setVisible(False)
         if hasattr(self, "_presets_section"):
-            for widget in (self.manage_presets_btn, self.export_presets_group, *self._preset_toggles):
-                widget.setEnabled(not linear_on)
-            self.presets_linear_hint.setVisible(linear_on)
+            self._sync_presets_enabled()
         if hasattr(self, "alongside_section"):
             for widget in self._not_linear:
                 widget.setVisible(not linear_on)
         self._sync_flat_roll_warning()
         if hasattr(self, "form"):
             self._refresh_export_enabled()
+
+    def _launch_recipe(self):
+        """The open frame's ``(recipe, preset)`` from a command-line launch, or None."""
+        found = self.controller.current_launch_recipe()
+        return found if isinstance(found, tuple) else None
+
+    def _sync_presets_enabled(self) -> None:
+        """Presets are off in Linear and for a frame a command-line launch opened."""
+        linear_on = self.intent_btn.currentIndex() == 2
+        recipe_on = self._launch_recipe() is not None
+        for widget in (self.manage_presets_btn, self.export_presets_group, *self._preset_toggles):
+            widget.setEnabled(not linear_on and not recipe_on)
+        self.presets_linear_hint.setVisible(linear_on and not recipe_on)
+        self.presets_recipe_hint.setVisible(recipe_on)
+
+    def _sync_launch_recipe(self) -> None:
+        """Hide what the open frame's command-line recipe sets, and say what it sets."""
+        found = self._launch_recipe()
+        groups = recipe_groups(*found) if found else frozenset()
+        self.form.set_hidden_groups(groups - {GROUP_INTENT})
+        self._intent_header.setVisible(GROUP_INTENT not in groups)
+        self.intent_btn.setVisible(GROUP_INTENT not in groups)
+        summary = self._recipe_summary(found, groups) if found else ""
+        self.recipe_hint.setText(summary)
+        self.recipe_hint.setVisible(bool(summary))
+        self._sync_presets_enabled()
+        self._refresh_export_enabled()
+
+    def _recipe_summary(self, found, groups) -> str:
+        """One line per value the recipe sets, under a line that names where it comes from."""
+        recipe, preset = found
+        conf = self.controller.recipe_export_config()
+        lines = []
+        if preset is not None:
+            lines.append(tr("Preset: {name}", name=preset_display_name(preset)))
+        if GROUP_INTENT in groups:
+            lines.append({"print": tr("Print"), "flat": tr("Flat"), "linear": tr("Linear")}[recipe_intent(recipe, preset) or "print"])
+        if "format" in groups:
+            fmt = ExportFormat(conf.export_fmt)
+            detail = {
+                ExportFormat.JPEG: tr("quality {value}", value=conf.jpeg_quality),
+                ExportFormat.WEBP: tr("quality {value}", value=conf.webp_quality),
+            }.get(fmt, f"{conf.export_bit_depth}-bit")
+            lines.append(f"{fmt.value}, {detail}")
+        if "size" in groups:
+            mode = conf.export_resolution_mode
+            if mode == ExportResolutionMode.TARGET_PX.value:
+                lines.append(f"{conf.export_target_long_edge_px} px")
+            elif mode == ExportResolutionMode.PRINT.value:
+                lines.append(f"{conf.export_print_size:g} cm, {conf.export_dpi} DPI")
+            else:
+                lines.append(tr("Original"))
+            if str(conf.paper_aspect_ratio) != "Original":
+                lines.append(str(conf.paper_aspect_ratio))
+        if "color" in groups:
+            lines.append(os.path.basename(conf.icc_output_path) if conf.icc_output_path else str(conf.export_color_space))
+        if "destination" in groups:
+            lines.append(conf.export_path)
+            lines.append(conf.filename_pattern)
+        return "\n".join([tr("Set by the command that opened this frame:"), *lines])
 
     def _sync_flat_roll_warning(self) -> None:
         """Show the roll-baseline nudge only when flat output is on and the roll
@@ -521,8 +575,11 @@ class ExportSidebar(BaseSidebar):
         # Flat-master roll consistency needs both axes baselined across the roll.
         locked = proc.use_luma_average and proc.use_color_average and proc.is_locked_initialized
         show = on and not locked
+        has_roll = bool(self.controller.state.active_roll_id)
+        self.flat_roll_warning.setText(_FLAT_ROLL_WARNING if has_roll else ROLL_ANALYSIS_NEEDS_A_ROLL)
         self.flat_roll_warning.setVisible(show)
         self.flat_bake_btn.setVisible(show)
+        self.flat_bake_btn.setEnabled(has_roll)
 
     def _state_intent(self) -> int:
         """Print 0, Flat 1, Linear 2, from the session; Linear wins over Flat."""
@@ -619,7 +676,8 @@ class ExportSidebar(BaseSidebar):
         else:
             self.linear_wb_btn.setToolTip(tr("Multiply by the as-shot WB gains before writing"))
 
-        has_flatfield = bool(self.state.config.flatfield.apply and self.state.config.flatfield.profile_id)
+        ff = self.state.config.flatfield
+        has_flatfield = bool(ff.apply and ff.profile_id and FlatFieldProfiles.get(ff.profile_id))
         self.linear_flatfield_btn.setEnabled(has_flatfield)
         if not has_flatfield:
             self.linear_flatfield_btn.setToolTip(tr("No Flat Field profile configured"))
@@ -674,7 +732,7 @@ class ExportSidebar(BaseSidebar):
         combo.blockSignals(True)
         combo.clear()
         for key, label in TIFF_GAMMA_OPTIONS:
-            combo.addItem(label, key)
+            combo.addItem(tr(label), key)
         current = self.state.linear_gamma_key
         for i, (key, _label) in enumerate(TIFF_GAMMA_OPTIONS):
             if key == current:
@@ -719,6 +777,16 @@ class ExportSidebar(BaseSidebar):
         )
         self.linear_corrections_hint.setVisible(any_on)
 
+    def _on_export_size_clicked(self, checked: bool) -> None:
+        # The controller refuses with no frame open and sends no signal then.
+        self.controller.toggle_export_size_view(force=checked)
+        self._on_export_size_view_changed(self.state.export_size_view)
+
+    def _on_export_size_view_changed(self, active: bool) -> None:
+        self.export_size_btn.blockSignals(True)
+        self.export_size_btn.setChecked(active)
+        self.export_size_btn.blockSignals(False)
+
     def _on_flat_peek_changed(self, active: bool) -> None:
         self.flat_peek_btn.blockSignals(True)
         self.flat_peek_btn.setChecked(active)
@@ -760,7 +828,7 @@ class ExportSidebar(BaseSidebar):
         )
         self.proof_save_btn = icon_button("fa5s.save", tr("Save the current proof set-up as a named preset"))
         self.proof_delete_btn = icon_button("fa5s.trash", tr("Delete the selected preset"))
-        cond_row = self._proof_row("Preset", self.proof_condition_combo, railed=True)
+        cond_row = self._proof_row(tr("Preset"), self.proof_condition_combo, railed=True)
         cond_row.addWidget(self.proof_save_btn)
         cond_row.addWidget(self.proof_delete_btn)
 
@@ -775,7 +843,7 @@ class ExportSidebar(BaseSidebar):
         self.proof_intent_combo = StepCombo()
         constrain_combo(self.proof_intent_combo)
         for value, label in PROOF_INTENT_LABELS.items():
-            self.proof_intent_combo.addItem(label, value)
+            self.proof_intent_combo.addItem(tr(label), value)
         self.proof_intent_combo.setToolTip(
             tr(
                 "How to handle colors the paper cannot print: Relative Colorimetric clips them, and Perceptual compresses all colors to keep their relations."
@@ -809,8 +877,8 @@ class ExportSidebar(BaseSidebar):
         col.addWidget(
             SliderGroup(
                 cond_row,
-                self._proof_row("Profile", self.proof_profile_combo, railed=True),
-                self._proof_row("Intent", self.proof_intent_combo, railed=True),
+                self._proof_row(tr("Profile"), self.proof_profile_combo, railed=True),
+                self._proof_row(tr("Intent"), self.proof_intent_combo, railed=True),
                 self.proof_bpc_btn,
                 self.proof_paper_white_btn,
                 self.proof_ink_black_btn,
@@ -933,11 +1001,6 @@ class ExportSidebar(BaseSidebar):
             w.setEnabled(st.soft_proof_enabled)
         self._select_matching_preset()
         self._refresh_proof_mismatch_warning()
-        self._sync_proof_mark()
-
-    def _sync_proof_mark(self) -> None:
-        if hasattr(self, "tabs"):
-            self.tabs.button("proof").set_marked(self.state.soft_proof_enabled)
 
     def _on_proof_profile_changed(self) -> None:
         self.controller.set_proof_field("proof_icc_path", self.proof_profile_combo.currentData())
@@ -1012,18 +1075,18 @@ class ExportSidebar(BaseSidebar):
     # itself triggers an export. key -> (menu label, button label, tooltip)
     _EXPORT_SCOPES = {
         "current": (
-            tr("Export Current Frame"),
-            tr("Export Current Frame"),
+            tr("Frame"),
+            tr("Export Frame"),
             tr("Export the current frame with the settings below"),
         ),
         "selected": (
-            tr("Export Selected Frames"),
+            tr("Selected"),
             tr("Export Selected"),
             tr("Export the selected filmstrip frames using the settings below"),
         ),
         "all": (
-            tr("Export All Visible Frames"),
-            tr("Export All"),
+            tr("Roll"),
+            tr("Export Roll"),
             tr("Export every visible frame using the settings below"),
         ),
     }
@@ -1037,18 +1100,18 @@ class ExportSidebar(BaseSidebar):
 
     _PRESET_SCOPES = {
         "current": (
-            tr("Export Current Frame"),
+            tr("Frame"),
             tr("Export Presets"),
             tr("Export the current frame with every enabled preset"),
         ),
         "selected": (
-            tr("Export Selected Frames"),
+            tr("Selected"),
             tr("Export Presets (Selected)"),
             tr("Export the selected filmstrip frames with every enabled preset"),
         ),
         "all": (
-            tr("Export All Visible Frames"),
-            tr("Export Presets (All)"),
+            tr("Roll"),
+            tr("Export Presets (Roll)"),
             tr("Export every visible frame with every enabled preset"),
         ),
     }
@@ -1073,7 +1136,7 @@ class ExportSidebar(BaseSidebar):
         menu, self._export_scope_actions = self._build_scope_menu(self._EXPORT_SCOPES, self._set_export_scope)
         self._export_menu = menu
 
-        container, self.export_main_btn, self.export_menu_btn = make_split_button(tr("Export"), "fa5s.check-circle", menu, primary=True)
+        container, self.export_main_btn, self.export_menu_btn = make_split_button(tr("Export"), "mdi6.export-variant", menu, primary=True)
         container.setContentsMargins(THEME.space_xl, 0, THEME.space_xl, 0)
         self.export_menu_btn.setToolTip(tr("Choose what the Export button does"))
         self.layout.addWidget(container)
@@ -1201,7 +1264,6 @@ class ExportSidebar(BaseSidebar):
             "export_print_size": conf.export_print_size,
             "export_dpi": conf.export_dpi,
             "export_target_long_edge_px": conf.export_target_long_edge_px,
-            "output_sharpen": conf.output_sharpen,
             "output_mode": conf.output_mode,
             "output_subfolder": conf.output_subfolder,
             "output_path": conf.export_path,
@@ -1243,14 +1305,12 @@ class ExportSidebar(BaseSidebar):
             export_print_size=vals["export_print_size"],
             export_dpi=vals["export_dpi"],
             export_target_long_edge_px=vals["export_target_long_edge_px"],
-            output_sharpen=vals["output_sharpen"],
             output_mode=vals["output_mode"],
             output_subfolder=vals["output_subfolder"],
             export_path=vals["output_path"],
             filename_pattern=vals["filename_pattern"],
             overwrite=vals["overwrite"],
             export_sidecars_enabled=self.sidecars_enabled_btn.isChecked(),
-            contact_sheet_output_path=self.cs_output_path_edit.text(),
         )
 
     def _on_display_changed(self, index: int) -> None:
@@ -1305,6 +1365,9 @@ class ExportSidebar(BaseSidebar):
                 self._refresh_linear_expansion_combo()
         else:
             blocked = self.form.is_export_blocked()
+            if self._launch_recipe() is not None:
+                conf = self.controller.recipe_export_config()
+                blocked = not self.state.flat_output and export_blocked(conf.export_fmt, conf.export_color_space)
             self.export_main_btn.setEnabled(not blocked)
             self.export_menu_btn.setEnabled(not blocked)
 
@@ -1320,10 +1383,6 @@ class ExportSidebar(BaseSidebar):
             override = self.state.monitor_profile_override
             self.display_combo.setCurrentText(override if override in self.display_spaces else tr("As detected"))
             self._refresh_display_info()
-            # setText() unconditionally moves the caret to the end; skip the refresh while the
-            # user is actively editing the field, same as ExportSettingsForm._set_text_preserving_edit.
-            if not self.cs_output_path_edit.hasFocus():
-                self.cs_output_path_edit.setText(conf.contact_sheet_output_path)
             self.sidecars_enabled_btn.setChecked(conf.export_sidecars_enabled)
             self.bake_on_export_btn.setChecked(self.state.bake_on_export)
             self.printing_notes_preview_btn.setChecked(self.state.printing_notes)
@@ -1355,7 +1414,6 @@ class ExportSidebar(BaseSidebar):
             self.proof_ink_black_btn,
             self.proof_gamut_btn,
             self.display_combo,
-            self.cs_output_path_edit,
             self.sidecars_enabled_btn,
             self.bake_on_export_btn,
             self.flat_peek_btn,

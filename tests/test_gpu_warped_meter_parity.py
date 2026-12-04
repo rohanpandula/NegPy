@@ -8,6 +8,7 @@ import pytest
 
 from negpy.domain.models import WorkspaceConfig
 from negpy.infrastructure.gpu.device import GPUDevice
+from negpy.kernel.system.config import render_scale_factor
 from negpy.services.rendering.engine import DarkroomEngine
 
 pytestmark = pytest.mark.skipif(not GPUDevice.get().is_available, reason="GPU not available")
@@ -31,7 +32,13 @@ def _warped(**geo) -> WorkspaceConfig:
 
 def _gpu(engine, img, cfg, source_hash=None):
     tex, metrics = engine.process_to_texture(
-        img, cfg, scale_factor=1.0, apply_layout=False, readback_metrics=False, source_hash=source_hash, analysis_source_hash=source_hash
+        img,
+        cfg,
+        scale_factor=render_scale_factor(img.shape),
+        apply_layout=False,
+        readback_metrics=False,
+        source_hash=source_hash,
+        analysis_source_hash=source_hash,
     )
     return engine._readback_downsampled(tex), metrics
 
@@ -75,7 +82,7 @@ def test_the_contrast_mask_follows_a_fine_rotation_drag():
 
     def masked(**geo):
         cfg = _warped(**geo)
-        return replace(cfg, exposure=replace(cfg.exposure, contrast_mask=0.6))
+        return replace(cfg, exposure=replace(cfg.exposure, contrast_mask_strength=1.0))
 
     cached, fresh = GPUEngine(), GPUEngine()
     try:
@@ -96,7 +103,7 @@ def test_contrast_mask_with_point_trims_matches_the_cpu():
     cfg = replace(
         cfg,
         geometry=replace(cfg.geometry, autocrop_offset=0),
-        exposure=replace(cfg.exposure, contrast_mask=0.8),
+        exposure=replace(cfg.exposure, contrast_mask_strength=1.0),
         process=replace(cfg.process, white_point_offset=0.1, black_point_offset=-0.1),
     )
     processor = ImageProcessor()

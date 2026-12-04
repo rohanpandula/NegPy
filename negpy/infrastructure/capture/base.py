@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
-from typing import Optional, Protocol, runtime_checkable
+from enum import Enum, StrEnum
+from typing import Callable, Optional, Protocol, runtime_checkable
 
 
 class Channel(Enum):
@@ -58,6 +58,44 @@ class Camera(Protocol):
     def close(self) -> None: ...
 
 
+class BulbRelease(StrEnum):
+    """What holds a Blend exposure's shutter open: the camera's own bulb control over USB, or a
+    release cable on the Scanlight's 3.5mm jack."""
+
+    USB = "usb"
+    CABLE = "cable"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "BulbRelease":
+        return cls.USB
+
+
+@runtime_checkable
+class ShutterRelease(Protocol):
+    """A light with a shutter-release output: holds the camera's shutter line for `seconds`."""
+
+    def shutter_pulse(self, seconds: float) -> None: ...
+
+
+@runtime_checkable
+class BulbCamera(Protocol):
+    """A camera that takes one Bulb exposure: the shutter opens, `expose` runs, the shutter closes,
+    and the RAW is downloaded to beside `out_path`. With `usb_release` False the camera only sets
+    Bulb and waits for the file, because `expose` triggers the shutter by cable."""
+
+    def capture_bulb(
+        self,
+        out_path: str,
+        expose: Callable[[], None],
+        *,
+        usb_release: bool = True,
+        iso: Optional[str] = None,
+        aperture: Optional[str] = None,
+        keep_bulb: bool = False,
+        on_closed: Optional[Callable[[], None]] = None,
+    ) -> str: ...
+
+
 @dataclass(frozen=True)
 class CaptureSettings:
     """Everything needed to capture one R/G/B triplet.
@@ -75,7 +113,7 @@ class CaptureSettings:
     settle_s: float = 0.4
     inter_exposure_delay_s: float = 0.0
     min_raw_bytes: int = 8 * 1024 * 1024
-    max_raw_bytes: int = 200 * 1024 * 1024
+    max_raw_bytes: int = 256 * 1024 * 1024
     shutters: Optional[tuple[Optional[str], Optional[str], Optional[str]]] = None
     # ISO and aperture the preset was calibrated at. The scan forces them so a drifted body
     # cannot falsify it, and like `shutters`, None means "leave the camera as set". An RGB

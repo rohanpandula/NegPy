@@ -3,6 +3,7 @@ import math
 import os
 from typing import Any, List, Optional
 
+import negpy_core
 import numpy as np
 
 import qtawesome as qta
@@ -14,6 +15,7 @@ from PyQt6.QtCore import (
     QItemSelectionModel,
     QModelIndex,
     QPersistentModelIndex,
+    QPoint,
     QPropertyAnimation,
     QRect,
     QRectF,
@@ -37,6 +39,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFileDialog,
     QFrame,
@@ -55,8 +58,8 @@ from PyQt6.QtWidgets import (
 )
 
 from negpy.kernel.system.text import count_of
-from negpy.desktop.controller import AppController
-from negpy.desktop.session import AppState, composite_kind, flagged_count
+from negpy.desktop.controller import SCENES_NEED_A_ROLL, AppController
+from negpy.desktop.session import AppState, can_edit_triplet, composite_kind, flagged_count, is_plain_triplet, trichrome_merge_indices
 from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
 from negpy.desktop.view.confirm import (
     prompt_delete_scene,
@@ -74,14 +77,25 @@ from negpy.desktop.view.frame_merge_action import (
     merge_to_tiff,
     mergeable_in,
 )
-from negpy.desktop.view.keyboard_shortcuts import _close_roll, _reset_roll, _reset_selected, close_roll_label, remove_from_roll
+from negpy.desktop.view.keyboard_shortcuts import _reset_roll, _reset_selected, _unload_all, remove_from_roll, restore_removed_frames
 from negpy.features.hdr.logic import anchor_choices
 from negpy.features.hdr.models import hdr_frame_paths
 from negpy.desktop.view.widgets.elided_label import ElidedLabel
 from negpy.desktop.view.widgets.marks import CHIP_FILL, CHIP_RING, FRAME_BADGES, draw_mark_badge
 from negpy.desktop.view.widgets.sort_button import SortButton
 from negpy.desktop.view.shortcut_registry import display_key, key_for, label_with_shortcut, tooltip_with_shortcut
-from negpy.desktop.view.styles.templates import BAR_BUTTON_HEIGHT, BAR_ICON_SIZE, hint_label, with_alpha, wrap_tooltip
+from negpy.desktop.view.styles.templates import (
+    BAR_BUTTON_HEIGHT,
+    BAR_ICON_SIZE,
+    BAR_TRACK_BUTTON_HEIGHT,
+    hint_label,
+    icon_text,
+    labeled_action,
+    labeled_toggle_qss,
+    name_labeled_button,
+    with_alpha,
+    wrap_tooltip,
+)
 from negpy.desktop.view.styles.theme import THEME, scene_color
 from negpy.desktop.view.widgets.granular_settings_dialog import open_apply_dialog, open_paste_dialog, open_sync_bounds_dialog
 from negpy.desktop.view.sidecar_action import LABEL as SIDECAR_LABEL, load_edit_from_sidecar
@@ -109,7 +123,8 @@ class _ThumbnailDelegate(QStyledItemDelegate):
     """Scales each cached thumbnail into its cell; a frame not selected or under the pointer is
     dimmed. Triage marks are small bottom-right badges: check = keeper, cross + heavy dim =
     rejected; the bottom-left badge says the frame was built from several files
-    (stitch, HDR merge, RGB triplet, half-frame split). Top-left holds the
+    (stitch, HDR merge, RGB triplet, half-frame split) or shot by a Blend or Single Exposure capture. Top-right says the frame prints on the
+    roll average, amber when it is far from the roll color. Top-left holds the
     decode-failure badge, else a small dot saying the bitmap shown predates a settings
     change (a bulk apply reaches the file before a render reaches its thumbnail).
     The top-right badges are amber, one for each flag the frame carries (marks.FRAME_BADGES): Auto Crop read its edges
@@ -127,6 +142,10 @@ class _ThumbnailDelegate(QStyledItemDelegate):
         self._state = state
         self._placeholder_icon = qta.icon("fa5s.image", color=THEME.text_muted)
         self._activity_icon = qta.icon("fa5s.image", color=THEME.text_secondary)
+        self._average_icon = qta.icon("mdi6.filmstrip", color=THEME.mark_photo)
+        self._outlier_icon = qta.icon("mdi6.filmstrip", color=THEME.warn_amber)
+        # The Frame half of a card's Frame/Roll pair: this frame keeps its own value.
+        self._own_icon = qta.icon("fa5s.image", color=THEME.border_scope_frame)
         self._activity_key = ""
         self._activity_index = QPersistentModelIndex()
         self._activity_phase = 0.0
@@ -236,8 +255,28 @@ class _ThumbnailDelegate(QStyledItemDelegate):
         painter.drawLine(cx, cy - 4, cx, cy + 1)
         painter.drawPoint(cx, cy + 4)
 
+    def _draw_average_badge(self, painter: QPainter, img_rect: QRect, outlier: bool) -> None:
+        r = 9
+        cx, cy = img_rect.right() - r - 4, img_rect.top() + r + 4
+        painter.setPen(QPen(CHIP_RING, 1))
+        painter.setBrush(CHIP_FILL)
+        painter.drawEllipse(QRect(cx - r, cy - r, 2 * r, 2 * r))
+        icon = self._outlier_icon if outlier else self._average_icon
+        icon.paint(painter, QRect(cx - 6, cy - 6, 12, 12))
+
+    def _draw_own_badge(self, painter: QPainter, img_rect: QRect, beside_average: bool) -> None:
+        """Top-right, left of the average mark: the frame keeps its own value on a Roll-tab card."""
+        r = 9
+        cx = img_rect.right() - r - 4 - (2 * r + 4 if beside_average else 0)
+        cy = img_rect.top() + r + 4
+        painter.setPen(QPen(CHIP_RING, 1))
+        painter.setBrush(CHIP_FILL)
+        painter.drawEllipse(QRect(cx - r, cy - r, 2 * r, 2 * r))
+        self._own_icon.paint(painter, QRect(cx - 6, cy - 6, 12, 12))
+
     def _draw_composite_badge(self, painter: QPainter, img_rect: QRect, kind: str, half: int, split_axis: str = "x") -> None:
-        """Bottom-left mark: this frame was assembled from more than one file.
+        """Bottom-left mark: this frame was assembled from more than one file, or a Blend or
+        Single Exposure capture shot it.
 
         One glyph per kind, so a merge is told from a stitch without opening the menu.
         The chip carries a faint ring because a flat dark disc vanishes on a dense frame."""
@@ -261,6 +300,21 @@ class _ThumbnailDelegate(QStyledItemDelegate):
             for dx, color in ((-4, THEME.channel_red), (0, THEME.channel_green), (4, THEME.channel_blue)):
                 painter.setBrush(QColor(color))
                 painter.drawEllipse(QRect(cx + dx - 2, cy - 2, 4, 4))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        elif kind == "blend":  # the three LEDs in turn in one exposure: overlapping, mixed as light
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            for dx, color in ((-3, THEME.channel_red), (0, THEME.channel_green), (3, THEME.channel_blue)):
+                painter.setBrush(QColor(color))
+                painter.drawEllipse(QRect(cx + dx - 3, cy - 3, 6, 6))
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        elif kind == "single":  # the three LEDs lit together: one disc of three sectors
+            painter.setPen(Qt.PenStyle.NoPen)
+            disc = QRect(cx - 5, cy - 5, 10, 10)
+            for start, color in ((90, THEME.channel_red), (210, THEME.channel_green), (330, THEME.channel_blue)):
+                painter.setBrush(QColor(color))
+                painter.drawPie(disc, start * 16, 120 * 16)
             painter.setBrush(Qt.BrushStyle.NoBrush)
         elif kind == "half":  # a split frame, this asset's own half filled
             painter.drawRect(QRect(cx - 6, cy - 4, 12, 8))
@@ -303,7 +357,7 @@ class _ThumbnailDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         file_info = index.data(Qt.ItemDataRole.UserRole) or {}
         failed = bool(file_info.get("decode_failed"))
-        kind = composite_kind(file_info)
+        kind = composite_kind(file_info) or file_info.get("capture", "")
 
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if icon is None or icon.isNull():
@@ -380,6 +434,10 @@ class _ThumbnailDelegate(QStyledItemDelegate):
             self._draw_mark_badge(painter, img_rect, check=True)
         if kind:
             self._draw_composite_badge(painter, img_rect, kind, int(file_info.get("half") or 0), str(file_info.get("split_axis") or "x"))
+        if file_info.get("average"):
+            self._draw_average_badge(painter, img_rect, file_info["average"] == "outlier")
+        if file_info.get("own_cards"):
+            self._draw_own_badge(painter, img_rect, bool(file_info.get("average")))
         for slot, (_, draw_flag) in enumerate(badge for badge in FRAME_BADGES if file_info.get(badge[0])):
             draw_flag(painter, img_rect, slot)
         if not failed and self._is_stale_thumbnail(file_info):
@@ -406,6 +464,8 @@ class ThumbnailGridView(QListView):
     # several frames at a time in a single-column panel.
     WHEEL_ROWS_PER_NOTCH = 1.0
     SCROLL_ANIM_MS = 160
+    # A held press sweeps a range, or a box from empty space; off where a drag moves frames instead.
+    DRAG_SELECTS = True
 
     def __init__(self, parent=None, target_cell: int = THUMB_CELL_DEFAULT):
         super().__init__(parent)
@@ -567,6 +627,8 @@ class ThumbnailGridView(QListView):
             self._begin_click_selection(pre_press_current)
 
     def mouseMoveEvent(self, event) -> None:
+        if not self.DRAG_SELECTS and event.buttons() & Qt.MouseButton.LeftButton:
+            return
         # Row read before super(): its own autoscroll-to-current can jump the viewport to fit
         # the cell under the cursor, and hitting this same screen point again afterward would
         # then resolve to whatever row the scroll left there instead of the one dragged to.
@@ -581,7 +643,7 @@ class ThumbnailGridView(QListView):
 
     def mouseReleaseEvent(self, event) -> None:
         row = (
-            self._row_near(event.position().toPoint())
+            (self._row_near(event.position().toPoint()) if self.DRAG_SELECTS else self._pending_click_row)
             if (self._pending_click_row is not None and event.button() == Qt.MouseButton.LeftButton)
             else None
         )
@@ -680,13 +742,8 @@ def _rgb_pixels(image: QImage) -> np.ndarray:
 
 def print_dmax(image: QImage) -> Optional[tuple[int, int, int]]:
     """A print's D-max tone: the mean color of the darkest pixels of a thumbnail, its padding left out."""
-    pixels = _rgb_pixels(image.copy(picture_in_thumbnail(image))).reshape(-1, 3).astype(np.float32)
-    if not len(pixels):
-        return None
-    luma = pixels @ np.array([0.2126, 0.7152, 0.0722], np.float32)
-    darkest = pixels[luma <= np.quantile(luma, _DMAX_SHARE)]
-    red, green, blue = (int(round(v)) for v in darkest.mean(axis=0))
-    return red, green, blue
+    pixels = np.ascontiguousarray(_rgb_pixels(image.copy(picture_in_thumbnail(image))))
+    return negpy_core.print_dmax(pixels, _DMAX_SHARE)
 
 
 def picture_in_thumbnail(image: QImage) -> QRect:
@@ -734,9 +791,19 @@ def justified_rows(aspects: list[float], width: int, height: int, gap: int) -> l
 _CHIP_RADIUS = 3
 
 
+def _scene_mark(index: QModelIndex) -> Optional[tuple]:
+    """A frame's scene, ``(ordinal, id, name, found)``: found is True for a group Detect Scenes
+    proposed that waits for Accept or Discard."""
+    data = index.data(Qt.ItemDataRole.UserRole) or {}
+    if data.get("scene"):
+        return (*data["scene"], False)
+    if data.get("found_scene"):
+        return (*data["found_scene"], True)
+    return None
+
+
 class _FilmDelegate(_ThumbnailDelegate):
-    """Each frame stands upright in a cell as wide as its picture, a thin rebate border around it,
-    and a scene colors the top border of its frames."""
+    """Each frame stands upright in a cell as wide as its picture, a thin rebate border around it."""
 
     _CACHE_LIMIT = 512
     # Every layout reads the picture bounds of every frame, so their small cache holds a long roll. The strip's
@@ -804,19 +871,18 @@ class _FilmDelegate(_ThumbnailDelegate):
     def picture_rect(self, cell: QRect, index: QModelIndex) -> QRect:
         return super().picture_rect(self._window(cell), index)
 
-    def _paint_scene_line(self, painter: QPainter, cell: QRect, index: QModelIndex) -> None:
-        scene = (index.data(Qt.ItemDataRole.UserRole) or {}).get("scene")
-        if scene:
-            band = self.band(cell)
-            painter.fillRect(band.left(), band.top(), band.width(), self._BORDER, QColor(scene_color(scene[0])))
-
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         cell = option.rect
         painter.fillRect(self.band(cell), QColor(*self._film[1]))
-        self._paint_scene_line(painter, cell, index)
         framed = QStyleOptionViewItem(option)
         framed.rect = self._window(cell)
         super().paint(painter, framed, index)
+
+
+class _LightTableDelegate(_FilmDelegate):
+    """The Light Table shows every picture at full strength; only a rejected frame dims."""
+
+    _IDLE_OPACITY = 1.0
 
 
 class _FilmGridView(ThumbnailGridView):
@@ -831,8 +897,15 @@ class _FilmGridView(ThumbnailGridView):
     cell_zoomed = pyqtSignal(int)
     # A layout that may change the frames to a row or their range: a zoom, a resize or a new film.
     columns_changed = pyqtSignal()
+    # Selected frames dropped on a found scene: its index, or -1 for a frame in no scene.
+    found_scene_drop = pyqtSignal(int)
+    # The Light Table's drag only moves found scenes' frames; the Film Strip keeps its drag selection.
+    DRAG_SELECTS = False
 
     def __init__(self, parent=None, target_cell: int = THUMB_CELL_DEFAULT) -> None:
+        # A press held back from Qt while it may become a drag of found scenes' frames.
+        self._scene_move: Optional[dict] = None
+        self._move_was_click = False
         self._slim_cells: Optional[dict[int, QRect]] = None
         # Each row's picture shape as the layout read it, kept until the frames take new shapes.
         self._shown_aspects: dict[int, float] = {}
@@ -851,6 +924,7 @@ class _FilmGridView(ThumbnailGridView):
         self.set_table_color(table_color(AppState.canvas_bg_index))
 
     def set_table_color(self, color: str) -> None:
+        self._table_color = color
         # A new stylesheet lays every cell out again, even when it is the same.
         qss = self._table_qss(color)
         if qss != self.styleSheet():
@@ -1026,7 +1100,7 @@ class _FilmGridView(ThumbnailGridView):
         current = None
         for row in range(model.rowCount()):
             index = model.index(row, 0)
-            scene = (index.data(Qt.ItemDataRole.UserRole) or {}).get("scene")
+            scene = _scene_mark(index)
             rect = self.rectForIndex(index)
             if scene and current and current[0] == scene and current[3].top() == rect.top():
                 current = (scene, current[1], current[2], rect)
@@ -1037,6 +1111,180 @@ class _FilmGridView(ThumbnailGridView):
             else:
                 current = None
         return runs
+
+    def _starts_scene_move(self, event, index: QModelIndex) -> bool:
+        """A plain press on a frame while found scenes wait for review. Qt's own press would collapse the
+        selection to this frame, so the press waits until the gesture moves or not."""
+        return (
+            not self.DRAG_SELECTS
+            and event.button() == Qt.MouseButton.LeftButton
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and index.isValid()
+            and bool(getattr(self.model(), "has_found_scenes", False))
+        )
+
+    def _lift(self, move: dict) -> None:
+        """Starts a drag: the pressed frame alone unless it is selected, and pictures of the first two frames
+        to carry under the pointer."""
+        model, sel = self.model(), self.selectionModel()
+        pressed = model.index(move["row"], 0)
+        if not sel.isSelected(pressed):
+            sel.setCurrentIndex(pressed, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        rows = sorted(index.row() for index in sel.selectedIndexes())
+        carried = [move["row"], *(row for row in rows if row != move["row"])][:2]
+        move.update(
+            rows=rows, grab=move["press"] - self.visualRect(pressed).topLeft(), ghosts=[self._ghost(model.index(row, 0)) for row in carried]
+        )
+
+    def _ghost(self, index: QModelIndex) -> QPixmap:
+        """The frame as its cell shows it, unselected."""
+        size, ratio = self.visualRect(index).size(), self.devicePixelRatioF()
+        pixmap = QPixmap(size * ratio)
+        pixmap.setDevicePixelRatio(ratio)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        option.rect = QRect(0, 0, size.width(), size.height())
+        painter = QPainter(pixmap)
+        self.itemDelegate().paint(painter, option, index)
+        painter.end()
+        return pixmap
+
+    @staticmethod
+    def _drop_target(index: QModelIndex) -> Optional[int]:
+        """The found scene a drop on *index* adds to, -1 for a frame in no scene, None where nothing drops."""
+        if not index.isValid():
+            return None
+        mark = _scene_mark(index)
+        if mark is None:
+            return -1
+        return mark[1] if mark[3] else None
+
+    def mousePressEvent(self, event) -> None:
+        self._move_was_click = False
+        index = self.indexAt(event.position().toPoint())
+        if self._starts_scene_move(event, index):
+            self._scene_move = {"press": event.position().toPoint(), "row": index.row(), "dragging": False, "pos": None, "target": None}
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        move = self._scene_move
+        if move is None:
+            super().mouseMoveEvent(event)
+            return
+        pos = event.position().toPoint()
+        if move["dragging"] or (pos - move["press"]).manhattanLength() >= QApplication.startDragDistance():
+            if not move["dragging"]:
+                self._lift(move)
+            move.update(dragging=True, pos=pos, target=self._drop_target(self.indexAt(pos)))
+            self.viewport().update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        move, self._scene_move = self._scene_move, None
+        if move is None:
+            super().mouseReleaseEvent(event)
+            return
+        if move["dragging"]:
+            self.viewport().update()
+            if move["target"] is not None:
+                self.found_scene_drop.emit(move["target"])
+            return
+        # It stayed put: a plain click, this frame alone selected.
+        self._move_was_click = True
+        self.selectionModel().setCurrentIndex(self.model().index(move["row"], 0), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        # Qt never saw this double click's first press, so it would take the second for a new press.
+        index = self.indexAt(event.position().toPoint())
+        if self._move_was_click and index.isValid():
+            self._move_was_click = False
+            self.doubleClicked.emit(index)
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        if self._scene_move is not None:
+            self._scene_move = None
+            self.viewport().update()
+
+    def _paint_scene_move(self, painter: QPainter) -> None:
+        """While frames are dragged: their places faded to the table, the target scene's frames outlined in
+        its color, the frames under the pointer, and a chip below them that says where the frames go."""
+        move, model = self._scene_move, self.model()
+        if move is None or not move["dragging"] or model is None:
+            return
+        delegate = self.itemDelegate()
+        painter.setPen(QPen(QColor(THEME.border_checked), 2, Qt.PenStyle.DashLine))
+        painter.setBrush(with_alpha(self._table_color, 215))
+        for row in move["rows"]:
+            painter.drawRoundedRect(QRectF(delegate._window(self.visualRect(model.index(row, 0)))), _CHIP_RADIUS, _CHIP_RADIUS)
+        target, name, color = move["target"], "", THEME.text_hint
+        lines: list[QRect] = []
+        last_row = None
+        for row in range(model.rowCount()):
+            index = model.index(row, 0)
+            if target is None or self._drop_target(index) != target:
+                continue
+            mark = _scene_mark(index)
+            if mark is not None:
+                name, color = mark[2], scene_color(mark[0])
+            rect = self.visualRect(index)
+            if last_row == row - 1 and lines and lines[-1].top() == rect.top():
+                lines[-1] = lines[-1].united(rect)
+            else:
+                lines.append(rect)
+            last_row = row
+        painter.setPen(QPen(QColor(color), 2))
+        painter.setBrush(with_alpha(color, 30))
+        for rect in lines:
+            painter.drawRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), _CHIP_RADIUS, _CHIP_RADIUS)
+
+        scale, grab, pos = 0.9, move["grab"], move["pos"]
+        size = move["ghosts"][0].deviceIndependentSize()
+        for k in reversed(range(len(move["ghosts"]))):
+            painter.save()
+            painter.translate(pos + QPoint(THEME.space_md, THEME.space_sm) * k)
+            painter.rotate(3 if k else -2)
+            painter.scale(scale, scale)
+            painter.setOpacity(0.85 if k else 0.95)
+            painter.fillRect(QRectF(-grab.x(), THEME.space_sm - grab.y(), size.width(), size.height()), with_alpha(THEME.mark_shadow, 120))
+            painter.drawPixmap(-grab, move["ghosts"][k])
+            painter.restore()
+
+        frames = count_of(len(move["rows"]), "frame")
+        if target is None:
+            text = frames
+        elif target < 0:
+            text = tr("Remove {value} from the scene", value=frames)
+        else:
+            text = tr("Add {value} to {name}", value=frames, name=name)
+        font = painter.font()
+        font.setPixelSize(THEME.font_size_small)
+        font.setBold(True)
+        painter.setFont(font)
+        metrics, pad = painter.fontMetrics(), THEME.space_sm
+        if len(move["rows"]) > 1:
+            side = metrics.height() + pad
+            corner = QRectF(pos.x() + (size.width() - grab.x()) * scale - side / 2, pos.y() - grab.y() * scale - side / 2, side, side)
+            painter.setPen(QPen(QColor(THEME.border_checked_hover), 1))
+            painter.setBrush(QColor(THEME.bg_primary))
+            painter.drawEllipse(corner)
+            painter.setPen(QColor(THEME.text_primary))
+            painter.drawText(corner, Qt.AlignmentFlag.AlignCenter, str(len(move["rows"])))
+        chip = QRectF(
+            pos.x() + THEME.space_xl,
+            pos.y() + (size.height() - grab.y()) * scale + THEME.space_md,
+            metrics.horizontalAdvance(text) + 2 * pad,
+            metrics.height() + pad,
+        )
+        painter.setPen(QPen(with_alpha(THEME.mark_photo, 55), 1))
+        painter.setBrush(with_alpha(THEME.mark_shadow, 225))
+        painter.drawRoundedRect(chip, _CHIP_RADIUS, _CHIP_RADIUS)
+        painter.setPen(QColor(THEME.text_primary))
+        painter.drawText(chip, Qt.AlignmentFlag.AlignCenter, text)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
 
     def selectionChanged(self, selected, deselected) -> None:  # noqa: N802
         super().selectionChanged(selected, deselected)
@@ -1051,14 +1299,18 @@ class _FilmGridView(ThumbnailGridView):
         painter = QPainter(self.viewport())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        self._paint_scene_names(painter, delegate, event.rect())
+        # A scene's line and name chip lie on its frames' top border, over their selection mats.
         self._paint_marks(painter, delegate, event.rect())
+        self._paint_scenes(painter, delegate, event.rect())
+        self._paint_scene_move(painter)
         painter.end()
 
     def _paint_marks(self, painter: QPainter, delegate: _FilmDelegate, area: QRect) -> None:
         """A muted red mat over a selected frame's border, the lighter red on the open frame."""
         model, selection = self.model(), self.selectionModel()
         rows = {index.row() for index in selection.selectedIndexes()} if selection is not None else set()
+        if self._scene_move is not None and self._scene_move["dragging"]:
+            rows -= set(self._scene_move["rows"])
         # As wide on every side: the border around the picture, then one pixel at 90% and one at 80%; on
         # the left and right it reaches over the neighbors' border.
         rings = ((delegate._BORDER, 1.0), (delegate._BORDER + 1, 0.9), (delegate._BORDER + 2, 0.8))
@@ -1082,8 +1334,9 @@ class _FilmGridView(ThumbnailGridView):
                 painter.fillPath(edge.subtracted(inside), color)
                 inside = edge
 
-    def _paint_scene_names(self, painter: QPainter, delegate: _FilmDelegate, area: QRect) -> None:
-        """A chip with the scene's name on its line, at the start of each run of its frames on one row."""
+    def _paint_scenes(self, painter: QPainter, delegate: _FilmDelegate, area: QRect) -> None:
+        """A scene's line across the top border of each run of its frames on one row, its name in a chip at the run's
+        start. A found scene's line is dashed, its chip outlined with a dashed edge and a dot of its color."""
         font = painter.font()
         font.setPixelSize(THEME.font_size_small)
         font.setBold(True)
@@ -1094,9 +1347,31 @@ class _FilmGridView(ThumbnailGridView):
             if not first.united(last).adjusted(0, -height, 0, 0).intersects(area):
                 continue
             band = delegate.band(first)
-            name = metrics.elidedText(scene[2], Qt.TextElideMode.ElideRight, last.right() - first.left() - 2 * pad)
-            chip = QRectF(band.left(), band.top() - height / 2, metrics.horizontalAdvance(name) + 2 * pad, height)
             color = QColor(scene_color(scene[0]))
+            left, right = band.left(), delegate.band(last).right() + 1
+            if not scene[3]:
+                painter.fillRect(left, band.top(), right - left, delegate._BORDER, color)
+            else:
+                # Dashes on a fixed grid line up across the runs of a row.
+                dash, period = 2 * delegate._BORDER, 3 * delegate._BORDER
+                for x in range(left - left % period, right, period):
+                    start, end = max(x, left), min(x + dash, right)
+                    if end > start:
+                        painter.fillRect(start, band.top(), end - start, delegate._BORDER, color)
+            dot = height // 3 if scene[3] else 0
+            lead = dot + pad if scene[3] else 0
+            name = metrics.elidedText(scene[2], Qt.TextElideMode.ElideRight, last.right() - first.left() - 2 * pad - lead)
+            chip = QRectF(band.left(), band.top() - height / 2, metrics.horizontalAdvance(name) + 2 * pad + lead, height)
+            if scene[3]:
+                painter.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
+                painter.setBrush(QColor(THEME.bg_dark))
+                painter.drawRoundedRect(chip.adjusted(0.5, 0.5, -0.5, -0.5), _CHIP_RADIUS, _CHIP_RADIUS)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                painter.drawEllipse(QRectF(chip.left() + pad, chip.center().y() - dot / 2, dot, dot))
+                painter.setPen(QColor(THEME.text_primary))
+                painter.drawText(chip.adjusted(pad + lead, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
+                continue
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             painter.drawRoundedRect(chip, _CHIP_RADIUS, _CHIP_RADIUS)
@@ -1112,6 +1387,7 @@ class _FilmStripView(_FilmGridView):
     # The space above and below the film lies inside the cells, as the Light Table's row gap does,
     # so a scene's name chip on the film's top edge fits.
     STRIP_GAP = 2 * THEME.space_xl
+    DRAG_SELECTS = True
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -1173,9 +1449,11 @@ class _FilmStripView(_FilmGridView):
 
 
 # The Roll row: the widest its roll name and tally get, and the filter box's width below which
-# Save as Roll moves to the ⋮ menu.
+# the save button shows its icon alone.
 _ROLL_TITLE_MAX_WIDTH = 280
-_FILTER_ROOM = 220
+_FILTER_ROOM = 140
+# Belongs to the saved session: only a restored session turns the Hot Folder back on.
+_HOT_FOLDER_KEY = "session_hot_folder"
 
 
 class FileBrowser(QWidget):
@@ -1226,7 +1504,7 @@ class FileBrowser(QWidget):
         layout.setSpacing(0)
 
         icon_size = QSize(BAR_ICON_SIZE, BAR_ICON_SIZE)
-        btn_height = BAR_BUTTON_HEIGHT
+        btn_height = BAR_TRACK_BUTTON_HEIGHT
 
         self.apply_btn = QToolButton()
         self.apply_btn.setIcon(qta.icon("fa5s.clone", color=THEME.text_primary))
@@ -1271,9 +1549,12 @@ class FileBrowser(QWidget):
 
         # The frames' own order; the Library's roll list has a Sort of its own.
         self.sort_btn = SortButton(
-            (("name", tr("Name")), ("date", tr("Date")), ("scene", tr("Scene"))), tr("Sort the frames in the Film Strip")
+            (("name", tr("Name")), ("date", tr("Date")), ("scene", tr("Scene")), ("frame", tr("Frame No."))),
+            tr("Sort the frames in the Film Strip"),
         )
-        self.act_sort_name, self.act_sort_date, self.act_sort_scene = (self.sort_btn.order_action(k) for k in ("name", "date", "scene"))
+        self.act_sort_name, self.act_sort_date, self.act_sort_scene, self.act_sort_frame = (
+            self.sort_btn.order_action(k) for k in ("name", "date", "scene", "frame")
+        )
         self.act_sort_asc, self.act_sort_desc = self.sort_btn.ascending_action, self.sort_btn.descending_action
         self.act_sort_scene.setVisible(False)
         self.sort_btn.order_selected.connect(self._apply_sort_order)
@@ -1295,9 +1576,19 @@ class FileBrowser(QWidget):
             btn.setIconSize(icon_size)
             btn.setFixedHeight(btn_height)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        # 1 while Save as Roll waits in the ⋮ menu for room in the row.
+        # 1 while the save button shows its icon alone, for want of room for its label.
         self._roll_fit = 0
+        self._save_label = ""
+        self._save_named_width = 0
         self._save_roll_wanted = False
+        # Naming the save button changes its width, which re-enters the row's layout when done
+        # from inside the filter box's resize.
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.setInterval(0)
+        self._fit_timer.timeout.connect(self._fit_roll_row)
+        self._save_choice_cache: tuple = ((), ("hidden", ""))
+        self._save_to_folder = False
 
         saved_sort = self.session.repo.get_global_setting("file_sort_order") or "name"
         saved_desc = self.session.repo.get_global_setting("file_sort_descending") or False
@@ -1314,7 +1605,7 @@ class FileBrowser(QWidget):
         )
         # The elastic item in the row: _fit_roll_row reads its width.
         self.search_input.setMinimumWidth(40)
-        self.search_input.setFixedHeight(btn_height)
+        self.search_input.setFixedHeight(BAR_BUTTON_HEIGHT)
         self.search_input.installEventFilter(self)
         # Same query text, wider net: the box filters what is loaded, and this runs it
         # against every library folder and opens what it finds.
@@ -1330,6 +1621,7 @@ class FileBrowser(QWidget):
         self.semantic_action.setVisible(False)
 
         self._refresh_progress = ""
+        self._baseline_progress = ""
         # First in the Roll row: the roll's name over the tally of its frames.
         self.roll_name_label = QLabel("")
         self.roll_name_label.setStyleSheet(
@@ -1354,7 +1646,7 @@ class FileBrowser(QWidget):
             target_cell=int(self.session.repo.get_global_setting("light_table_cell") or THUMB_CELL_DEFAULT)
         )
         self.light_table_view.cell_zoomed.connect(lambda cell: self.session.repo.save_global_setting("light_table_cell", cell))
-        self._light_table_delegate = _FilmDelegate(self.light_table_view, state=self.session.state)
+        self._light_table_delegate = _LightTableDelegate(self.light_table_view, state=self.session.state)
         self._make_grid(self.light_table_view, self._light_table_delegate)
         self.light_table_view.setSelectionModel(self.list_view.selectionModel())
         self._film_key: Optional[tuple] = None
@@ -1380,22 +1672,19 @@ class FileBrowser(QWidget):
 
         # Shown in the right panel's Library tab; the strip reloads it and reads its state.
         self.library_tree = LibraryTree(self.controller)
+        # A rename or a kind change in the Library renames the open roll in the title.
+        self.library_tree.rolls_changed.connect(self._on_rolls_changed)
 
-        self.save_roll_btn = QToolButton()
-        self.save_roll_btn.setIcon(qta.icon("fa5s.save", color=THEME.text_primary))
-        self.save_roll_btn.setText(tr("Save as Roll…"))
-        self.save_roll_btn.setToolTip(wrap_tooltip(tr("Save these frames as a roll you can open again.")))
-        self.save_roll_btn.clicked.connect(self._on_save_roll_clicked)
+        self.save_roll_btn = labeled_action("fa5s.save", tr("Save as Virtual Roll…"), "")
+        self.save_roll_btn.clicked.connect(self._on_save_roll_button)
 
         self.hot_folder_action = QAction(tr("Hot Folder"), self)
         self.hot_folder_action.setCheckable(True)
-        self.hot_folder_action.setToolTip(tr("Hot Folder: load new images from the current folder as they appear"))
         # The ⋮ menu holds the switch; the row shows this while it is on, since a watched
         # folder keeps loading files. A click turns it off.
         self.hot_folder_btn = QToolButton()
         self.hot_folder_btn.setCheckable(True)
         self.hot_folder_btn.setIcon(qta.icon("fa5s.fire", color=THEME.text_hint, color_on=THEME.text_primary))
-        self.hot_folder_btn.setToolTip(tr("Hot Folder is on: click to stop loading new images from the current folder."))
         self.hot_folder_btn.clicked.connect(lambda: self.hot_folder_action.setChecked(False))
         self.hot_folder_btn.setVisible(False)
 
@@ -1423,7 +1712,8 @@ class FileBrowser(QWidget):
             btn.setIconSize(icon_size)
             btn.setFixedHeight(btn_height)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.save_roll_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        # After the icon size, which the label's measured width includes.
+        self._label_save_roll_button(False)
         self.save_roll_btn.setVisible(False)
 
         self.roll_menu_btn = QToolButton()
@@ -1438,20 +1728,26 @@ class FileBrowser(QWidget):
         roll_menu.setToolTipsVisible(True)
         roll_menu.addAction(tr("Add Files…")).triggered.connect(self.prompt_add_files)
         roll_menu.addAction(tr("Add Folder…")).triggered.connect(self.prompt_add_folder)
-        self.save_roll_action = roll_menu.addAction(label_with_shortcut(tr("Save as Roll…"), "save_as_roll"))
+        self.save_folder_roll_action = roll_menu.addAction(label_with_shortcut(tr("Save to Folder Roll"), "save_to_folder_roll"))
+        self.save_folder_roll_action.triggered.connect(self.save_to_folder_roll)
+        self.save_roll_action = roll_menu.addAction(label_with_shortcut(tr("Save as Virtual Roll…"), "save_as_roll"))
+        self.save_roll_action.setToolTip(tr("Save these frames as a virtual roll, a fixed list of frames that new files never join"))
         self.save_roll_action.triggered.connect(self._on_save_roll_clicked)
         self.update_thumbnails_action = roll_menu.addAction("")
         self.update_thumbnails_action.triggered.connect(self._on_update_thumbnails_clicked)
         self._on_thumbnail_refresh_state_changed(False)
         roll_menu.addAction(self.hot_folder_action)
+        roll_menu.addSeparator()
         self.unload_action = roll_menu.addAction(tr("Unload…"))
         self.unload_action.triggered.connect(self._on_unload_clicked)
-        roll_menu.addSeparator()
-        roll_menu.addAction(tr("New Roll…")).triggered.connect(self._on_clear_all)
-        self.close_roll_action = roll_menu.addAction(label_with_shortcut(tr("Close Roll…"), "close_roll"))
-        self.close_roll_action.triggered.connect(lambda: _close_roll(self, self.controller))
-        roll_menu.aboutToShow.connect(self._sync_close_roll_action)
-        roll_menu.addAction(label_with_shortcut(tr("Reset Roll to Defaults…"), "reset_roll")).triggered.connect(self._on_reset_roll)
+        self.unload_all_action = roll_menu.addAction(label_with_shortcut(tr("Unload All…"), "close_roll"))
+        self.unload_all_action.triggered.connect(lambda: _unload_all(self, self.controller))
+        roll_menu.aboutToShow.connect(self._sync_unload_all_action)
+        roll_menu.aboutToShow.connect(self._sync_save_actions)
+        roll_menu.addAction(label_with_shortcut(tr("Reset Frames to Defaults…"), "reset_roll")).triggered.connect(self._on_reset_roll)
+        self.restore_removed_action = roll_menu.addAction(label_with_shortcut(tr("Restore Removed Frames…"), "restore_removed_frames"))
+        self.restore_removed_action.setToolTip(tr("Bring back the frames that Remove from Roll took out of this roll"))
+        self.restore_removed_action.triggered.connect(lambda: restore_removed_frames(self, self.controller))
         roll_menu.addSeparator()
         roll_menu.addAction(tr("Film Strip Guide…")).triggered.connect(self._show_guide)
         self.roll_menu_btn.setMenu(roll_menu)
@@ -1495,22 +1791,26 @@ class FileBrowser(QWidget):
         self.list_view.doubleClicked.connect(self._on_item_double_clicked)
         self.list_view.customContextMenuRequested.connect(self._show_context_menu)
         self.light_table_view.doubleClicked.connect(self._open_from_light_table)
+        self.light_table_view.found_scene_drop.connect(self._on_found_scene_drop)
         open_key = QShortcut(QKeySequence(Qt.Key.Key_Return), self.light_table_view)
         open_key.setContext(Qt.ShortcutContext.WidgetShortcut)
         open_key.activated.connect(lambda: self._open_from_light_table(self.light_table_view.currentIndex()))
         self.light_table_view.customContextMenuRequested.connect(lambda pos: self._show_context_menu(pos, self.light_table_view))
         self.list_view.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.hot_folder_action.toggled.connect(self._on_hot_folder_toggled)
+        self._sync_hot_folder()
         self.controller.thumbnail_refresh_state_changed.connect(self._on_thumbnail_refresh_state_changed)
         self.session.canvas_bg_changed.connect(self._sync_film)
         model = self.session.asset_model
         for signal in (model.dataChanged, model.layoutChanged, model.modelReset, model.rowsInserted, model.rowsRemoved):
             signal.connect(lambda *_args: self._rebate_timer.start())
         self.controller.thumbnail_refresh_progress.connect(self._on_thumbnail_refresh_progress)
+        self.controller.baseline_progress.connect(self._on_baseline_progress)
         self.session.state_changed.connect(self.sync_ui)
         self.session.files_changed.connect(self._on_files_changed)
         self.session.frame_flags_changed.connect(self._on_frame_flags_changed)
         self.controller.first_scene_created.connect(lambda: self._apply_sort_order("scene"))
+        self.controller.scenes_detected.connect(lambda: self._apply_sort_order("scene"))
         self.controller.thumbnail_activity_changed.connect(self._thumbnail_delegate.set_activity)
         self.controller.thumbnail_activity_changed.connect(self._light_table_delegate.set_activity)
         # Unloading the last frame leaves nothing to show, so fall back to the library rather
@@ -1560,7 +1860,10 @@ class FileBrowser(QWidget):
         asset = files[state.selected_file_idx] if 0 <= state.selected_file_idx < len(files) else {}
         config = state.config
         meta = config.metadata
-        half_frame = bool(self.controller.half_frame_mode_for_roll(state.active_roll_id)) if state.active_roll_id else False
+        # With no roll open a frame splits by its own roll, so the frame itself says.
+        half_frame = (
+            bool(self.controller.half_frame_mode_for_roll(state.active_roll_id)) if state.active_roll_id else bool(asset.get("half"))
+        )
         table = table_color(state.canvas_bg_index)
         key = (
             (meta.film_stock_id, meta.film, meta.film_manufacturer, meta.film_color_type, meta.format, meta.format_other),
@@ -1663,15 +1966,13 @@ class FileBrowser(QWidget):
         """Same as the context menu's Unload…: the selection, never the whole roll."""
         self._on_remove_from_menu()
 
-    def _sync_close_roll_action(self) -> None:
-        state = self.session.state
-        self.close_roll_action.setText(label_with_shortcut(close_roll_label(state), "close_roll"))
-        self.close_roll_action.setEnabled(bool(state.uploaded_files))
-
-    def _on_clear_all(self) -> None:
-        """Drop every loaded frame, from the empty-space context menu."""
-        if confirm_unload(self, clear_all=True):
-            self.session.clear_files()
+    def _sync_unload_all_action(self) -> None:
+        self.unload_all_action.setEnabled(bool(self.session.state.uploaded_files))
+        self._sync_hot_folder()
+        roll_id = self.session.state.active_roll_id
+        is_folder = bool(roll_id) and (rolls.roll_for_id(self.session.repo, roll_id) or {}).get("kind") == "folder"
+        self.restore_removed_action.setVisible(is_folder)
+        self.restore_removed_action.setEnabled(is_folder and bool(self.controller.removed_frame_count(roll_id)))
 
     def _on_reset_roll(self) -> None:
         """Reset every visible frame back to its own defaults, from the Film Strip
@@ -1680,15 +1981,75 @@ class FileBrowser(QWidget):
         if count and confirm_reset_frames(self, count, roll=True):
             self.controller.request_reset_roll()
 
+    def _on_rolls_changed(self) -> None:
+        self._forget_save_choice()
+        self._update_tally()
+
+    def _forget_save_choice(self) -> None:
+        self._save_choice_cache = ((), ("hidden", ""))
+
+    def _save_choice(self) -> tuple[str, str]:
+        """The controller's save_choice, kept per Film Strip contents, since it reads the folder. A
+        change in the Library or a save forgets it."""
+        state = self.session.state
+        key = (state.active_roll_id, tuple(f.get("path") for f in state.uploaded_files), frozenset(state.duplicate_paths))
+        if self._save_choice_cache[0] != key:
+            self._save_choice_cache = (key, self.controller.save_choice())
+        return self._save_choice_cache[1]
+
+    def _label_save_roll_button(self, to_folder: bool) -> None:
+        self._save_to_folder = to_folder
+        if to_folder:
+            self._save_label = tr("Save to Folder Roll")
+            tip = tr("Save these frames as a folder roll, or use Save as Virtual Roll… in the ⋮ menu to keep exactly these frames")
+        else:
+            self._save_label = tr("Save as Virtual Roll…")
+            tip = tr("Save these frames as a virtual roll, a fixed list of frames that new files never join")
+        self.save_roll_btn.setToolTip(wrap_tooltip(tip))
+        self._name_save_roll_button()
+
+    def _name_save_roll_button(self) -> None:
+        """The save button's label, or its icon alone while the row has no room for the label."""
+        btn = self.save_roll_btn
+        text, sheet = icon_text(self._save_label), labeled_toggle_qss()
+        # Measured named every time, so the room check holds the current label's width.
+        name_labeled_button(btn, text, sheet, True)
+        self._save_named_width = btn.sizeHint().width()
+        if self._roll_fit:
+            name_labeled_button(btn, text, sheet, False)
+
+    def _on_save_roll_button(self) -> None:
+        self._forget_save_choice()
+        if self._save_choice()[0] == "ready":
+            self.save_to_folder_roll()
+        else:
+            self._on_save_roll_clicked()
+
+    def _sync_save_actions(self) -> None:
+        """Save to Folder Roll in the ⋮ menu, read again as the menu opens. Save as Virtual Roll…
+        stays enabled, so its shortcut always works; with nothing loaded the save says so."""
+        self._forget_save_choice()
+        choice, reason = self._save_choice()
+        self.save_folder_roll_action.setVisible(choice != "hidden")
+        self.save_folder_roll_action.setEnabled(choice == "ready")
+        self.save_folder_roll_action.setToolTip(reason or tr("Save these frames as the folder roll of their folder"))
+
+    def save_to_folder_roll(self) -> None:
+        """Save to Folder Roll for the Film Strip or the open virtual roll; the status says why when it cannot."""
+        if self.controller.save_to_folder_roll():
+            self._forget_save_choice()
+            self.library_tree.reload()
+            self._update_tally()
+
     def _on_save_roll_clicked(self) -> None:
-        """Save whatever the Film Strip currently holds as a named, reopenable roll --
-        a library search's results, a hand-picked selection, or a folder roll's extras."""
-        name, ok = QInputDialog.getText(self, tr("Save as Roll"), tr("Name:"))
+        """Save whatever the Film Strip currently holds as a named virtual roll: a library search's
+        results or a hand-picked set of frames."""
+        name, ok = QInputDialog.getText(self, tr("Save as Virtual Roll"), tr("Name:"))
         name = name.strip()
         if not ok or not name:
             return
         if not is_valid_preset_name(name):
-            warn_invalid_roll_name(self, tr("Save as Roll"))
+            warn_invalid_roll_name(self, tr("Save as Virtual Roll"))
             return
         if self.controller.create_roll_from_session(name):
             self.library_tree.reload()
@@ -1841,6 +2202,7 @@ class FileBrowser(QWidget):
         self.act_sort_name.setChecked(order == "name")
         self.act_sort_date.setChecked(order == "date")
         self.act_sort_scene.setChecked(order == "scene")
+        self.act_sort_frame.setChecked(order == "frame")
 
     def _apply_sheet_filter(self, mode: str, save: bool = True) -> None:
         model = self.session.asset_model
@@ -1884,8 +2246,13 @@ class FileBrowser(QWidget):
         self._refresh_progress = text
         self._update_tally()
 
+    def _on_baseline_progress(self, text: str) -> None:
+        self._baseline_progress = text
+        self._update_tally()
+
     def _update_tally(self) -> None:
         files = self.session.state.uploaded_files
+        self._sync_hot_folder()
         if not files:
             self.roll_title.setVisible(False)
             self._title_separator.setVisible(False)
@@ -1906,8 +2273,9 @@ class FileBrowser(QWidget):
         if selected > 1:
             text += " · " + tr("{count} selected", count=selected)
         # First, so a narrow row elides the counts rather than the progress.
-        if self._refresh_progress:
-            text = f"{self._refresh_progress} · {text}"
+        for progress in (self._baseline_progress, self._refresh_progress):
+            if progress:
+                text = f"{progress} · {text}"
         roll_name = self._active_roll_name()
         # Frames that are not one roll get named as what they are: an edit here reaches the
         # roll each frame came from, which a strip that looks identical either way gives no sign of.
@@ -1972,9 +2340,18 @@ class FileBrowser(QWidget):
         self._apply_filter()
         self._apply_sheet_filter("all")
 
+    def restore_hot_folder(self, restored: bool) -> None:
+        """Turn the Hot Folder back on with a restored session that had it on; a fresh start forgets it."""
+        if restored and self.session.repo.get_global_setting(_HOT_FOLDER_KEY, False):
+            self.hot_folder_action.setChecked(True)
+        else:
+            self.session.repo.save_global_setting(_HOT_FOLDER_KEY, False)
+
     def _on_hot_folder_toggled(self, checked: bool) -> None:
         self.hot_folder_btn.setChecked(checked)
         self.hot_folder_btn.setVisible(checked)
+        self._sync_hot_folder()
+        self.session.repo.save_global_setting(_HOT_FOLDER_KEY, checked)
         if checked:
             self.scan_timer.start()
         else:
@@ -1995,23 +2372,29 @@ class FileBrowser(QWidget):
 
     def _show_save_roll(self, wanted: bool) -> None:
         self._save_roll_wanted = wanted
-        self.save_roll_btn.setVisible(wanted and self._roll_fit == 0)
+        if wanted:
+            to_folder = self._save_choice()[0] == "ready"
+            if to_folder != self._save_to_folder:
+                self._label_save_roll_button(to_folder)
+                # The label's width decides whether the button fits beside the filter box.
+                self._fit_roll_row()
+        self.save_roll_btn.setVisible(wanted)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         # Events still reach the filter while the browser is torn down, after its attributes are gone.
         if event.type() == QEvent.Type.Resize and obj is getattr(self, "search_input", None):
-            self._fit_roll_row()
+            self._fit_timer.start()
         return False
 
     def _fit_roll_row(self) -> None:
-        """Save as Roll moves to the ⋮ menu while the filter box would be narrower than _FILTER_ROOM with it."""
-        save = self.save_roll_btn.sizeHint().width() + THEME.space_sm if self._save_roll_wanted else 0
-        room = self.search_input.width() - (save if self._roll_fit else 0)
+        """The save button shows its icon alone while its label would leave the filter box narrower than _FILTER_ROOM."""
+        label = self._save_named_width - self.save_roll_btn.sizeHint().width() if self._roll_fit else 0
+        room = self.search_input.width() - label
         # A step back needs a margin: a width right at the edge must not flicker.
         fit = 0 if room >= _FILTER_ROOM + (THEME.space_2xl if self._roll_fit else 0) else 1
         if fit != self._roll_fit:
             self._roll_fit = fit
-            self._show_save_roll(self._save_roll_wanted)
+            self._name_save_roll_button()
 
     def _on_adjust_half_frame_split(self, path: str, base_hash: str) -> None:
         """Open the rectangle editor for one file, defaulting Apply to just that
@@ -2024,12 +2407,32 @@ class FileBrowser(QWidget):
         self.controller.clear_half_frame_override(base_hash)
         self.controller.reload_after_half_frame_change()
 
+    def _hot_folder_path(self) -> str:
+        """The folder the Hot Folder watches: the newest loaded frame's."""
+        files = self.session.state.uploaded_files
+        return os.path.dirname(files[-1]["path"]) if files else ""
+
+    def _sync_hot_folder(self) -> None:
+        """The Hot Folder waits for a frame, so it turns on only with one loaded; it can always turn off."""
+        path = self._hot_folder_path()
+        if path:
+            tip = tr("Hot Folder is on, loading new images from {path}: click to stop.", path=path)
+        else:
+            tip = tr("Hot Folder is on and waits for a frame to load.")
+        self.hot_folder_btn.setToolTip(wrap_tooltip(tip))
+        on = self.hot_folder_action.isChecked()
+        self.hot_folder_action.setEnabled(bool(path) or on)
+        self.hot_folder_action.setToolTip(
+            tr("Hot Folder: load new images from the current folder as they appear")
+            if path or on
+            else tr("Load a frame first, because the Hot Folder watches the folder of the newest frame")
+        )
+
     def _scan_folder(self) -> None:
-        if not self.session.state.uploaded_files:
+        folder_path = self._hot_folder_path()
+        if not folder_path:
             return
 
-        last_file = self.session.state.uploaded_files[-1]
-        folder_path = os.path.dirname(last_file["path"])
         # A duplicate of a loaded frame never reaches uploaded_files, so counting only
         # what is loaded would re-offer it every poll: hash it, turn it away, repeat.
         existing = {f["path"] for f in self.session.state.uploaded_files} | self.session.state.duplicate_paths
@@ -2051,7 +2454,7 @@ class FileBrowser(QWidget):
         )
         if files:
             self.session.repo.save_global_setting("last_open_folder", os.path.dirname(files[0]))
-            self.controller.request_asset_discovery(files, auto_open=True, announce_rgb=True)
+            self.controller.request_asset_discovery(files, auto_open=True, announce_rgb=True, user_add=True)
 
     def prompt_add_folder(self) -> None:
         """Public entry point: also driven by the canvas empty state."""
@@ -2063,10 +2466,14 @@ class FileBrowser(QWidget):
 
     def open_or_browse(self, folder: str) -> None:
         """Load a folder's images into the session, or import the roll folders under it
-        into Library when it holds none directly."""
+        into Library when it holds none directly. A folder that is a folder roll opens as
+        that roll on an empty Film Strip, as the Library opens it."""
         images, _ = folder_counts(folder)
-        if images:
-            self.controller.request_asset_discovery([folder], auto_open=True, announce_rgb=True)
+        roll_id = rolls.folder_roll_id_for_path(self.session.repo, folder)
+        if images and roll_id and not self.session.state.uploaded_files:
+            self.controller.open_roll(roll_id)
+        elif images:
+            self.controller.request_asset_discovery([folder], auto_open=True, announce_rgb=True, user_add=True)
         elif self.library_tree.import_subfolders(folder):
             self.library_requested.emit(False)
 
@@ -2119,9 +2526,7 @@ class FileBrowser(QWidget):
         return os.path.basename(files[idx]["path"]) if 0 <= idx < len(files) else ""
 
     def _open_apply_dialog(self) -> None:
-        applied = open_apply_dialog(self, self.session)
-        if applied and applied[1] == "roll":
-            self.controller.record_roll_apply(applied[0])
+        open_apply_dialog(self, self.session)
 
     def _open_roll_settings_dialog(self) -> None:
         """The tag-icon button: always opens, and silently pre-fills a gear match too
@@ -2213,8 +2618,8 @@ class FileBrowser(QWidget):
         menu.addAction(qta.icon("fa5s.file-import", color=icon_color), tr("Add Files…")).triggered.connect(self.prompt_add_files)
         menu.addAction(qta.icon("fa5s.folder-plus", color=icon_color), tr("Add Folder…")).triggered.connect(self.prompt_add_folder)
         menu.addSeparator()
-        clear = menu.addAction(qta.icon("fa5s.times-circle", color=icon_color), close_roll_label(self.session.state))
-        clear.triggered.connect(lambda: _close_roll(self, self.controller))
+        clear = menu.addAction(qta.icon("fa5s.times-circle", color=icon_color), tr("Unload All…"))
+        clear.triggered.connect(lambda: _unload_all(self, self.controller))
         clear.setEnabled(bool(self.session.state.uploaded_files))
         return menu
 
@@ -2225,6 +2630,7 @@ class FileBrowser(QWidget):
         multi = len(state.selected_indices) > 1
 
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
         if on_selection:
             menu.addAction(tr("Export Selected Frames")).triggered.connect(lambda: self.controller.request_export_selected())
         else:
@@ -2265,13 +2671,18 @@ class FileBrowser(QWidget):
         menu.addAction(label_with_shortcut(tr("Sync Bounds…"), "sync_bounds")).triggered.connect(
             lambda: open_sync_bounds_dialog(self, self.session)
         )
+        reanalyze = tr("Measure {value} Alone", value=count_of(n, "frame").title()) if on_selection else tr("Measure Alone")
+        menu.addAction(reanalyze).triggered.connect(lambda: self.controller.reanalyze_selection())
+        if state.active_roll_id:
+            menu.addAction(tr("Use Average")).triggered.connect(lambda: self.controller.set_selection_average(True))
+            menu.addAction(tr("Use Own Measurement")).triggered.connect(lambda: self.controller.set_selection_average(False))
         if self.controller.thumbnail_refresh_running:
             menu.addAction(tr("Cancel Thumbnail Update")).triggered.connect(lambda: self.controller.cancel_thumbnail_refresh())
         else:
             menu.addAction(
                 tr("Update {value}", value=count_of(n, "thumbnail")) if on_selection else tr("Update Thumbnail")
             ).triggered.connect(lambda: self.controller.request_thumbnail_refresh("selection"))
-        menu.addAction(label_with_shortcut(tr("Reset Roll to Defaults…"), "reset_roll")).triggered.connect(
+        menu.addAction(label_with_shortcut(tr("Reset Frames to Defaults…"), "reset_roll")).triggered.connect(
             lambda: _reset_roll(self, self.controller)
         )
         if on_selection:
@@ -2279,16 +2690,25 @@ class FileBrowser(QWidget):
             if multi:
                 menu.addAction(tr("Stitch Selected Frames")).triggered.connect(lambda: self.controller.request_stitch_selected())
                 self._add_hdr_merge_action(menu, state)
+                if trichrome_merge_indices(state.uploaded_files, state.selected_indices):
+                    menu.addAction(label_with_shortcut(tr("Merge Exposures (Trichrome)"), "triplet_merge")).triggered.connect(
+                        lambda: self.controller.request_trichrome_merge()
+                    )
             self._add_merge_to_tiff_action(menu, state, SCOPE_SELECTION)
         else:
             menu.addSeparator()
-            menu.addAction(tr("Edit RGB Triplet…")).triggered.connect(self._on_edit_triplet)
-            self._add_merge_to_tiff_action(menu, state, SCOPE_FRAME)
             active = state.uploaded_files[state.selected_file_idx] if 0 <= state.selected_file_idx < len(state.uploaded_files) else {}
             if self._can_rescan(active):
                 menu.addAction(label_with_shortcut(tr("Rescan"), "scan_rescan")).triggered.connect(
                     lambda: self.controller.request_rescan(active["path"])
                 )
+            if active and can_edit_triplet(active):
+                menu.addAction(label_with_shortcut(tr("Edit Trichrome…"), "triplet_edit")).triggered.connect(self._on_edit_triplet)
+            if is_plain_triplet(active):
+                menu.addAction(label_with_shortcut(tr("Split Trichrome"), "triplet_split")).triggered.connect(
+                    lambda: self.controller.request_split_triplet()
+                )
+            self._add_merge_to_tiff_action(menu, state, SCOPE_FRAME)
             if active.get("stitch_paths"):
                 menu.addAction(tr("Unstitch")).triggered.connect(lambda: self.controller.request_unstitch())
             if active.get("hdr_paths"):
@@ -2314,6 +2734,10 @@ class FileBrowser(QWidget):
                     )
         if state.active_roll_id:
             self._add_scene_menu(menu, [state.uploaded_files[i] for i in targets], multi)
+        else:
+            no_scenes = menu.addMenu(tr("Scene"))
+            no_scenes.setEnabled(False)
+            no_scenes.menuAction().setToolTip(SCENES_NEED_A_ROLL)
         menu.addSeparator()
         if not on_selection:
             menu.addAction(label_with_shortcut(SHOW_LABEL, "show_in_folder")).triggered.connect(
@@ -2350,8 +2774,19 @@ class FileBrowser(QWidget):
                 scene_menu.addAction(tr("Add to {value}", value=entry["name"])).triggered.connect(
                     lambda _=False, sid=scene_id: self.controller.request_add_to_scene(sid)
                 )
-        if of_frames - {None}:
-            scene_menu.addAction(tr("Remove from Scene")).triggered.connect(lambda: self.controller.request_remove_from_scene())
+        # Detect Scenes' groups waiting for review take the same two actions, after the scenes.
+        found = self.session.state.found_scenes
+        of_found = {(f.get("found_scene") or (0, None))[1] for f in frames}
+        if found and not scene_menu.isEmpty():
+            scene_menu.addSeparator()
+        for k, entry in enumerate(found):
+            if of_found != {k}:
+                scene_menu.addAction(tr("Add to {value}", value=entry["name"])).triggered.connect(
+                    lambda _=False, k=k: self.controller.add_to_found_scene(k)
+                )
+        in_scene, in_found = bool(of_frames - {None}), bool(of_found - {None})
+        if in_scene or in_found:
+            scene_menu.addAction(tr("Remove from Scene")).triggered.connect(lambda: self._remove_from_scene(in_scene, in_found))
         if len(of_frames) == 1 and None not in of_frames:
             (sid,) = of_frames
             scene_menu.addSeparator()
@@ -2359,6 +2794,22 @@ class FileBrowser(QWidget):
             scene_menu.addAction(tr("Rename Scene…")).triggered.connect(lambda: self._on_rename_scene(sid))
             scene_menu.addAction(tr("Delete Scene…")).triggered.connect(lambda: prompt_delete_scene(self, self.controller, sid))
         scene_menu.setEnabled(not scene_menu.isEmpty())
+
+    def _on_found_scene_drop(self, target: int) -> None:
+        # A drag can follow a click before the debounce commits it; the drop moves what the view shows.
+        if self.selection_timer.isActive():
+            self.selection_timer.stop()
+            self._commit_selection()
+        if target < 0:
+            self.controller.remove_from_found_scene()
+        else:
+            self.controller.add_to_found_scene(target)
+
+    def _remove_from_scene(self, in_scene: bool, in_found: bool) -> None:
+        if in_scene:
+            self.controller.request_remove_from_scene()
+        if in_found:
+            self.controller.remove_from_found_scene()
 
     def _on_group_as_scene(self) -> None:
         default = rolls.next_scene_name(self.session.repo, self.session.state.active_roll_id)
@@ -2388,8 +2839,7 @@ class FileBrowser(QWidget):
         nothing. A transparency runs to 10-12, which is what the merge exists for.
 
         Hidden on Color Negative, disabled with a reason on B&W Negative: reversal-processed monochrome
-        (Scala, dr5, Fomapan R) *is* a transparency and does have the range, it is simply
-        not wired yet, and a missing menu entry would leave nobody anything to ask about.
+        (Scala, dr5, Fomapan R) is a Slide with B&W on, and the reason points there.
         """
         from negpy.features.process.models import ProcessMode
 
@@ -2405,7 +2855,7 @@ class FileBrowser(QWidget):
         act = menu.addAction(tr("Merge Exposures (HDR)"))
         if mode == ProcessMode.BW:
             act.setEnabled(False)
-            act.setToolTip(tr("Merging is for transparencies; black-and-white reversal film is not supported yet"))
+            act.setToolTip(tr("Merging is for slides. For B&W reversal film, choose Slide and turn on B&W."))
             return
         act.triggered.connect(lambda: self.controller.request_hdr_merge_selected())
 
@@ -2454,7 +2904,7 @@ class FileBrowser(QWidget):
             act.triggered.connect(lambda _=False, p=path: self.controller.set_hdr_anchor(p))
 
     def _on_edit_triplet(self) -> None:
-        open_triplet_dialog(self, self.session)
+        open_triplet_dialog(self, self.controller)
 
     def _on_remove_from_menu(self) -> None:
         count = len(self.session.state.selected_indices)

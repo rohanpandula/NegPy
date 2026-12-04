@@ -42,6 +42,7 @@ _CHOICE_LABELS = {
     "Original": mark("Original"),
     "Same as Source": mark("Same as Source"),
     "Free": mark("Free"),
+    "Greyscale": mark("Grayscale"),
 }
 
 
@@ -77,7 +78,13 @@ HEADER_HEIGHT = 40
 TOOLBAR_BUTTON_HEIGHT = 28
 TOOLBAR_ICON_SIZE = 16
 # The canvas bar under the picture, the app's main toolbar: larger than a section toolbar.
+# Every box on the bar is this tall: a track, a field, a segmented control, a primary button.
 BAR_BUTTON_HEIGHT = 36
+# A track's edge sits this far outside the buttons it groups, as a segmented chip sits inside its track.
+BAR_TRACK_PAD = THEME.space_xs + 0.5
+BAR_TRACK_BUTTON_HEIGHT = BAR_BUTTON_HEIGHT - int(2 * BAR_TRACK_PAD)
+# The canvas strip and the controls panel's Find row share one height, so their edges line up.
+TOP_ROW_HEIGHT = BAR_BUTTON_HEIGHT + 2 * THEME.space_sm
 BAR_ICON_SIZE = 18
 
 _default_btn_height: int | None = None
@@ -259,6 +266,14 @@ def labeled_toggle(icon_name: str, label: str, checked: bool, tooltip: str) -> Q
     return btn
 
 
+def set_toggle_suggested(btn: QPushButton, icon_name: str, suggested: bool) -> None:
+    """Paints an off toggle's icon `warn_amber` while the panel suggests turning it on; on, it is
+    `text_primary` as usual."""
+    color = THEME.warn_amber if suggested else THEME.text_hint
+    btn.setIcon(qta.icon(icon_name, color=color, color_on=THEME.text_primary, color_disabled=THEME.text_muted))
+    btn.setProperty("suggested", suggested)
+
+
 def box_toggle(label: str, checked: bool = False, tooltip: str = "") -> QCheckBox:
     """A labeled toggle for QMessageBox.setCheckBox, which takes only a QCheckBox; the QSS draws
     it as a toggle (QCheckBox#box_toggle). Everywhere else a toggle is labeled_toggle."""
@@ -286,6 +301,14 @@ def labeled_action(icon_name: str, label: str, tooltip: str, primary: bool = Fal
     return btn
 
 
+def name_labeled_button(btn: QPushButton, text: str, sheet: str, named: bool) -> None:
+    """A labeled button with its text and look, or with its icon alone where the bar has no room."""
+    btn.setText(text if named else "")
+    btn.setStyleSheet(sheet if named else tool_toggle_qss(icon_only=True))
+    # A narrow bar lays out at minimum widths, which would cut a name down to the icon.
+    btn.setMinimumWidth(btn.sizeHint().width())
+
+
 def icon_button(icon_name: str, tooltip: str, width: int | None = ICON_BUTTON_WIDTH) -> QPushButton:
     """Icon-only button, sized to sit flush beside toggles and text buttons.
 
@@ -299,6 +322,7 @@ def icon_button(icon_name: str, tooltip: str, width: int | None = ICON_BUTTON_WI
         btn.setFixedWidth(width)
     btn.setFixedHeight(default_button_height())
     btn.setToolTip(wrap_tooltip(tooltip))
+    btn.plain_tooltip = tooltip
     return btn
 
 
@@ -314,6 +338,14 @@ class Sweep:
 # Each sweep shows what its tool changes or paints.
 # Red to green to blue, for a tool that works on the whole image at once (Pick Better).
 RGB_SWEEP = Sweep((THEME.channel_red_text, THEME.channel_green_text, THEME.channel_blue_text))
+
+
+def channel_markup(parts: Iterable[str]) -> str:
+    """Rich text for an R · G · B readout, each part in its channel's text color."""
+    colors = (THEME.channel_red_text, THEME.channel_green_text, THEME.channel_blue_text)
+    return " · ".join(f'<span style="color:{color}">{part}</span>' for color, part in zip(colors, parts))
+
+
 # The two filters a ring-around varies.
 RING_AROUND_SWEEP = Sweep((THEME.filter_magenta, THEME.filter_yellow))
 # Light to dark on the diagonal: a test strip's density runs across it and its grade down it.
@@ -395,6 +427,30 @@ def header_button(icon: QIcon, tooltip: str) -> QPushButton:
     return btn
 
 
+STEP_ARROW_WIDTH = 14
+
+
+def step_arrow(up: bool, tooltip: str) -> QPushButton:
+    """Half of a slider's step pair: a flat chevron, half a row tall, that repeats while held.
+    It takes no focus, so the value field keeps its own."""
+    btn = QPushButton()
+    btn.setIcon(
+        qta.icon(
+            "fa5s.chevron-up" if up else "fa5s.chevron-down",
+            color=THEME.text_hint,
+            color_active=THEME.text_primary,
+            color_disabled=THEME.text_muted,
+        )
+    )
+    btn.setFixedSize(STEP_ARROW_WIDTH, HEADER_BUTTON_SIZE // 2 - 2)
+    btn.setIconSize(QSize(8, 8))
+    btn.setObjectName("collapsible_reset_btn")
+    btn.setAutoRepeat(True)
+    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    btn.setToolTip(wrap_tooltip(tooltip))
+    return btn
+
+
 def wrap_tooltip(text: str, footer: str = "") -> str:
     """Plain-text tooltips never word-wrap in Qt; rich text does. Wrap in <qt> so
     long tooltips break into lines instead of spanning the screen. Text that
@@ -411,13 +467,45 @@ def wrap_tooltip(text: str, footer: str = "") -> str:
     return text
 
 
+# A warning or an error leads with an icon, so it never rests on its hue alone.
+_HINT_ICONS = {"warning": ("mdi6.alert-outline", "warn_amber"), "error": ("mdi6.alert-circle-outline", "error_text")}
+
+
+class _HintLabel(QLabel):
+    """hint_label's label: a warning or an error paints its icon in a left margin it keeps for it."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self._icon: QIcon | None = None
+
+    def sync_icon(self) -> None:
+        self.ensurePolished()
+        spec = _HINT_ICONS.get(self.property("hint"))
+        self._icon = qta.icon(spec[0], color=getattr(THEME, spec[1]), color_disabled=THEME.text_muted) if spec else None
+        self.setContentsMargins(self.fontMetrics().ascent() + THEME.space_sm if spec else 0, 0, 0, 0)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._icon is None or not self.text():
+            return
+        fm, size = self.fontMetrics(), self.fontMetrics().ascent()
+        flags = int(self.alignment().value) | (int(Qt.TextFlag.TextWordWrap.value) if self.wordWrap() else 0)
+        block = fm.boundingRect(self.contentsRect(), flags, self.text())
+        rect = QRect(block.left() - THEME.space_sm - size, block.top() + (fm.height() - size) // 2, size, size)
+        mode = QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
+        p = QPainter(self)
+        self._icon.paint(p, rect, Qt.AlignmentFlag.AlignCenter, mode)
+
+
 def hint_label(text: str = "", kind: str = "muted") -> QLabel:
     """Small informational label under a control. kind: "muted" | "warning" | "success" |
     "error" — styled by the QLabel[hint=...] rules in modern_dark.qss. Change
     kind at runtime with set_hint_kind (a plain setProperty won't repolish)."""
-    lbl = QLabel(text)
+    lbl = _HintLabel(text)
     lbl.setWordWrap(True)
     lbl.setProperty("hint", kind)
+    lbl.sync_icon()
     return lbl
 
 
@@ -426,6 +514,8 @@ def set_hint_kind(lbl: QLabel, kind: str) -> None:
     style = lbl.style()
     style.unpolish(lbl)
     style.polish(lbl)
+    if isinstance(lbl, _HintLabel):
+        lbl.sync_icon()
 
 
 def caption_label(text: str) -> QLabel:
@@ -437,25 +527,15 @@ def caption_label(text: str) -> QLabel:
     return lbl
 
 
-def toast_qss(kind: str = "info") -> str:
-    """Canvas toast and loading chip: title type on a solid dark plate that reads over any canvas.
-    kind: "info" | "warning" | "error" picks the text colour, the same three as hint_label."""
-    color = {"warning": THEME.warn_amber, "error": THEME.channel_red}.get(kind, THEME.text_primary)
-    return (
-        f"color: {color}; font-size: {THEME.font_size_title}px; font-weight: {THEME.weight_semibold}; "
-        f"background-color: {THEME.surface_toast}; border: 1px solid {THEME.border_toast}; "
-        f"border-radius: {THEME.radius_lg}px; padding: 7px 18px;"
-    )
-
-
 def pane_header_qss() -> str:
     """Bold mini-header for dialog panes (preset list / gear library columns)."""
     return f"color: {THEME.text_hint}; font-size: {THEME.font_size_small}px; font-weight: bold; letter-spacing: 1px;"
 
 
 def dialog_pane_qss() -> str:
-    """Left column pane in two-pane dialogs: panel fill + right divider."""
-    return f"background: {THEME.bg_panel}; border-right: 1px solid {THEME.border_primary};"
+    """Left column pane in two-pane dialogs: panel fill + right divider. Scoped to the pane, so the
+    pane takes the objectName "dialog_pane" and its controls keep their own look."""
+    return f"QWidget#dialog_pane {{background: {THEME.bg_panel}; border-right: 1px solid {THEME.border_primary};}}"
 
 
 def labeled_toggle_qss() -> str:
@@ -464,7 +544,7 @@ def labeled_toggle_qss() -> str:
 
 
 class EditedDot(QLabel):
-    """Red dot marking an edited (non-default) control. Standalone for layouts;
+    """Dot marking an edited (non-default) control. Standalone for layouts;
     pass overlay_on to pin it to a widget's top-right corner instead."""
 
     def __init__(self, overlay_on: QWidget | None = None, margin: int = 4, color: str = THEME.mark_edited) -> None:
@@ -593,13 +673,29 @@ def header_row(header: QLabel, *buttons: QWidget) -> QHBoxLayout:
     return row
 
 
+def header_actions(header: QLabel, *buttons: QPushButton) -> QHBoxLayout:
+    """header_row for labeled actions (labeled_action, labeled_toggle): a pair shares the row's
+    right half and a lone action takes a quarter, in line with a pair above it."""
+    row = header_row(header)
+    row.setStretch(0, 2 * max(len(buttons), 2) - len(buttons))
+    # Never narrower than the longest label: a _LabeledButton below its size hint drops its text.
+    widest = max(btn.sizeHint().width() for btn in buttons)
+    for btn in buttons:
+        # Ignored: the stretch alone sets the width, so every action in a card lines up.
+        btn.setSizePolicy(QSizePolicy.Policy.Ignored, btn.sizePolicy().verticalPolicy())
+        btn.setMinimumWidth(widest)
+        row.addWidget(btn, 1)
+    return row
+
+
 def section_subheader(text: str) -> QLabel:
-    """Small all-caps label for section grouping in sidebars; wraps in a panel too narrow for it."""
+    """All-caps label for section grouping in sidebars; wraps in a panel too narrow for it.
+    FoldButton draws a folding sub-header in the same size and color."""
     lbl = QLabel(tr(text).upper())
     lbl.setWordWrap(True)
     lbl.setStyleSheet(
-        f"font-size: {THEME.font_size_small}px; "
-        f"color: {THEME.text_hint}; "
+        f"font-size: {THEME.font_size_base}px; "
+        f"color: {THEME.text_secondary}; "
         f"font-weight: {THEME.weight_semibold}; "
         f"margin-top: {THEME.space_xl}px;"
     )
@@ -648,11 +744,10 @@ def slider_label_qss(color: str) -> str:
     return f"font-size: {THEME.font_size_base}px; color: {color};"
 
 
-def slider_value_qss() -> str:
+def slider_value_qss(color: str = THEME.text_primary) -> str:
     return (
-        f"QDoubleSpinBox {{font-size: {THEME.font_size_base}px; color: {THEME.text_primary}; background: transparent;"
+        f"QDoubleSpinBox {{font-size: {THEME.font_size_base}px; color: {color}; background: transparent;"
         " border: none; border-bottom: 1px solid transparent; padding: 0px;}"
-        f"QDoubleSpinBox:hover {{border-bottom: 1px solid {THEME.border_hover};}}"
         f"QDoubleSpinBox:focus {{border-bottom: 1px solid {THEME.border_focus};}}"
         f"QDoubleSpinBox:disabled {{color: {THEME.text_muted};}}"
     )

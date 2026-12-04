@@ -22,7 +22,7 @@ from negpy.desktop.view.styles import templates
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.dialog_geometry import remember_dialog_geometry
 from negpy.desktop.view.widgets.sliders import CompactSlider
-from negpy.infrastructure.capture.lento_dock import MAX_MOVE_SPEED
+from negpy.infrastructure.capture.lento_transport import MAX_MOVE_SPEED
 from negpy.kernel.system.i18n import mark, tr
 
 _STATS_FIELDS = (

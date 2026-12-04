@@ -24,7 +24,9 @@ from negpy.desktop.view.shortcut_registry import tooltip_with_shortcut
 from negpy.desktop.view.sidebar.base import BaseSidebar
 from negpy.desktop.view.styles.templates import (
     ICON_BUTTON_WIDTH,
+    FIELD_LABEL_WIDTH,
     field_label,
+    field_row,
     hint_label,
     section_subheader,
     set_hint_kind,
@@ -39,8 +41,7 @@ from negpy.desktop.view.widgets.step_combo import StepCombo
 from negpy.services.assets.rolls import ROLL_DEFAULT_FIELDS
 from negpy.desktop.view.widgets.sub_tabs import SubTabs, tab_page
 from negpy.desktop.view.widgets.tab_header import TabHeader
-from negpy.desktop.view.widgets.granular_settings_dialog import open_apply_dialog, open_sequential_frame_dialog
-from negpy.desktop.settings_catalog import rows_for_fields
+from negpy.desktop.view.widgets.granular_settings_dialog import open_sequential_frame_dialog
 from negpy.desktop.view.widgets.description_fields_dialog import DescriptionFieldsDialog
 from negpy.desktop.view.widgets.gear_catalog_dialog import resolve_other_gear_pick
 from negpy.desktop.view.widgets.location_picker_dialog import LocationPickerDialog
@@ -129,20 +130,17 @@ class MetadataSidebar(BaseSidebar):
         gear_body, gear = self._card_body()
         gear.addWidget(hint_label(tr("Searches the gear that you declared as your own. Pick Other… for the full catalog.")))
 
-        gear.addWidget(field_label(tr("Camera")))
         self.camera_combo = SearchableGearCombo(placeholder=tr("Search cameras…"))
         self.camera_combo.setToolTip(tr("Click and type to search for the original film camera body."))
-        gear.addWidget(self.camera_combo)
+        gear.addLayout(field_row(tr("Camera"), self.camera_combo))
 
-        gear.addWidget(field_label(tr("Lens")))
         self.lens_combo = SearchableGearCombo(placeholder=tr("Search lenses…"))
         self.lens_combo.setToolTip(tr("Click and type to search for the lens used on the film camera."))
-        gear.addWidget(self.lens_combo)
+        gear.addLayout(field_row(tr("Lens"), self.lens_combo))
 
-        gear.addWidget(field_label(tr("Film stock")))
         self.film_stock_combo = SearchableGearCombo(placeholder=tr("Search film stocks…"))
         self.film_stock_combo.setToolTip(tr("Click and type to search for the film stock of the original capture."))
-        gear.addWidget(self.film_stock_combo)
+        gear.addLayout(field_row(tr("Film stock"), self.film_stock_combo))
 
         gear_actions_row = QHBoxLayout()
         gear_actions_row.setSpacing(THEME.space_sm)
@@ -158,16 +156,15 @@ class MetadataSidebar(BaseSidebar):
         self.gear_section = self._card(tr("Analog Gear"), "gear", gear_body, "fa5s.camera-retro")
 
         cap_body, cap = self._card_body()
-        cap.addWidget(field_label(tr("Date")))
         self.capture_date_edit = QLineEdit()
-        self.capture_date_edit.setPlaceholderText(CAPTURE_DATE_HINT)
+        self.capture_date_edit.setPlaceholderText(tr(CAPTURE_DATE_HINT))
         self.capture_date_edit.setText(conf.capture_date)
         self.capture_date_edit.setToolTip(tr("When the picture was taken: a year, a month, a date, or a date and time."))
-        cap.addWidget(self.capture_date_edit)
+        cap.addLayout(field_row(tr("Date"), self.capture_date_edit))
 
-        cap.addWidget(field_label(tr("Place")))
         place_row = QHBoxLayout()
         place_row.setSpacing(THEME.space_sm)
+        place_row.addWidget(field_label(tr("Place"), FIELD_LABEL_WIDTH))
         self.place_edit = QLineEdit()
         self.place_edit.setPlaceholderText(tr("Pick on a map, or paste coordinates"))
         self.place_edit.setToolTip(tr("Where the picture was taken: paste coordinates or a map link, or pick a place on the map."))
@@ -180,17 +177,15 @@ class MetadataSidebar(BaseSidebar):
         self.capture_section = self._card(tr("Capture"), "capture", cap_body, "fa5s.clock")
 
         proc_body, proc = self._card_body()
-        proc.addWidget(field_label(tr("Saved process")))
         self.process_combo = SearchableGearCombo(placeholder=tr("Search processes…"))
         self.process_combo.setToolTip(tr("A saved development recipe, which fills Developer and Push / Pull."))
-        proc.addWidget(self.process_combo)
+        proc.addLayout(field_row(tr("Saved process"), self.process_combo))
 
-        proc.addWidget(field_label(tr("Film format")))
         self.format_combo = StepCombo()
         self.format_combo.setToolTip(wrap_tooltip(tr("Film format written to the frame's metadata")))
         add_choice_items(self.format_combo, FORMAT_OPTIONS)
         self.format_combo.setCurrentIndex(max(0, self.format_combo.findData(format_label(conf.format))))
-        proc.addWidget(self.format_combo)
+        proc.addLayout(field_row(tr("Film format"), self.format_combo))
 
         self.format_other_edit = QLineEdit()
         self.format_other_edit.setPlaceholderText(tr("e.g. 6×7"))
@@ -199,113 +194,78 @@ class MetadataSidebar(BaseSidebar):
         self.format_other_edit.setVisible(conf.format == "Other")
         proc.addWidget(self.format_other_edit)
 
-        dev_name_row = QHBoxLayout()
-        dev_name_row.setSpacing(THEME.space_sm)
-        developer_col = QVBoxLayout()
-        developer_col.setSpacing(THEME.space_md)
-        developer_col.addWidget(field_label(tr("Developer")))
         self.developer_edit = QLineEdit()
         self.developer_edit.setPlaceholderText(tr("e.g. D-76"))
         self.developer_edit.setText(conf.developer)
         self.developer_edit.setToolTip(tr("The developer that the film was processed in."))
-        developer_col.addWidget(self.developer_edit)
-        dilution_col = QVBoxLayout()
-        dilution_col.setSpacing(THEME.space_md)
-        dilution_col.addWidget(field_label(tr("Dilution")))
+        proc.addLayout(field_row(tr("Developer"), self.developer_edit))
         self.dilution_edit = QLineEdit()
         self.dilution_edit.setPlaceholderText(tr("e.g. 1+50"))
         self.dilution_edit.setText(conf.process_dilution)
         self.dilution_edit.setToolTip(tr("Working strength, for example 1+1, 1+50 or stock."))
-        dilution_col.addWidget(self.dilution_edit)
-        dev_name_row.addLayout(developer_col, 2)
-        dev_name_row.addLayout(dilution_col, 1)
-        proc.addLayout(dev_name_row)
+        proc.addLayout(field_row(tr("Dilution"), self.dilution_edit))
 
-        proc.addWidget(field_label(tr("Push / Pull")))
         self.push_pull_combo = StepCombo()
         add_choice_items(self.push_pull_combo, PUSH_PULL_OPTIONS)
         idx = PUSH_PULL_VALUES.index(conf.push_pull) if conf.push_pull in PUSH_PULL_VALUES else 3
         self.push_pull_combo.setCurrentIndex(idx)
         self.push_pull_combo.setToolTip(tr("How many stops the film was pushed or pulled in development."))
-        proc.addWidget(self.push_pull_combo)
+        proc.addLayout(field_row(tr("Push / Pull"), self.push_pull_combo))
 
-        dev_row = QHBoxLayout()
-        dev_row.setSpacing(THEME.space_sm)
-        time_col = QVBoxLayout()
-        time_col.setSpacing(THEME.space_md)
-        time_col.addWidget(field_label(tr("Time")))
         self.dev_time_edit = QLineEdit()
-        self.dev_time_edit.setPlaceholderText(DEV_TIME_HINT)
+        self.dev_time_edit.setPlaceholderText(tr(DEV_TIME_HINT))
         self.dev_time_edit.setText(format_dev_time(conf.process_time_seconds))
         self.dev_time_edit.setToolTip(tr("Development time, as mm:ss or plain minutes."))
-        time_col.addWidget(self.dev_time_edit)
-        temp_col = QVBoxLayout()
-        temp_col.setSpacing(THEME.space_md)
-        temp_col.addWidget(field_label(tr("Temperature (°C)")))
+        proc.addLayout(field_row(tr("Time"), self.dev_time_edit))
         self.dev_temp_edit = QLineEdit()
         self.dev_temp_edit.setPlaceholderText(tr("e.g. 20"))
         self.dev_temp_edit.setText(format_temperature(conf.process_temperature_c))
         self.dev_temp_edit.setToolTip(tr("The developer temperature, in degrees Celsius."))
-        temp_col.addWidget(self.dev_temp_edit)
-        dev_row.addLayout(time_col, 1)
-        dev_row.addLayout(temp_col, 1)
-        proc.addLayout(dev_row)
+        proc.addLayout(field_row(tr("Temperature (°C)"), self.dev_temp_edit))
 
         self.process_clear_btn = self._labeled_action("", tr("Clear"), tr("Empty the saved process and everything it fills; Format stays"))
         proc.addWidget(self.process_clear_btn)
         self.process_section = self._card(tr("Process"), "process", proc_body, "fa5s.flask")
 
         scan_body, scan = self._card_body()
-        scan.addWidget(field_label(tr("Saved setup")))
         self.scan_setup_combo = SearchableGearCombo(placeholder=tr("Search scan setups…"))
         self.scan_setup_combo.setToolTip(tr("A saved digitizing setup, which fills Scanning."))
-        scan.addWidget(self.scan_setup_combo)
+        scan.addLayout(field_row(tr("Saved setup"), self.scan_setup_combo))
 
-        scan.addWidget(field_label(tr("Scanning")))
         self.scanning_edit = QLineEdit()
         self.scanning_edit.setPlaceholderText(tr("e.g. DSLR copy-stand scan"))
         self.scanning_edit.setText(conf.scanning)
         self.scanning_edit.setToolTip(tr("A note on how the film was digitized."))
-        scan.addWidget(self.scanning_edit)
+        scan.addLayout(field_row(tr("Scanning"), self.scanning_edit))
 
-        roll_row = QHBoxLayout()
-        roll_row.setSpacing(THEME.space_sm)
-        roll_col = QVBoxLayout()
-        roll_col.setSpacing(THEME.space_md)
-        roll_col.addWidget(field_label(tr("Roll")))
         self.capture_roll_edit = QLineEdit()
         self.capture_roll_edit.setPlaceholderText(tr("e.g. Roll001"))
         self.capture_roll_edit.setText(conf.capture_roll)
         self.capture_roll_edit.setToolTip(tr("The scan capture roll name, used in export filename templates as {{ roll }}."))
-        roll_col.addWidget(self.capture_roll_edit)
-        # The Frame column holds a third row (the Sequence… button) and is taller, so a
-        # trailing stretch keeps Roll's label and field at the top, aligned with Frame.
-        roll_col.addStretch()
-        frame_col = QVBoxLayout()
-        frame_col.setSpacing(THEME.space_md)
-        frame_col.addWidget(field_label(tr("Frame")))
+        scan.addLayout(field_row(tr("Roll"), self.capture_roll_edit))
         self.capture_frame_edit = QLineEdit()
         self.capture_frame_edit.setPlaceholderText(tr("e.g. 12"))
         if conf.capture_frame is not None:
             self.capture_frame_edit.setText(str(conf.capture_frame))
         self.capture_frame_edit.setToolTip(tr("The scan capture frame number, used in export filename templates as {{ frame }}."))
-        frame_col.addWidget(self.capture_frame_edit)
         self.frame_sequence_btn = self._labeled_action("", tr("Sequence…"), _SEQUENCE_TOOLTIP)
-        frame_col.addWidget(self.frame_sequence_btn)
-        roll_row.addLayout(roll_col, 2)
-        roll_row.addLayout(frame_col, 1)
-        scan.addLayout(roll_row)
+        scan.addLayout(field_row(tr("Frame"), self.capture_frame_edit, self.frame_sequence_btn))
 
         self.scan_clear_btn = self._labeled_action("", tr("Clear"), tr("Empty the saved setup and the scanning note; Roll and Frame stay"))
         scan.addWidget(self.scan_clear_btn)
         self.scanning_section = self._card(tr("Scanning"), "scanning", scan_body, "mdi6.scanner")
 
         exp_body, exp = self._card_body()
-        exp.addWidget(hint_label(tr("The exposure of the original shot, if you know it. Click the lock to edit.")))
+        exp.addWidget(
+            hint_label(
+                tr(
+                    "The exposure of the original shot, if you know it. Click the lock to type free text such as 1/125s f/2.8 ISO 400 -1/3ev."
+                )
+            )
+        )
 
-        self.exposure_label = field_label(tr("Exposure"))
-        exp.addWidget(self.exposure_label)
-        self.exposure_edit = self._make_exif_field("exposure", exp)
+        self.exposure_label = field_label(tr("Exposure"), FIELD_LABEL_WIDTH)
+        self.exposure_edit = self._make_exif_field("exposure", exp, self.exposure_label)
         self.exposure_section = self._card(tr("Exposure"), "exposure", exp_body, "fa5s.stopwatch")
 
         self._gear_combo_category = {
@@ -366,7 +326,7 @@ class MetadataSidebar(BaseSidebar):
         pages = []
         for key, title in (("shot", tr("Shot")), ("process", tr("Process"))):
             sections = self._tab_sections[key]
-            header = TabHeader(title)
+            header = TabHeader(title, linked=True)
             header.bind(sections)
             card_keys = [k for k, section in self._scope_sections() if section in sections]
             header.apply_requested.connect(lambda keys=card_keys: self._apply_cards(keys))
@@ -451,9 +411,8 @@ class MetadataSidebar(BaseSidebar):
         )
 
     def _apply_cards(self, card_keys) -> None:
-        """A tab's metadata cards in one picker, the tab-wide twin of a card's Roll button."""
-        fields = tuple(f for key in card_keys for f in ROLL_DEFAULT_FIELDS[key][1])
-        open_apply_dialog(self, self.controller.session, rows=rows_for_fields(fields))
+        """Gives the roll every card on the tab this frame changed: the tab-wide twin of a card's Roll button."""
+        self.controller.set_card_scope(tuple(card_keys), "roll")
 
     def _on_scope_selected(self, card_key: str, scope: str) -> None:
         self.controller.set_card_scope(card_key, scope)
@@ -464,6 +423,7 @@ class MetadataSidebar(BaseSidebar):
         still following it -- the same scoped reset every Roll-tab card has."""
         _section, fields = ROLL_DEFAULT_FIELDS[card_key]
         default = MetadataConfig()
+        before = self.state.config
         self.update_config_section(
             "metadata",
             persist=True,
@@ -471,7 +431,7 @@ class MetadataSidebar(BaseSidebar):
             readback_metrics=False,
             **{f: getattr(default, f) for f in fields},
         )
-        self.controller.sync_metadata_card_locks()
+        self.controller.sync_metadata_card_locks(before)
         self.sync_ui()
 
     def _sync_scope_buttons(self) -> None:
@@ -510,8 +470,8 @@ class MetadataSidebar(BaseSidebar):
         for btn, key in zip(self.tabs.buttons, self.tabs.keys):
             btn.set_marked(any(section.modified_count for section in self._tab_sections.get(key, ())))
         if overridden:
-            set_hint_kind(self.metadata_scope_hint, "warning")
-            self.metadata_scope_hint.setText(tr("This frame overrides: {value}", value=", ".join(overridden)))
+            set_hint_kind(self.metadata_scope_hint, "muted")
+            self.metadata_scope_hint.setText(tr("Keeps its own value on: {value}", value=", ".join(overridden)))
         else:
             self.metadata_scope_hint.setText("")
         self.metadata_scope_hint.setVisible(bool(overridden))
@@ -533,9 +493,10 @@ class MetadataSidebar(BaseSidebar):
             default_expanded=True,
         )
 
-    def _make_exif_field(self, key: str, layout: QVBoxLayout) -> QLineEdit:
+    def _make_exif_field(self, key: str, layout: QVBoxLayout, label: QLabel) -> QLineEdit:
         row = QHBoxLayout()
         row.setSpacing(THEME.space_sm)
+        row.addWidget(label)
 
         edit = QLineEdit()
         edit.setReadOnly(True)
@@ -582,6 +543,9 @@ class MetadataSidebar(BaseSidebar):
         if not locked:
             edit.setFocus()
         else:
+            # The typed text is flushed to the config before the display reads it back, so a
+            # re-lock that lands before the debounce fires does not lose it.
+            self._flush_exposure_override()
             self._update_exif_display()
         self._mark_dirty()
 
@@ -713,15 +677,18 @@ class MetadataSidebar(BaseSidebar):
         previous = self._gear_selected_id(combo, self.state.config.metadata)
         category = self._gear_combo_category[id(combo)]
         library = self._gear_library
-        new_item = resolve_other_gear_pick(self, category, library, repo=self.controller.session.repo)
-        if new_item is None:
+        picked = resolve_other_gear_pick(self, category, library, repo=self.controller.session.repo)
+        if picked is None:
             combo.set_selected_id(previous)
             return
+        new_item, blank = picked
         setattr(library, category, [*getattr(library, category), new_item])
         GearProfiles.save_library(library)
         self.gear_library_saved.emit()
         self._refresh_gear_combos(force=True)
         combo.set_selected_id(new_item.id)
+        if blank:
+            QTimer.singleShot(0, lambda: self._edit_gear_item(category, new_item.id))
 
     def _on_dev_time_changed(self, text: str) -> None:
         self._flag_invalid(self.dev_time_edit, bool(text.strip()) and parse_dev_time(text) is None)
@@ -850,6 +817,7 @@ class MetadataSidebar(BaseSidebar):
         self._apply_metadata_config(new_meta, refresh_combos=False)
 
     def _apply_metadata_config(self, new_meta, *, refresh_combos: bool = True) -> None:
+        before = self.state.config
         self.update_config_section(
             "metadata",
             persist=True,
@@ -857,7 +825,7 @@ class MetadataSidebar(BaseSidebar):
             readback_metrics=False,
             **asdict(new_meta),
         )
-        self.controller.sync_metadata_card_locks()
+        self.controller.sync_metadata_card_locks(before)
         if refresh_combos:
             self._refresh_gear_combos(force=True)
         self.sync_ui()
@@ -918,6 +886,7 @@ class MetadataSidebar(BaseSidebar):
         )
 
     def _apply_location(self, lat, lon, city: str, state: str, country: str) -> None:
+        before = self.state.config
         self.update_config_section(
             "metadata",
             persist=True,
@@ -929,6 +898,8 @@ class MetadataSidebar(BaseSidebar):
             location_state=state,
             location_country=country,
         )
+        self.controller.sync_metadata_card_locks(before)
+        self._sync_scope_buttons()
         self._set_place_text_quiet()
         self._schedule_preview()
 
@@ -988,9 +959,10 @@ class MetadataSidebar(BaseSidebar):
         fmt = format_value(self.format_combo.currentData())
         pp_idx = self.push_pull_combo.currentIndex()
 
-        exposure_override = ""
         if not self._exif_locked.get("exposure", True):
             exposure_override = self.exposure_edit.text().strip()
+        else:
+            exposure_override = self.state.config.metadata.exposure_override
 
         frame_text = self.capture_frame_edit.text().strip()
         capture_frame = None
@@ -1004,6 +976,7 @@ class MetadataSidebar(BaseSidebar):
         parsed_date = parse_capture_date(date_text)
         capture_date = parsed_date.xmp_text() if parsed_date else ("" if not date_text else self.state.config.metadata.capture_date)
 
+        before = self.state.config
         self.update_config_section(
             "metadata",
             persist=True,
@@ -1027,6 +1000,8 @@ class MetadataSidebar(BaseSidebar):
             capture_frame=capture_frame,
             exposure_override=exposure_override,
         )
+        self.controller.sync_metadata_card_locks(before)
+        self._sync_scope_buttons()
 
     def sync_ui(self) -> None:
         # Before the dirty guard: a card's scope can change while an edit is uncommitted.
@@ -1094,6 +1069,21 @@ class MetadataSidebar(BaseSidebar):
             btn.setChecked(False)
             btn.blockSignals(False)
             self._update_lock_icon(btn, locked=True)
+
+    def _flush_exposure_override(self) -> None:
+        """Persist the field's current text as the exposure override on re-lock."""
+        text = self.exposure_edit.text().strip()
+        if text != self.state.config.metadata.exposure_override:
+            before = self.state.config
+            self.update_config_section(
+                "metadata",
+                persist=True,
+                render=False,
+                readback_metrics=False,
+                exposure_override=text,
+            )
+            self.controller.sync_metadata_card_locks(before)
+            self._sync_scope_buttons()
 
     def _update_exif_display(self) -> None:
         conf = self.state.config.metadata
@@ -1184,8 +1174,15 @@ class MetadataSidebar(BaseSidebar):
             self._gear_pages[key].insertWidget(0, panel.sections[section_key])
         panel.library_changed.connect(self._on_library_changed)
         panel.presets.apply_requested.connect(self._apply_preset)
+        panel.edit_requested.connect(self._edit_gear_item)
         self.gear_library_saved.connect(panel.reload_library)
         panel.presets.set_apply_allowed(not self.state.config.metadata.protect_original_metadata)
+
+    def _edit_gear_item(self, category: str, item_id: str) -> None:
+        if self._gear_panel is None:
+            return
+        self.tabs.show_tab("gear")
+        self._gear_panel.items.edit_item(category, item_id)
 
     def block_signals(self, blocked: bool) -> None:
         gear = tuple(self._gear_panel.sections.values()) if self._gear_panel is not None else ()

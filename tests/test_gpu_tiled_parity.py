@@ -11,6 +11,7 @@ import numpy as np
 
 from negpy.domain.models import WorkspaceConfig
 from negpy.features.local.models import LocalAdjustmentsConfig, LocalMask, MaskKey, MaskShape
+from negpy.features.process.fade import fade_white_space
 from negpy.features.process.models import ProcessMode
 from negpy.infrastructure.gpu.device import GPUDevice
 from negpy.services.rendering.gpu_engine import GPUEngine
@@ -83,9 +84,12 @@ class TestGpuTiledParity(unittest.TestCase):
         self._assert_parity(settings, "Tiled export dropped Tilt/Swing")
 
     def test_tiled_applies_contrast_mask(self):
+        # A hard grade carries the gentle ramp's tails far enough past mid-gray for the mask to act.
         base = _base()
-        settings = replace(base, exposure=replace(base.exposure, contrast_mask=0.4))
-        self._assert_changes_export(settings, "Contrast Mask did nothing to the tiled export")
+        hard = replace(base, exposure=replace(base.exposure, grade=40.0))
+        settings = replace(hard, exposure=replace(hard.exposure, contrast_mask_strength=1.0))
+        diff = float(np.abs(self._tiled(settings) - self._tiled(hard)).mean())
+        self.assertGreater(diff, 0.01, "Contrast Mask did nothing to the tiled export")
         self._assert_parity(settings, "Tiled export dropped the Contrast Mask")
 
     def test_tiled_applies_sabattier(self):
@@ -137,7 +141,7 @@ class TestGpuTiledParity(unittest.TestCase):
         settings = replace(
             base,
             geometry=replace(base.geometry, rotation=1, flip_horizontal=True, fine_rotation=1.5, converge_v=6.0, converge_h=-4.0),
-            exposure=replace(base.exposure, contrast_mask=0.35, grade=140.0, wb_cyan=0.1, shadow_density=0.2),
+            exposure=replace(base.exposure, contrast_mask_strength=0.7, grade=140.0, wb_cyan=0.1, shadow_density=0.2),
             local=LocalAdjustmentsConfig(
                 masks=(LocalMask(vertices=((0.3, 0.3), (0.7, 0.7)), stops=1.0, grade=15.0, shape=MaskShape.GRADIENT),),
             ),
@@ -241,6 +245,15 @@ class TestGpuTiledTransferParity(unittest.TestCase):
 
     def test_tiled_positive_meters_like_the_preview(self):
         self._assert_parity(self._slide(positive_source=True), "Tiled export metered a Positive frame differently")
+
+    def test_tiled_export_measures_a_stale_fade_white_like_the_preview(self):
+        """No desktop state reaches an export, so the reference pass measures the white for every tile."""
+        stale = self._slide(linear_raw=True, fade_ratio_g=0.8, fade_ratio_b=0.6, fade_white_anchor=True, fade_white_space="old")
+        self._assert_parity(stale, "Tiled export read a stale fade white differently")
+        unmeasured = replace(stale, process=replace(stale.process, fade_white_space=fade_white_space(_CAM_XYZ, _CAM_WB)))
+        tiled, _ = self.engine._process_tiled(self.img, stale, scale_factor=1.0, cam_xyz=_CAM_XYZ, camera_wb=_CAM_WB)
+        plain, _ = self.engine._process_tiled(self.img, unmeasured, scale_factor=1.0, cam_xyz=_CAM_XYZ, camera_wb=_CAM_WB)
+        self.assertGreater(float(np.abs(tiled - plain).mean()), 0.005)
 
 
 if __name__ == "__main__":

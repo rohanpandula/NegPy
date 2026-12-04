@@ -1,6 +1,6 @@
 """The Dock row tells a strip resting in the slot apart from a loaded one."""
 
-from negpy.infrastructure.capture.lento_dock import film_waiting_at_entrance
+from negpy.infrastructure.capture.lento_transport import film_waiting_at_entrance
 
 
 def test_a_strip_pushed_in_before_insert_reads_as_waiting() -> None:

@@ -1,3 +1,4 @@
+from negpy.kernel.system.i18n import tr
 import threading
 from dataclasses import dataclass
 from typing import Callable, Protocol
@@ -30,10 +31,10 @@ class StripReturned(RuntimeError):
     def __init__(self, *, loaded: bool) -> None:
         self.loaded = loaded
         if loaded:
-            first, then = "The scanner sat idle long enough to return the strip.", "Preview the strip again."
+            first, then = tr("The scanner sat idle long enough to return the strip."), tr("Preview the strip again.")
         else:
-            first, then = "The scanner returned the strip while it sat idle.", "Insert it again, then preview it."
-        super().__init__(f"{first} Its frame selection, crops and per-frame offsets were cleared. {then}")
+            first, then = tr("The scanner returned the strip while it sat idle."), tr("Insert it again, then preview it.")
+        super().__init__(f"{first} {tr('Its frame selection, crops and per-frame offsets were cleared.')} {then}")
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,9 @@ class ScannerCapabilities:
     supported_depths: tuple[int, ...]
     sources: tuple[ScanMode, ...]
     max_area_mm: tuple[float, float]  # (width, height)
+    #: The device scans only at `supported_dpi`; without it the list is a ladder over a range
+    #: and a typed value in between is valid.
+    dpi_fixed: bool = False
     auto_exposure: bool = False
     autofocus: bool = False
     #: Low-DPI full-window preview then interactive crop (Plustek SE).
@@ -52,10 +56,16 @@ class ScannerCapabilities:
     prescan_mirror_x: bool = False
     prescan_default_crop: tuple[float, float, float, float] | None = None
     multi_exposure: bool = False
+    #: Multi-exposure can also run with a fixed long exposure (MultiExposureMode.FIXED);
+    #: only meaningful when `multi_exposure` is set, and limited to `multi_exposure_dpi`.
+    multi_exposure_fixed: bool = False
     #: Highest n_passes the device accepts; 1 means Multi-Pass (same-exposure repeat stacking)
     #: is unavailable. Independent of `multi_exposure` — repeating a single exposure needs no
     #: long-exposure capability, so this is not gated on the same condition.
     max_n_passes: int = 1
+    #: Resolutions where `multi_exposure` and `max_n_passes` apply; empty means every `supported_dpi`.
+    multi_exposure_dpi: tuple[int, ...] = ()
+    multi_pass_dpi: tuple[int, ...] = ()
     adapter_frame_capacity: int | None = None  # transport capacity bound, not an exposure count
     adapter_frame_control: bool = False
     can_eject: bool = False
@@ -78,6 +88,17 @@ class ScannerCapabilities:
     superfine: bool = False  # one line per pass, slower, owes the host no registration
     #: One metered exposure can be reused for every later scan (`ScanParams.exposures`).
     exposure_lock: bool = False
+    #: The metered exposure can be scaled per channel before the pass (`ScanParams.analog_gain_ev`).
+    analog_gain: bool = False
+
+    def multi_exposure_at(self, dpi: int) -> bool:
+        return self.multi_exposure and (not self.multi_exposure_dpi or int(dpi) in self.multi_exposure_dpi)
+
+    def fixed_multi_exposure_at(self, dpi: int) -> bool:
+        return self.multi_exposure_fixed and self.multi_exposure_at(dpi)
+
+    def multi_pass_at(self, dpi: int) -> bool:
+        return self.max_n_passes > 1 and (not self.multi_pass_dpi or int(dpi) in self.multi_pass_dpi)
 
 
 @dataclass(frozen=True)

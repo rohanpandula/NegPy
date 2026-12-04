@@ -1,3 +1,4 @@
+from negpy.kernel.system.i18n import mark
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -12,7 +13,9 @@ class MultiExposureMode(StrEnum):
     """Whether a short+long colour pass pair is merged for extended dynamic range.
 
     OFF: one exposure, the fast path. ADAPTIVE: short+long merged, long exposure picked per
-    frame from image content — pyopticfilm's only multi-exposure behavior.
+    frame from image content. FIXED: short+long merged, the long pass at the model's one fixed
+    exposure on every frame, as SilverFast does (pyopticfilm's ``me_long_mode="fixed"``,
+    GL128 models only — ``ScannerCapabilities.multi_exposure_fixed``).
 
     Orthogonal to ``ScanParams.n_passes``: this picks *whether* to merge a second exposure,
     while ``n_passes`` repeats whichever exposure(s) are chosen for a same-exposure SNR stack —
@@ -21,6 +24,7 @@ class MultiExposureMode(StrEnum):
 
     OFF = "off"
     ADAPTIVE = "adaptive"
+    FIXED = "fixed"
 
 
 #: Repeats of the same exposure to stack for an SNR gain (pyopticfilm's `n_passes`); 1 = no
@@ -74,6 +78,18 @@ class ScanParams:
     # Per-channel exposures, as a metering run returned them, reused instead of metering this
     # frame. Only a backend with ScannerCapabilities.exposure_lock reads it.
     exposures: dict[str, int] | None = None
+    # Analog Gain in stops on the metered (or locked) exposures: all channels, then red, green
+    # and blue on top. Only a backend with ScannerCapabilities.analog_gain reads it.
+    analog_gain_ev: float = 0.0
+    channel_gain_ev: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    @property
+    def has_analog_gain(self) -> bool:
+        return self.analog_gain_ev != 0.0 or any(ev != 0.0 for ev in self.channel_gain_ev)
+
+
+#: Analog Gain range in stops, for all channels and for each one, as in Nikon Scan.
+ANALOG_GAIN_EV_RANGE = (-2.0, 2.0)
 
 
 class FilmType(StrEnum):
@@ -91,9 +107,9 @@ class FilmType(StrEnum):
 #: Plain `str` keys, not the enum: these cross into Qt as combo data, and a QVariant holding a
 #: StrEnum does not compare equal to the string a caller looks it up with.
 FILM_TYPES: dict[str, tuple[str, bool]] = {
-    FilmType.NEGATIVE.value: ("Color negative", True),
-    FilmType.MONO.value: ("B&W negative", False),
-    FilmType.POSITIVE.value: ("Slide", True),
+    FilmType.NEGATIVE.value: (mark("Color negative"), True),
+    FilmType.MONO.value: (mark("B&W negative"), False),
+    FilmType.POSITIVE.value: (mark("Slide"), True),
     FilmType.KODACHROME.value: ("Kodachrome", False),
 }
 

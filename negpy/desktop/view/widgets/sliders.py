@@ -3,6 +3,7 @@ from typing import Optional
 
 from PyQt6.QtWidgets import (
     QApplication,
+    QPushButton,
     QWidget,
     QHBoxLayout,
     QSlider,
@@ -15,10 +16,19 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 from PyQt6.QtGui import QPainter, QColor, QPen
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QRectF, QEvent, QLocale
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QRectF, QEvent, QLocale, QSize
 from negpy.desktop.view.styles.theme import THEME
 from negpy.kernel.system.i18n import tr
-from negpy.desktop.view.styles.templates import EditedDot, FieldLabel, slider_handle_qss, slider_label_qss, slider_value_qss, wrap_tooltip
+from negpy.desktop.view.styles.templates import (
+    EditedDot,
+    FieldLabel,
+    slider_handle_qss,
+    slider_label_qss,
+    slider_value_qss,
+    STEP_ARROW_WIDTH,
+    step_arrow,
+    wrap_tooltip,
+)
 
 
 # text_muted is too dim to read on the tooltip background.
@@ -26,6 +36,8 @@ _RESET_HINT = f'<div style="color:{THEME.text_secondary};">{tr("Double-click to 
 
 # Quiet period after the last slider step before a render is asked for.
 _EMIT_INTERVAL_MS = 33
+# Longest a moving drag waits for a render: without it a steady drag renders only when it pauses.
+_MAX_WAIT_MS = 66
 
 
 class _NoScrollSlider(QSlider):
@@ -121,6 +133,20 @@ class _NoScrollSpinBox(QDoubleSpinBox):
     def valueFromText(self, text: str) -> float:
         return super().valueFromText(text.replace(",", "."))
 
+    # The inner line edit's text margins, both sides.
+    _TEXT_PAD = 4
+
+    def sizeHint(self) -> QSize:
+        """As wide as the widest value the range allows, every digit at the font's widest digit."""
+        fm = self.fontMetrics()
+        digit = max("0123456789", key=fm.horizontalAdvance)
+        texts = (self.prefix() + self.textFromValue(v) + self.suffix() for v in (self.minimum(), self.maximum()))
+        width = max(fm.horizontalAdvance("".join(digit if c.isdigit() else c for c in t)) for t in texts)
+        return QSize(width + self._TEXT_PAD, super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
 
 class BaseSlider(QWidget):
     """
@@ -172,10 +198,15 @@ class BaseSlider(QWidget):
         self.spin.setRange(min_val, max_val)
         self.spin.setValue(default_val)
 
-        # Trailing debounce. See _schedule_emit for why it stays trailing.
+        # Trailing debounce, capped by max_wait. See _schedule_emit.
         self.timer = QTimer()
         self.timer.setSingleShot(True)
         self.timer.setInterval(_EMIT_INTERVAL_MS)
+        self.max_wait = QTimer()
+        self.max_wait.setSingleShot(True)
+        self.max_wait.setInterval(_MAX_WAIT_MS)
+        # The value max_wait emitted in this gesture, so the trailing frame does not render it again.
+        self._wait_emitted: Optional[float] = None
 
         self._connect_base_signals()
 
@@ -183,11 +214,13 @@ class BaseSlider(QWidget):
         self.spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.slider.installEventFilter(self)
         self.spin.installEventFilter(self)
+        self._tab_focus = False
 
     def _connect_base_signals(self) -> None:
         self.slider.valueChanged.connect(self._on_slider_changed)
         self.spin.valueChanged.connect(self._on_spin_changed)
-        self.timer.timeout.connect(self._emit_value)
+        self.timer.timeout.connect(self._on_trailing)
+        self.max_wait.timeout.connect(self._on_max_wait)
         self.slider.sliderReleased.connect(self._on_committed)
         self.spin.editingFinished.connect(self._on_committed)
         self.slider.sliderPressed.connect(self.dragStarted.emit)
@@ -197,11 +230,14 @@ class BaseSlider(QWidget):
         # The commit below renders this value; a trailing frame would repeat it.
         pending = self.timer.isActive()
         self.timer.stop()
+        self.max_wait.stop()
         current_val = self.spin.value()
+        shown = self._wait_emitted
+        self._wait_emitted = None
         if current_val != self._last_committed_value:
             self._last_committed_value = current_val
             self.valueCommitted.emit(current_val)
-        elif pending:
+        elif pending and current_val != shown:
             # Dragged away and back: no commit fires, so that trailing frame is the only thing that
             # would put the preview back on the committed value.
             self._emit_value()
@@ -231,12 +267,23 @@ class BaseSlider(QWidget):
         self._schedule_emit()
 
     def _schedule_emit(self) -> None:
-        """Trailing debounce: the handle must never wait on a render.
-
-        Emitting mid-drag pulls the whole per-render UI fan-out onto the handle's own
-        thread. A leading edge was tried here and reverted for that reason.
-        """
+        """Trailing debounce, with at most one frame per `_MAX_WAIT_MS` while the drag moves.
+        A move never emits by itself: an emit per move puts the per-render UI work on the handle's thread."""
+        if not self.max_wait.isActive():
+            self.max_wait.start()
         self.timer.start(_EMIT_INTERVAL_MS)
+
+    def _on_max_wait(self) -> None:
+        if self.timer.isActive():
+            self._wait_emitted = self.spin.value()
+            self._emit_value()
+
+    def _on_trailing(self) -> None:
+        self.max_wait.stop()
+        shown = self._wait_emitted
+        self._wait_emitted = None
+        if self.spin.value() != shown:
+            self._emit_value()
 
     def _emit_value(self) -> None:
         self.valueChanged.emit(self.spin.value())
@@ -321,7 +368,22 @@ class BaseSlider(QWidget):
         if event.type() == QEvent.Type.MouseButtonDblClick:
             self.mouseDoubleClickEvent(event)
             return True
+        if obj is self.slider and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            # A window regaining focus keeps the edge it had.
+            if event.type() == QEvent.Type.FocusIn and event.reason() != Qt.FocusReason.ActiveWindowFocusReason:
+                self._tab_focus = event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason)
+            self.update()
         return super().eventFilter(obj, event)
+
+    def paintEvent(self, event) -> None:
+        # Keyboard focus on the track: the neutral edge a focused button takes, round the whole row.
+        # Tab focus only, so a click or a drag leaves no edge behind.
+        if not (self.slider.hasFocus() and self._tab_focus):
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(THEME.border_focus), 1))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), THEME.radius_md, THEME.radius_md)
 
 
 class CompactSlider(BaseSlider):
@@ -340,8 +402,10 @@ class CompactSlider(BaseSlider):
         has_neutral: bool = False,
         unit: str = "",
         inverted: bool = False,
+        value: float | None = None,
         parent=None,
     ):
+        """*default_val* is the reset value; *value*, when given, is the starting value."""
         super().__init__(min_val, max_val, default_val, precision=precision, has_neutral=has_neutral, inverted=inverted, parent=parent)
 
         self._label_color = color if color else THEME.text_secondary
@@ -376,6 +440,7 @@ class CompactSlider(BaseSlider):
         self.spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.spin.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.spin.setStyleSheet(slider_value_qss())
+        self._advisory = ""
 
         # Label-scrub: drag the label horizontally to change value
         self.label.setCursor(Qt.CursorShape.SizeHorCursor)
@@ -392,7 +457,61 @@ class CompactSlider(BaseSlider):
         label_cell.addWidget(self._edited_dot)
         layout.addLayout(label_cell)
         layout.addWidget(self.slider, 1)
-        layout.addWidget(self.spin)
+        value_cell = QHBoxLayout()
+        value_cell.setSpacing(THEME.space_xs)
+        value_cell.addWidget(self.spin)
+        value_cell.addWidget(self._make_step_arrows())
+        layout.addLayout(value_cell)
+        if value is not None:
+            self.setValue(value)
+
+    def _make_step_arrows(self) -> QWidget:
+        """Up and down chevrons after the value, shown while the pointer is on the row. A step
+        lands on press and repeats while held; the release commits it, as a drag's does."""
+        self._step_arrows = QWidget()
+        column = QVBoxLayout(self._step_arrows)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        for direction, tip in (
+            (1, tr("Increase by one step, or by ten with Shift held")),
+            (-1, tr("Decrease by one step, or by ten with Shift held")),
+        ):
+            btn = step_arrow(direction > 0, tip)
+            # A held button repeats released/clicked/pressed while still down; only the real release is up.
+            btn.pressed.connect(lambda d=direction: self.step(d))
+            btn.released.connect(lambda b=btn: None if b.isDown() else self._on_step_released())
+            column.addWidget(btn)
+        policy = self._step_arrows.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._step_arrows.setSizePolicy(policy)
+        self._step_arrows.setVisible(False)
+        return self._step_arrows
+
+    def _on_step_released(self) -> None:
+        self._on_committed()
+        if not self.underMouse():
+            self._step_arrows.setVisible(False)
+
+    def step(self, direction: int) -> None:
+        """Move one step up (1) or down (-1), ten with Shift held, without committing."""
+        if self.spin.hasFocus():
+            self.spin.clearFocus()  # setValue skips a focused field; its typed value commits first
+        count = 10 if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+        # A step finer than the shown decimals would round back onto the same value.
+        step = max(self.spin.singleStep(), 10.0 ** -self.spin.decimals())
+        target = self.value() + direction * count * step
+        self.setValue(round(min(self._max, max(self._min, target)), self.spin.decimals()), _rebase_commit=False)
+        self._schedule_emit()
+
+    def enterEvent(self, event) -> None:
+        self._step_arrows.setVisible(self.isEnabled())
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        # A held arrow keeps repeating; hidden, it would lose its release.
+        if not any(b.isDown() for b in self._step_arrows.findChildren(QPushButton)):
+            self._step_arrows.setVisible(False)
+        super().leaveEvent(event)
 
     def setToolTip(self, text: str) -> None:
         """Mirror onto the label: a child with its own tooltip shadows the parent's, and
@@ -400,6 +519,15 @@ class CompactSlider(BaseSlider):
         wrapped string, so the reset footer is never appended twice."""
         super().setToolTip(text)
         self.label.setToolTip(self.toolTip())
+
+    def set_advisory(self, text: str) -> None:
+        """Paint the value amber and show text when the pointer is on it; "" clears both."""
+        if text == self._advisory:
+            return
+        self._advisory = text
+        self.spin.setStyleSheet(slider_value_qss(THEME.warn_amber if text else THEME.text_primary))
+        # Empty, the value shows the row's tooltip.
+        self.spin.setToolTip(wrap_tooltip(text) if text else "")
 
     def natural_column_widths(self) -> tuple[int, int]:
         self.label.ensurePolished()
@@ -572,6 +700,12 @@ class LogSlider(CompactSlider):
             return self._min
         return self._log_floor * math.exp((i - 1) / (self._LOG_STEPS - 1) * self._log_span)
 
+    def step(self, direction: int) -> None:
+        """A step into the gap between off and the floor lands on the floor going up, off going down."""
+        super().step(direction)
+        if 0.0 < self.value() < self._log_floor:
+            self.setValue(self._log_floor if direction > 0 else self._min, _rebase_commit=False)
+
     def _on_spin_changed(self, value: float) -> None:
         if 0.0 < value < self._log_floor:  # typed under the floor: the floor, since off is 0 alone
             value = self._log_floor
@@ -587,9 +721,9 @@ class HueSlider(CompactSlider):
     The label color and slider handle track the current hue.
     """
 
-    def __init__(self, label: str, default_val: float = 0.0, parent=None):
-        super().__init__(label, 0.0, 360.0, default_val, step=1.0, precision=1, unit="°", parent=parent)
-        self._apply_hue(default_val)
+    def __init__(self, label: str, default_val: float = 0.0, value: float | None = None, parent=None):
+        super().__init__(label, 0.0, 360.0, default_val, step=1.0, precision=1, unit="°", value=value, parent=parent)
+        self._apply_hue(self.value())
 
     def _apply_hue(self, hue_deg: float) -> None:
         """Tint the slider handle to the current hue."""
@@ -692,7 +826,7 @@ def clone_slider(src: CompactSlider) -> CompactSlider:
         # Decimals are not a constructor argument, so a fine slider would drop back to 2.
         clone.spin.setDecimals(src.spin.decimals())
         return clone
-    raise TypeError(f"clone_slider: unhandled slider class {cls.__name__}")
+    raise TypeError(tr("clone_slider: unhandled slider class {value}", value=cls.__name__))
 
 
 class SliderGroup(QWidget):
@@ -780,7 +914,7 @@ def align_slider_columns(root: QWidget) -> None:
         if spacer is None:
             spacer = field.value_spacer = QSpacerItem(0, 0)
             row.addSpacerItem(spacer)
-        reserve = slider_row.spacing() + value_width + margins.right()
+        reserve = slider_row.spacing() + value_width + THEME.space_xs + STEP_ARROW_WIDTH + margins.right()
         # A trailing widget marked value_column sits in the value column instead of narrowing the field.
         for k in range(row.count()):
             item = row.itemAt(k)

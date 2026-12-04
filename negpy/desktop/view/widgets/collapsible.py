@@ -22,13 +22,13 @@ import qtawesome as qta
 
 # Said by every card's Roll half where no roll spans the loaded frames, so the disabled
 # control carries the reason once rather than each sidebar wording it again.
-NO_ROLL_SCOPE_HINT = tr("These frames are not one roll, so use Save as Roll to give them a shared value.")
+NO_ROLL_SCOPE_HINT = tr("These frames are not one roll, so save them as a roll to give them a shared value.")
 
 
-def roll_revert_icon(color: str) -> QIcon:
+def roll_revert_icon(color: str, cutout: str = THEME.bg_header) -> QIcon:
     """Reset to Roll's icon, shared by the section headers and the frame-wide menu items:
     the reset arrow at full height, a film frame cut into its lower right. The cut-out is
-    painted in bg_header, the header's and the menu's background."""
+    painted in `cutout`, the color of the surface under the icon."""
     film_offset = (0.188, 0.2)
     return qta.icon(
         "fa5s.undo",
@@ -36,7 +36,7 @@ def roll_revert_icon(color: str) -> QIcon:
         "fa5s.film",
         options=[
             {"color": color, "color_disabled": THEME.text_muted},
-            {"color": THEME.bg_header, "scale_factor": 0.924, "offset": film_offset},
+            {"color": cutout, "scale_factor": 0.924, "offset": film_offset},
             {"color": color, "color_disabled": THEME.text_muted, "scale_factor": 0.66, "offset": film_offset},
         ],
     )
@@ -129,6 +129,9 @@ class CollapsibleSection(QWidget):
             self.info_btn.clicked.connect(self.info_requested)
             btn_layout.addWidget(self.info_btn)
 
+        # Built by add_compare_button; shown with reset_btn.
+        self.compare_btn: Optional[QPushButton] = None
+
         self.reset_btn = header_button(_header_icon("fa5s.undo"), tr("Reset {title} to defaults", title=title))
         self.reset_btn.setVisible(False)
         self.reset_btn.clicked.connect(self._on_reset_clicked)
@@ -184,8 +187,8 @@ class CollapsibleSection(QWidget):
             self.toggle_button.toggled.connect(self._on_toggle)
 
     def set_content(self, widget: QWidget) -> None:
-        # Plain QWidget content is painted #0D0D0D by the global `QWidget {}` QSS rule, covering
-        # the #121212 card frame, since custom subclasses are not auto-painted. The objectName
+        # Plain QWidget content is painted bg_panel by the global `QWidget {}` QSS rule, covering
+        # the bg_card card frame, since custom subclasses are not auto-painted. The objectName
         # rule forces it transparent either way.
         widget.setObjectName("collapsible_content_body")
         self.content_layout.addWidget(widget)
@@ -208,6 +211,8 @@ class CollapsibleSection(QWidget):
         self.modified_count = count
         visible = count > 0
         self.reset_btn.setVisible(visible)
+        if self.compare_btn is not None:
+            self.compare_btn.setVisible(visible)
         self.title_label.setText(f"{self._title_text} · {count}" if visible else self._title_text)
         self._refresh_scope_stripe()
 
@@ -251,6 +256,14 @@ class CollapsibleSection(QWidget):
         btn = header_button(_header_icon(icon_name), tooltip)
         btn.setCheckable(True)
         self._header_row.insertWidget(self._header_row.count() - 1, btn)
+        return btn
+
+    def add_compare_button(self, tooltip: str) -> QPushButton:
+        """The eye left of Reset: held, the canvas shows the frame without this card."""
+        btn = header_button(_header_icon("fa5s.eye"), tooltip)
+        btn.setVisible(self.modified_count > 0)
+        self._header_row.insertWidget(self._header_row.indexOf(self.reset_btn), btn)
+        self.compare_btn = btn
         return btn
 
     def add_header_button(self, icon_name: str, tooltip: str) -> QPushButton:

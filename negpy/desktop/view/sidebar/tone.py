@@ -3,13 +3,15 @@ from dataclasses import replace
 
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout
 
-from negpy.desktop.auto_sliders import shown_values, stored_value
+from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+from negpy.desktop.auto_sliders import grade_softest_reached, shown_values, stored_value
 from negpy.desktop.view.confirm import warn_targets_affect_unbaked
 from negpy.desktop.view.shortcut_registry import tooltip_with_shortcut
-from negpy.desktop.view.sidebar.base import BaseSidebar
+from negpy.desktop.view.sidebar.base import BaseSidebar, SliderPage
 from negpy.desktop.view.styles.templates import ICON_BUTTON_WIDTH, TEST_STRIP_SWEEP, gradient_icon, hint_label, wrap_tooltip
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.segmented_choice import SegmentedChoice, ToggleMenuButton
+from negpy.desktop.view.widgets.collapsible import hidden_by_gating
 from negpy.desktop.view.widgets.fold import group_fold, rail_fold
 from negpy.desktop.view.widgets.sliders import CompactSlider
 from negpy.features.hdr.models import hdr_active
@@ -27,10 +29,30 @@ _CH_COLORS = (THEME.channel_red_text, THEME.channel_green_text, THEME.channel_bl
 def channel_selector(tooltip: str) -> SegmentedChoice:
     """[Global/R/G/B]: Global edits the shared curve, a channel its per-layer trims."""
     return SegmentedChoice(
-        (("fa5s.globe", tr("Global")), *(("fa5s.circle", n, c) for n, c in zip(("Red", "Green", "Blue"), _CH_COLORS))),
+        (("fa5s.globe", tr("Global")), *(("fa5s.circle", n, c) for n, c in zip((tr("Red"), tr("Green"), tr("Blue")), _CH_COLORS))),
         tooltip,
         icon_only=(1, 2, 3),
     )
+
+
+def channel_pages(chooser: SegmentedChoice, config: object, rows) -> tuple[SliderPage, ...]:
+    """Every page of each (name, global slider, channel slider, global field, trim field) row; a card
+    that swaps widgets gives two different sliders. A hidden chooser holds the card on Global."""
+    if hidden_by_gating(chooser):
+        return ()
+    live = chooser.currentIndex()
+    pages = []
+    for name, global_slider, channel_slider, field, trim in rows:
+        if hidden_by_gating(global_slider if live == 0 else channel_slider):
+            continue
+        if global_slider is channel_slider:
+            pages.append(SliderPage(chooser, 0, name, global_slider, getattr(config, field)))
+        else:
+            # A swapped Global slider is never relabeled, and an auto may drive what it shows.
+            pages.append(SliderPage(chooser, 0, global_slider.label.text(), global_slider, global_slider.value()))
+        for i, ch in enumerate(_CH_SUFFIX, start=1):
+            pages.append(SliderPage(chooser, i, name, channel_slider, getattr(config, f"{trim}_{ch}")))
+    return tuple(pages)
 
 
 class ToneSidebar(BaseSidebar):
@@ -40,6 +62,7 @@ class ToneSidebar(BaseSidebar):
 
     def _init_ui(self) -> None:
         conf = self.state.config.exposure
+        default = DEFAULT_WORKSPACE_CONFIG.exposure
 
         self.density_slider = CompactSlider(tr("Print Density"), 0.0, 2.0, conf.density)
         # Travel matches the kernel's grade clamp, so the slider never offers a grade it would clip.
@@ -63,7 +86,12 @@ class ToneSidebar(BaseSidebar):
             )
             for ch in _CH_SUFFIX
         )
-        self.auto_btn = ToggleMenuButton("fa5s.magic", "", tr("Auto: let NegPy set the brightness and contrast of each frame."))
+        self.auto_btn = ToggleMenuButton(
+            "fa5s.magic",
+            "",
+            tr("Auto: let NegPy set the brightness and contrast of each frame; right-click turns both on or off."),
+            toggle_all=True,
+        )
         self.auto_btn.setFixedWidth(ICON_BUTTON_WIDTH)
         self.auto_density_action = self.auto_btn.add_toggle(
             tr("Auto Density"),
@@ -122,29 +150,30 @@ class ToneSidebar(BaseSidebar):
         grade_row.addWidget(self.grade_trim_slider)
         self.layout.addLayout(grade_row)
 
-        self.shadow_grade_slider = CompactSlider(tr("Shadows Grade"), -50.0, 50.0, conf.shadow_grade, step=1.0, inverted=True, unit=" R")
+        self.shadow_grade_slider = CompactSlider(
+            tr("Shadows Grade"), -50.0, 50.0, default.shadow_grade, value=conf.shadow_grade, step=1.0, inverted=True, unit=" R"
+        )
         self.highlight_grade_slider = CompactSlider(
-            tr("Highlights Grade"), -50.0, 50.0, conf.highlight_grade, step=1.0, inverted=True, unit=" R"
+            tr("Highlights Grade"), -50.0, 50.0, default.highlight_grade, value=conf.highlight_grade, step=1.0, inverted=True, unit=" R"
         )
         self.split_grade_fold = rail_fold("tone_split_grade", self.grade_slider, self.shadow_grade_slider, self.highlight_grade_slider)
         self.split_grade_fold.attach(self.grade_trim_slider)
         self.layout.addWidget(self.split_grade_fold)
 
-        # Inverted like ISO-R Grade, so dragging right hardens on both controls.
-        self.contrast_mask_slider = CompactSlider(tr("Contrast Mask"), -0.5, 0.5, conf.contrast_mask, has_neutral=True, inverted=True)
-        self.contrast_mask_slider.setToolTip(
-            tr("Contrast Mask: lowers overall contrast and keeps fine detail, and negative values add contrast.")
+        self.contrast_mask_slider = CompactSlider(
+            tr("Contrast Mask"), 0.0, 1.0, default.contrast_mask_strength, value=conf.contrast_mask_strength
         )
-        self.mask_spacer_slider = CompactSlider(tr("Mask Spacer"), 2.0, 6.0, conf.mask_spacer, unit="%")
-        self.mask_spacer_slider.setToolTip(tr("Mask Spacer: how soft the contrast mask is, where thicker acts on large areas only."))
+        self.contrast_mask_slider.setToolTip(
+            tr(
+                "Contrast Mask: a soft darkroom mask that opens up large dark areas and holds back large bright ones, modeled on the Fujifilm Frontier's digital interpretation."
+            )
+        )
         # Light given to the paper, not the shape of its curve, so it sits with the exposure controls.
-        self.preflash_slider = CompactSlider(tr("Preflash"), 0.0, 1.0, conf.preflash)
-        self.diffusion_slider = CompactSlider(tr("Diffusion"), 0.0, 1.0, conf.diffusion)
+        self.preflash_slider = CompactSlider(tr("Preflash"), 0.0, 1.0, default.preflash, value=conf.preflash)
+        self.diffusion_slider = CompactSlider(tr("Diffusion"), 0.0, 1.0, default.diffusion, value=conf.diffusion)
         self.diffusion_slider.setToolTip(tr("Diffusion: a soft glow that spreads dark areas into bright ones and softens edges, off at 0."))
-        self.mask_spacer_fold = rail_fold("tone_mask_spacer", self.contrast_mask_slider, self.mask_spacer_slider)
-        self.contrast_mask_slider.valueChanged.connect(lambda _v: self._sync_spacer())
         aids_header, self.aids_fold = group_fold(
-            "tone_aids", tr("Printing Aids"), self.preflash_slider, self.diffusion_slider, self.contrast_mask_slider, self.mask_spacer_fold
+            "tone_aids", tr("Printing Aids"), self.preflash_slider, self.diffusion_slider, self.contrast_mask_slider
         )
         self.layout.addLayout(aids_header)
         self.layout.addWidget(self.aids_fold)
@@ -202,6 +231,14 @@ class ToneSidebar(BaseSidebar):
     def _channel_index(self) -> int:
         return self.ch_btn.currentIndex()
 
+    def slider_pages(self) -> tuple[SliderPage, ...]:
+        rows = (
+            (tr("Grade"), self.grade_slider, self.grade_trim_slider, "grade"),
+            (tr("Shadows Grade"), self.shadow_grade_slider, self.shadow_grade_slider, "shadow_grade"),
+            (tr("Highlights Grade"), self.highlight_grade_slider, self.highlight_grade_slider, "highlight_grade"),
+        )
+        return channel_pages(self.ch_btn, self.state.config.exposure, [(*row, f"{row[-1]}_trim") for row in rows])
+
     def _curve_field(self, base: str) -> str:
         idx = self._channel_index()
         return base if idx == 0 else f"{base}_trim_{_CH_SUFFIX[idx - 1]}"
@@ -246,8 +283,7 @@ class ToneSidebar(BaseSidebar):
         )
 
         for slider, field in (
-            (self.contrast_mask_slider, "contrast_mask"),
-            (self.mask_spacer_slider, "mask_spacer"),
+            (self.contrast_mask_slider, "contrast_mask_strength"),
             (self.diffusion_slider, "diffusion"),
             (self.preflash_slider, "preflash"),
         ):
@@ -295,11 +331,12 @@ class ToneSidebar(BaseSidebar):
                     "exposure", render=True, persist=True, readback_metrics=True, **{f: checked}
                 )
             )
-        self.auto_both_action.toggled.connect(
-            lambda checked: self.update_config_section(
-                "exposure", render=True, persist=True, readback_metrics=True, auto_exposure=checked, auto_normalize_contrast=checked
+        for signal in (self.auto_both_action.toggled, self.auto_btn.toggledAll):
+            signal.connect(
+                lambda checked: self.update_config_section(
+                    "exposure", render=True, persist=True, readback_metrics=True, auto_exposure=checked, auto_normalize_contrast=checked
+                )
             )
-        )
 
     def _driven_sliders(self) -> dict:
         return {
@@ -325,6 +362,8 @@ class ToneSidebar(BaseSidebar):
             slider.set_default(default)
             slider.setValue(shown.get(field, getattr(config.exposure, field)))
             slider.blockSignals(False)
+        softest = self._channel_index() == 0 and grade_softest_reached(config, meters)
+        self.grade_slider.set_advisory(tr("Flat negative: this is the softest Grade it can print.") if softest else "")
 
     def _set_driven(self, field: str, value: float, persist: bool) -> None:
         # A value at the slider's default is a reset: back to the neutral offset exactly.
@@ -338,9 +377,7 @@ class ToneSidebar(BaseSidebar):
         conf = self.state.config.exposure
         self.block_signals(True)
         try:
-            from negpy.features.process.models import ProcessMode
-
-            mode = self.state.config.process.process_mode
+            from negpy.features.process.path import is_mono
 
             # On the transfer path (an as-captured Slide, or any Positive frame) the render
             # starts from the capture, so the paper model has nothing to act on. Density,
@@ -358,7 +395,7 @@ class ToneSidebar(BaseSidebar):
             for w in (self.split_grade_fold.content, self.aids_fold.content, self.hold_black_action):
                 w.setVisible(not transfer)
             # Per-layer trims are meaningless on a single-emulsion B&W paper.
-            is_bw = mode == ProcessMode.BW
+            is_bw = is_mono(self.state.config.process)
             if is_bw:
                 self.ch_btn.setCurrentIndex(0)
             self.ch_btn.setVisible(not is_bw)
@@ -392,22 +429,16 @@ class ToneSidebar(BaseSidebar):
             for i, fields in enumerate(self._channel_fields, start=1):
                 self.ch_btn.set_edited(i, any(getattr(conf, f) != 0.0 for f in fields))
             self._sync_driven()
-            self.contrast_mask_slider.setValue(conf.contrast_mask)
-            self.mask_spacer_slider.setValue(conf.mask_spacer)
+            self.contrast_mask_slider.setValue(conf.contrast_mask_strength)
             self.diffusion_slider.setValue(conf.diffusion)
             self.preflash_slider.setValue(conf.preflash)
             self.hold_black_action.setChecked(conf.hold_black)
-            self._sync_spacer()
             self.auto_density_action.setChecked(conf.auto_exposure)
             self.auto_grade_action.setChecked(conf.auto_normalize_contrast)
             self.auto_both_action.setChecked(conf.auto_exposure and conf.auto_normalize_contrast)
             self.auto_btn.refresh()
         finally:
             self.block_signals(False)
-
-    def _sync_spacer(self) -> None:
-        # Out of _global_only: that tuple means enabled exactly when global.
-        self.mask_spacer_slider.setEnabled(self._channel_index() == 0 and self.contrast_mask_slider.value() != 0.0)
 
     def block_signals(self, blocked: bool) -> None:
         for w in (
@@ -420,7 +451,6 @@ class ToneSidebar(BaseSidebar):
             self.shadow_grade_slider,
             self.highlight_grade_slider,
             self.contrast_mask_slider,
-            self.mask_spacer_slider,
             self.diffusion_slider,
             self.preflash_slider,
             self.hold_black_action,

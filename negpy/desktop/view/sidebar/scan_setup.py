@@ -5,7 +5,9 @@ from PyQt6.QtCore import pyqtSignal
 from negpy.desktop.view.sidebar.base import BaseSidebar
 from negpy.desktop.view.styles.templates import hint_label
 from negpy.desktop.view.widgets.segmented_choice import SegmentedChoice
-from negpy.features.process.models import ProcessMode, scan_setup_rig
+from negpy.desktop.session import camera_raw_preview
+from negpy.features.exposure.papers import resolve_paper
+from negpy.features.process.models import SCAN_SETUP_PAPERS, ProcessMode, scan_setup_rig, scan_setup_values
 
 _LIGHT_HINT = {
     "camera": {
@@ -14,7 +16,7 @@ _LIGHT_HINT = {
     },
     "scanner": {
         "white": tr("A white lamp, as in Plustek, Epson and most flatbed scanners."),
-        "narrowband": tr("RGB LED light, as in a Nikon Coolscan or Kodak Pakon"),
+        "narrowband": tr("RGB LED light, as in a Nikon Coolscan or Kodak Pakon."),
     },
 }
 
@@ -23,7 +25,7 @@ def detected_capture(state) -> str:
     """A camera RAW (it has a camera matrix) reads as "camera", anything else as "scanner"; with no frame open, "camera"."""
     if not state.current_file_hash:
         return "camera"
-    return "camera" if state.preview_cam_xyz is not None else "scanner"
+    return "camera" if camera_raw_preview(state) else "scanner"
 
 
 def resolved_rig(repo, state) -> tuple[str, str]:
@@ -46,7 +48,7 @@ class ScanSetupSidebar(BaseSidebar):
             data=("camera", "scanner"),
         )
         self.light_btn = SegmentedChoice(
-            (("mdi6.lightbulb-outline", tr("White Light")), ("mdi6.led-on", tr("Narrowband RGB"))),
+            (("mdi6.lightbulb-outline", tr("White Light")), ("mdi6.led-on", tr("Narrowband Light"))),
             tr("The light behind the negative"),
             data=("white", "narrowband"),
         )
@@ -77,13 +79,25 @@ class ScanSetupSidebar(BaseSidebar):
             btn.setCurrentIndex(btn.findData(value))
             btn.blockSignals(False)
         # A B&W negative prints the same under either light, so the choice hides and keeps its value.
-        bw = self.state.config.process.process_mode == ProcessMode.BW
+        process = self.state.config.process
+        bw = process.process_mode == ProcessMode.BW and not process.source_color
         self.light_btn.setVisible(not bw)
         detected = (
             (tr("A camera RAW, so a camera.") if resolved == "camera" else tr("Not a camera RAW, so a film scanner."))
             if capture == "auto" and self.state.current_file_hash
             else ""
         )
-        text = " ".join(t for t in (detected, "" if bw else _LIGHT_HINT[resolved][light]) if t)
-        self.hint.setText(text)
-        self.hint.setVisible(bool(text))
+        # apply_scan_setup moves only a Color frame on one of these stocks.
+        stock = ""
+        if process.process_mode == ProcessMode.C41:
+            paper = self.state.config.exposure.paper_profile
+            stock = (
+                tr("Prints on {stock}.", stock=tr(resolve_paper(scan_setup_values(resolved, light)[1]).label))
+                if paper in SCAN_SETUP_PAPERS
+                else tr("Keeps the print stock you picked.")
+            )
+        lines = ("" if bw else _LIGHT_HINT[resolved][light], detected, stock)
+        # A table, not <ul>: a wrapped line hangs under its own text, and the bullets stay flush left.
+        rows = "".join(f"<tr><td>•&nbsp;</td><td>{t}</td></tr>" for t in lines if t)
+        self.hint.setText('<table cellspacing="0" cellpadding="0">' + rows + "</table>")
+        self.hint.setVisible(bool(rows))

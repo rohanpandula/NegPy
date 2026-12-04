@@ -13,11 +13,9 @@ struct TransferUniforms {
     toe_knee: f32,
     sh_knee: f32,
     baseline_gain: f32,
-    // Per-channel knee heights, knee widths and WB density offsets (w lane unused).
+    // Per-channel knee heights (toe.w = the knee width of both knees) and WB density offsets.
     toe: vec4<f32>,
     shoulder: vec4<f32>,
-    toe_width: vec4<f32>,
-    shoulder_width: vec4<f32>,
     cmy: vec4<f32>,
     // Zone Density: (shadow ΔD, highlight ΔD, shadow centre, highlight centre).
     zone: vec4<f32>,
@@ -34,13 +32,15 @@ struct TransferUniforms {
     // Dye Separation: xyz = per-channel k (global + trim; no paper matrix to compose
     // the trims into instead). w = Separation Damping (0 = off).
     separation: vec4<f32>,
+    // B&W slide: xyz = collapse weights, w = on. Mirrors TransferProcessor's mono_weights.
+    mono: vec4<f32>,
 };
 
 @group(0) @binding(0) var input_tex: texture_2d<f32>;
 @group(0) @binding(1) var output_tex: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(2) var<uniform> params: TransferUniforms;
 
-// width * log(1 + exp(x / width)), overflow-safe — mirrors logic.py::_softplus.
+// width * log(1 + exp(x / width)), overflow-safe; mirrors softplus in negpy_core/src/transfer.rs.
 fn softplus(x: f32, width: f32) -> f32 {
     let t = x / width;
     return width * (log(1.0 + exp(-abs(t))) + max(t, 0.0));
@@ -155,11 +155,11 @@ fn shape(d_in: f32, ch: i32) -> f32 {
     // above its knee and the shoulder below its own.
     let t = params.toe[ch];
     if (t != 0.0) {
-        d = d - t * softplus(d - params.toe_knee, params.toe_width[ch]);
+        d = d - t * softplus(d - params.toe_knee, params.toe.w);
     }
     let s = params.shoulder[ch];
     if (s != 0.0) {
-        d = d + s * softplus(params.sh_knee - d, params.shoulder_width[ch]);
+        d = d + s * softplus(params.sh_knee - d, params.toe.w);
     }
 
     return d;
@@ -173,7 +173,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let coords = vec2<i32>(i32(gid.x), i32(gid.y));
-    let norm = textureLoad(input_tex, coords, 0).rgb;
+    var norm = textureLoad(input_tex, coords, 0).rgb;
+    // B&W: one weighted density before the curve, in matmul_3x3's fma order.
+    if (params.mono.w != 0.0) {
+        let v = fma(norm.b, params.mono.z, fma(norm.g, params.mono.y, norm.r * params.mono.x));
+        norm = vec3<f32>(v, v, v);
+    }
 
     var res: vec3<f32>;
     var dens: vec3<f32>;
@@ -223,6 +228,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             lin[ch] = display_rendering(scene);
         }
+    }
+
+    // B&W: luma after the curve, so per-channel trims cannot tint. Mirrors TransferProcessor.
+    if (params.mono.w != 0.0) {
+        let l = dot(lin, vec3<f32>(0.2974, 0.6273, 0.0753));
+        lin = vec3<f32>(l, l, l);
     }
 
     // Hue Trim before the encode, as the CPU rotates this buffer (features/process/hue.py).

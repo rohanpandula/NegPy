@@ -26,6 +26,7 @@ from negpy.features.hdr.models import HdrConfig, hdr_active
 from negpy.features.stitch.models import StitchConfig
 from negpy.features.metadata.models import MetadataConfig
 from negpy.domain.migrations import migrate_export_fmt, migrate_flat_config
+from negpy.kernel.system.i18n import mark, tr
 from negpy.kernel.system.logging import get_logger
 import negpy.kernel.system.paths as paths
 
@@ -99,9 +100,9 @@ class ProofIntent(StrEnum):
 
 
 PROOF_INTENT_LABELS: dict[str, str] = {
-    ProofIntent.PERCEPTUAL.value: "Perceptual",
-    ProofIntent.RELATIVE_COLORIMETRIC.value: "Relative Colorimetric",
-    ProofIntent.SATURATION.value: "Saturation",
+    ProofIntent.PERCEPTUAL.value: mark("Perceptual"),
+    ProofIntent.RELATIVE_COLORIMETRIC.value: mark("Relative Colorimetric"),
+    ProofIntent.SATURATION.value: mark("Saturation"),
 }
 
 
@@ -192,8 +193,6 @@ class ExportConfig:
     export_dpi: int = 300
     export_resolution_mode: ExportResolutionMode = ExportResolutionMode.ORIGINAL
     export_target_long_edge_px: int = 2000
-    # Unsharp mask amount on a resized export, applied at the exported size.
-    output_sharpen: float = 0.0
     filename_pattern: str = "{{ original_name }}"
     # When True, exports overwrite existing files silently. When False, the export prompts
     # (Overwrite / Rename / Cancel) before clobbering anything.
@@ -251,7 +250,6 @@ class ExportPreset:
     export_print_size: float = 30.0
     export_dpi: int = 300
     export_target_long_edge_px: int = 2000
-    output_sharpen: float = 0.0
 
     # Output destination
     output_mode: ExportPresetOutputMode = ExportPresetOutputMode.SAME_AS_SOURCE
@@ -294,7 +292,6 @@ class ExportPreset:
             "export_print_size": self.export_print_size,
             "export_dpi": self.export_dpi,
             "export_target_long_edge_px": self.export_target_long_edge_px,
-            "output_sharpen": self.output_sharpen,
             "output_mode": self.output_mode,
             "output_subfolder": self.output_subfolder,
             "output_path": self.output_path,
@@ -314,7 +311,7 @@ class ExportPreset:
 def preset_display_name(preset: ExportPreset) -> str:
     """Preset list/checkbox label, flagging flat-master presets."""
     if preset.render_intent == RenderIntent.FLAT:
-        return f"{preset.name} (flat)"
+        return tr("{name} (flat)", name=preset.name)
     return preset.name
 
 
@@ -341,7 +338,6 @@ def preset_from_export_config(conf: ExportConfig, name: str = "Current settings"
         export_print_size=conf.export_print_size,
         export_dpi=conf.export_dpi,
         export_target_long_edge_px=conf.export_target_long_edge_px,
-        output_sharpen=conf.output_sharpen,
         output_mode=conf.output_mode,
         output_subfolder=conf.output_subfolder,
         output_path=conf.export_path,
@@ -574,12 +570,6 @@ def flat_master_config(config: WorkspaceConfig) -> WorkspaceConfig:
         shoulder_trim_red=0.0,
         shoulder_trim_green=0.0,
         shoulder_trim_blue=0.0,
-        toe_width_trim_red=0.0,
-        toe_width_trim_green=0.0,
-        toe_width_trim_blue=0.0,
-        shoulder_width_trim_red=0.0,
-        shoulder_width_trim_green=0.0,
-        shoulder_width_trim_blue=0.0,
         grade_trim_red=0.0,
         grade_trim_green=0.0,
         grade_trim_blue=0.0,

@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple
 
-import cv2
+import negpy_core
 import numpy as np
 import qtawesome as qta
 from PyQt6.QtCore import QEvent, QLineF, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
@@ -60,6 +60,7 @@ from negpy.features.exposure.analysis import (
     zone_region_labels,
     zone_shares,
 )
+from negpy.features.exposure.bw_filter import printed_exposure
 from negpy.features.exposure.densitometer import zone_roman
 from negpy.features.exposure.papers import profiles_for_mode
 from negpy.features.geometry.logic import (
@@ -163,11 +164,10 @@ _SPLIT_HANDLE_PX = 11.0  # drawn knob radius
 _PROBE_OFFSET_PX = 18.0  # chip corner from the pointer
 _PROBE_TOOLS = (ToolMode.NONE, ToolMode.WB_PICK, ToolMode.ZONE_PLACE)
 
-_LOUPE_RADIUS_PX = 128.0
-# Device px per buffer px inside the glass. At fit-zoom the canvas already shows most of a
-# device px per buffer px, so a literal 1:1 loupe barely magnifies. 2x always out-magnifies
+_LOUPE_RADIUS_PX = 200.0
+# Device px per canvas px while the export render is not there yet. 2x always out-magnifies
 # the canvas below 200% zoom.
-_LOUPE_MAG = 2.0
+_LOUPE_PREVIEW_MAG = 2.0
 _LOUPE_BADGE_H = 22.0
 
 
@@ -192,6 +192,28 @@ def draw_view_badge(painter: QPainter, text: str, x: float, y: float, width: Opt
         left += _BADGE_DOT_PX + THEME.space_md
     painter.setPen(with_alpha(THEME.mark_photo, 245))
     painter.drawText(badge.adjusted(left, 0, -THEME.space_lg, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+
+def draw_point_mark(painter: QPainter, p: QPointF, label: str, color: QColor, radius: float = _PIN_RADIUS_PX) -> None:
+    """A probed spot on the photo: a ring on a mark_shadow edge, a center dot and a caption to its right."""
+    shadow = with_alpha(THEME.mark_shadow, 160)
+    painter.save()
+    painter.setFont(_overlay_label_font(painter))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for pen_color, width in ((shadow, 3.5), (color, 1.5)):
+        pen = QPen(pen_color, width)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.drawEllipse(p, radius, radius)
+        # Centre dot: the ring alone leaves the probed pixel to guesswork.
+        painter.drawEllipse(p, width * 0.25, width * 0.25)
+    box = QRectF(p.x() + radius + 4.0, p.y() - 11.0, 140.0, 22.0)
+    align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+    painter.setPen(shadow)
+    painter.drawText(box.translated(1.0, 1.0), align, label)
+    painter.setPen(color)
+    painter.drawText(box, align, label)
+    painter.restore()
 
 
 def probe_lines(reading: Any) -> Tuple[str, str]:
@@ -226,7 +248,12 @@ def _draw_dashed_frame(painter: QPainter, rect: QRectF) -> None:
         painter.drawRect(rect)
 
 
-def draw_resize_handles(painter: QPainter, corners: Dict[str, QPointF], edges: Optional[Dict[str, QPointF]] = None) -> None:
+def draw_resize_handles(
+    painter: QPainter,
+    corners: Dict[str, QPointF],
+    edges: Optional[Dict[str, QPointF]] = None,
+    viewport: Optional[QRectF] = None,
+) -> None:
     handle_pen = QPen(QColor(THEME.mark_photo), 1.5, Qt.PenStyle.SolidLine)
     handle_pen.setCosmetic(True)
     painter.setPen(handle_pen)
@@ -248,6 +275,13 @@ def draw_resize_handles(painter: QPainter, corners: Dict[str, QPointF], edges: O
                 _EDGE_HANDLE_THICKNESS_PX,
                 _EDGE_HANDLE_LENGTH_PX,
             )
+        if viewport is not None:
+            if name in ("top", "bottom"):
+                y = min(max(rect.y(), viewport.top()), viewport.bottom() - rect.height())
+                rect.moveTop(y)
+            else:
+                x = min(max(rect.x(), viewport.left()), viewport.right() - rect.width())
+                rect.moveLeft(x)
         painter.drawRect(rect)
 
 
@@ -259,6 +293,15 @@ def loupe_src_rect(buf_w: int, buf_h: int, cx: float, cy: float, side: float) ->
     x = min(max(cx - side / 2.0, 0.0), max(buf_w - side, 0.0))
     y = min(max(cy - side / 2.0, 0.0), max(buf_h - side, 0.0))
     return QRectF(x, y, side, side)
+
+
+def export_loupe_center(
+    nx: float, ny: float, content_rect: Optional[Tuple[int, int, int, int]], buf_w: int, buf_h: int
+) -> Tuple[float, float]:
+    """A content-normalized canvas point on the export buffer, inside the rect its picture
+    fills (the whole buffer when None)."""
+    x, y, w, h = content_rect or (0, 0, buf_w, buf_h)
+    return x + nx * w, y + ny * h
 
 
 def zone_pin_caption(index: int, pin: Any) -> str:
@@ -770,6 +813,11 @@ class CanvasOverlay(QWidget):
             self._keystone_draw_p2 = None
             self.update()
             return True
+        # Esc goes on to revert the whole session, so a held drag must not write after it.
+        if self._tool_mode == ToolMode.CROP_MANUAL:
+            self._end_crop_drag()
+        elif self._tool_mode == ToolMode.ANALYSIS_DRAW:
+            self._end_analysis_drag()
         return False
 
     def update_buffer(
@@ -1143,6 +1191,9 @@ class CanvasOverlay(QWidget):
         if self._tool_mode == ToolMode.ANALYSIS_DRAW:
             self._draw_analysis_tool(painter)
 
+        if self._tool_mode in (ToolMode.DMIN_PICK, ToolMode.DMAX_PICK):
+            self._draw_bounds_picks(painter)
+
         if (
             self._buffer_overlay_visible
             and self._buffer_overlay_ratio > 1e-4
@@ -1257,7 +1308,13 @@ class CanvasOverlay(QWidget):
             self._draw_compare_split(painter)
 
         # Exclusive with the split above, so the two badges cannot land on each other.
-        if self.state.negative_peek or self.state.embedded_peek or self.state.flat_peek or self.state.flatfield_peek:
+        if (
+            self.state.negative_peek
+            or self.state.embedded_peek
+            or self.state.flat_peek
+            or self.state.flatfield_peek
+            or self.state.export_size_view
+        ):
             self._draw_peek_badge(painter)
 
         # Last: the glass sits over everything else and claims no content rect, so it stays out
@@ -1352,7 +1409,9 @@ class CanvasOverlay(QWidget):
         if before is None or target.isEmpty():
             return
         painter.drawImage(target, before, self._compare_before_src(before))
-        draw_view_badge(painter, tr("BEFORE"), target.left() + THEME.space_xl, target.top() + THEME.space_xl)
+        draw_view_badge(
+            painter, self.state.compare_reference_label or tr("BEFORE"), target.left() + THEME.space_xl, target.top() + THEME.space_xl
+        )
 
     def _split_screen_x(self) -> float:
         rect = self._content_view_rect()
@@ -1391,8 +1450,9 @@ class CanvasOverlay(QWidget):
         knob = QRectF(centre.x() - _SPLIT_HANDLE_PX, centre.y() - _SPLIT_HANDLE_PX, 2 * _SPLIT_HANDLE_PX, 2 * _SPLIT_HANDLE_PX)
         painter.drawText(knob, Qt.AlignmentFlag.AlignCenter, "◂▸")
 
-        if x - target.left() > 92:
-            draw_view_badge(painter, tr("BEFORE"), target.left() + THEME.space_xl, target.top() + THEME.space_xl)
+        before_text = self.state.compare_reference_label or tr("BEFORE")
+        if x - target.left() > max(92.0, view_badge_width(painter, before_text) + 2 * THEME.space_xl):
+            draw_view_badge(painter, before_text, target.left() + THEME.space_xl, target.top() + THEME.space_xl)
         if target.right() - x > 92:
             after = tr("AFTER")
             draw_view_badge(
@@ -1407,6 +1467,8 @@ class CanvasOverlay(QWidget):
             text = tr("EMBEDDED")
         elif self.state.flatfield_peek:
             text = tr("FLAT FIELD")
+        elif self.state.export_size_view:
+            text = tr("EXPORT SIZE") if self.state.canvas_value("export_view") else tr("EXPORT SIZE · RENDERING")
         else:
             text = tr("FLAT SCAN")
         rect = self._content_view_rect()
@@ -1707,11 +1769,10 @@ class CanvasOverlay(QWidget):
 
     def _zone_outline(self, zones: np.ndarray, zone: int) -> List[QPolygonF]:
         if zone not in self._zone_outlines:
-            contours, _ = cv2.findContours((zones == zone).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            mask = np.ascontiguousarray(zones == zone, dtype=np.uint8)
             self._zone_outlines[zone] = [
-                QPolygonF([QPointF(float(x) + 0.5, float(y) + 0.5) for [[x, y]] in cv2.approxPolyDP(c, 1.0, True)])
-                for c in contours
-                if cv2.contourArea(c) >= _ZONE_OUTLINE_MIN_AREA
+                QPolygonF([QPointF(float(x) + 0.5, float(y) + 0.5) for x, y in c])
+                for c in negpy_core.contour_outlines(mask, float(_ZONE_OUTLINE_MIN_AREA), 1.0)
             ]
         return self._zone_outlines[zone]
 
@@ -1873,60 +1934,61 @@ class CanvasOverlay(QWidget):
 
     def _draw_zone_pins(self, painter: QPainter) -> None:
         """Zone-placement pins: a numbered ring per probed spot with its caption."""
-        shadow = with_alpha(THEME.mark_shadow, 160)
-        painter.save()
-        painter.setFont(_overlay_label_font(painter))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
         for i, (pin, p) in enumerate(zip(self.state.zone_pins, self._zone_pin_screen_points())):
             color = QColor(PIN_COLORS[i]) if i < len(PIN_COLORS) else with_alpha(THEME.mark_photo, 230)
             radius = _PIN_RADIUS_PX + (2.0 if i == self._pin_drag_index else 0.0)
-            for pen_color, width in ((shadow, 3.5), (color, 1.5)):
-                pen = QPen(pen_color, width)
-                pen.setCosmetic(True)
-                painter.setPen(pen)
-                painter.drawEllipse(p, radius, radius)
-                # Centre dot: the ring alone leaves the probed pixel to guesswork.
-                painter.drawEllipse(p, width * 0.25, width * 0.25)
-            label = zone_pin_caption(i, pin)
-            tr = QRectF(p.x() + radius + 4.0, p.y() - 11.0, 140.0, 22.0)
-            align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-            painter.setPen(shadow)
-            painter.drawText(tr.translated(1.0, 1.0), align, label)
-            painter.setPen(color)
-            painter.drawText(tr, align, label)
-        painter.restore()
+            draw_point_mark(painter, p, zone_pin_caption(i, pin), color, radius)
+
+    def _draw_bounds_picks(self, painter: QPainter) -> None:
+        """Where Dmin and Dmax were picked, while either pick tool shows the uncropped frame."""
+        proc, rect = self.state.config.process, self._content_view_rect()
+        for at, label in ((proc.manual_dmin_at, tr("Dmin")), (proc.manual_dmax_at, tr("Dmax"))):
+            if at is not None and not rect.isEmpty():
+                p = QPointF(rect.x() + at[0] * rect.width(), rect.y() + at[1] * rect.height())
+                draw_point_mark(painter, p, label, QColor(THEME.mark_photo))
 
     def _draw_grain_loupe(self, painter: QPainter) -> None:
-        """The darkroom grain magnifier: a circular window at the cursor showing the frame's own
-        pixels at `_LOUPE_MAG`, with an acutance figure so sharpness is a number.
+        """The darkroom grain magnifier: a circular window at the cursor showing the frame's
+        export pixels 1:1 on device pixels, with an acutance figure so sharpness is a number.
 
-        Samples the frame under the canvas's own display transform, applied exactly once —
-        a second pass would double-proof it.
-
-        ponytail: magnifies whatever the canvas holds — a 1600 px frame off a half-size demosaic
-        unless HQ preview is on — so the acutance figure is comparative below HQ, not absolute,
-        and the badge says which. A true 1:1-of-scan loupe needs a full-res ROI render path;
-        RenderTask renders whole frames only.
+        Samples under the canvas's own display transform, applied exactly once: a second pass
+        would double-proof it. Until the export render for this edit lands, it magnifies the
+        canvas frame at `_LOUPE_PREVIEW_MAG` and the badge says so.
         """
-        img = self._host_qimage()
-        if img is None:
-            return
         rect = self._content_view_rect()
         if rect.isEmpty() or not self._view_rect.contains(self._mouse_pos):
             return
-
-        # Buffer px per screen px: the loupe works in buffer space, not content space.
-        scale = img.width() / self._view_rect.width()
-        cx = (self._mouse_pos.x() - self._view_rect.x()) * scale
-        cy = (self._mouse_pos.y() - self._view_rect.y()) * scale
-        side = 2.0 * _LOUPE_RADIUS_PX / _LOUPE_MAG
-        src = loupe_src_rect(img.width(), img.height(), cx, cy, side)
-        dest = QRectF(
-            self._mouse_pos.x() - _LOUPE_RADIUS_PX,
-            self._mouse_pos.y() - _LOUPE_RADIUS_PX,
-            2.0 * _LOUPE_RADIUS_PX,
-            2.0 * _LOUPE_RADIUS_PX,
-        )
+        mx, my = self._mouse_pos.x(), self._mouse_pos.y()
+        export_side = 2.0 * _LOUPE_RADIUS_PX * self.devicePixelRatioF()
+        view = self.state.export_view
+        # Export pixels stand in only for the print: a peek or the uncropped tool view is another frame.
+        on_print = self.state.peek_frame is None and not self.state.canvas_value("crop_preview_full")
+        shows_export = bool(self.state.canvas_value("export_view"))
+        if shows_export or view is None or not on_print:
+            img, buf = self._host_qimage(), self._host_buffer()
+            if img is None:
+                return
+            if shows_export:
+                side, tail = export_side, tr("export {width} × {height} px", width=img.width(), height=img.height())
+            else:
+                side = 2.0 * _LOUPE_RADIUS_PX / _LOUPE_PREVIEW_MAG
+                tail = tr("rendering export…") if on_print else tr("preview res")
+            # Buffer px per screen px: the loupe works in buffer space, not content space.
+            scale = img.width() / self._view_rect.width()
+            cx, cy = (mx - self._view_rect.x()) * scale, (my - self._view_rect.y()) * scale
+            src = loupe_src_rect(img.width(), img.height(), cx, cy, side)
+        else:
+            buf = view["buffer"]
+            h, w = buf.shape[:2]
+            cx, cy = export_loupe_center((mx - rect.x()) / rect.width(), (my - rect.y()) / rect.height(), view["content_rect"], w, h)
+            src = loupe_src_rect(w, h, cx, cy, export_side)
+            x0, y0 = int(src.x()), int(src.y())
+            patch = np.ascontiguousarray(buf[y0 : y0 + int(src.height()), x0 : x0 + int(src.width())])
+            img = ImageConverter.to_qimage(patch, self._display_cs, self._monitor_icc_bytes, self._proof)
+            src = QRectF(0.0, 0.0, img.width(), img.height())
+            buf = patch
+            tail = tr("export {width} × {height} px", width=w, height=h)
+        dest = QRectF(mx - _LOUPE_RADIUS_PX, my - _LOUPE_RADIUS_PX, 2.0 * _LOUPE_RADIUS_PX, 2.0 * _LOUPE_RADIUS_PX)
 
         painter.save()
         clip = QPainterPath()
@@ -1945,18 +2007,13 @@ class CanvasOverlay(QWidget):
         painter.drawEllipse(dest)
 
         acutance = 0.0
-        host = self._host_buffer()
-        if host is not None:
+        if buf is not None:
             x0, y0 = int(src.x()), int(src.y())
-            x1, y1 = int(src.right()), int(src.bottom())
-            acutance = loupe_acutance(host[y0:y1, x0:x1])
-        label = (
-            tr("acutance {acutance:.1f} · full res", acutance=acutance)
-            if self.state.hq_preview
-            else tr("acutance {acutance:.1f} · preview res", acutance=acutance)
-        )
+            acutance = loupe_acutance(buf[y0 : y0 + int(src.height()), x0 : x0 + int(src.width())])
+        label = tr("acutance {acutance:.1f} · {detail}", acutance=acutance, detail=tail)
 
-        badge = QRectF(dest.center().x() - 96.0, dest.bottom() + 6.0, 192.0, _LOUPE_BADGE_H)
+        badge_w = painter.fontMetrics().horizontalAdvance(label) + 2 * THEME.space_lg
+        badge = QRectF(dest.center().x() - badge_w / 2.0, dest.bottom() + 6.0, badge_w, _LOUPE_BADGE_H)
         painter.setBrush(with_alpha(THEME.mark_shadow, 170))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(badge, THEME.radius_md, THEME.radius_md)
@@ -2172,10 +2229,10 @@ class CanvasOverlay(QWidget):
             keys = [key for key, _ in papers]
             shown = keys.index(exposure.paper_profile) if exposure.paper_profile in keys else 0
             if self._paper_grid_up():
-                self._draw_cell_labels(painter, patches, [profile.short for _, profile in papers], shown)
+                self._draw_cell_labels(painter, patches, [tr(profile.short) for _, profile in papers], shown)
                 return
             # Only the band's own axis carries its name.
-            pairs = [(profile.short, "") for _, profile in papers]
+            pairs = [(tr(profile.short), "") for _, profile in papers]
             current = (0, shown)
         elif self.state.test_strip_kind == "color":
             # :+g so a fractional step prints as one rather than rounding away.
@@ -2366,7 +2423,7 @@ class CanvasOverlay(QWidget):
         h_ir, w_ir = ir.shape[:2]
         map_x = (uv_grid[..., 0] * (w_ir - 1)).astype(np.float32)
         map_y = (uv_grid[..., 1] * (h_ir - 1)).astype(np.float32)
-        remapped = cv2.remap(np.ascontiguousarray(ir, dtype=np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR)
+        remapped = negpy_core.remap(np.ascontiguousarray(ir, dtype=np.float32), map_x, map_y, border="constant")
         gray = np.ascontiguousarray((np.clip(remapped, 0.0, 1.0) * 255.0).astype(np.uint8))
         gh, gw = gray.shape[:2]
         img = QImage(gray.data, gw, gh, gw, QImage.Format.Format_Grayscale8).copy()
@@ -2404,7 +2461,7 @@ class CanvasOverlay(QWidget):
         h_m, w_m = mask.shape[:2]
         map_x = (uv_grid[..., 0] * (w_m - 1)).astype(np.float32)
         map_y = (uv_grid[..., 1] * (h_m - 1)).astype(np.float32)
-        remapped = cv2.remap(np.ascontiguousarray(mask, dtype=np.float32), map_x, map_y, interpolation=cv2.INTER_NEAREST)
+        remapped = negpy_core.remap(np.ascontiguousarray(mask, dtype=np.float32), map_x, map_y, "nearest", "constant")
         img = _tint_qimage([(remapped > 0.5, color)], _IR_CORRECTED_ALPHA)
         if len(self._wash_cache) > 8:  # drop stale ids from prior frames
             self._wash_cache.clear()
@@ -2464,18 +2521,87 @@ class CanvasOverlay(QWidget):
     def _hit_test_crop_corner(self, pos: QPointF, corners: Dict[str, QPointF]) -> Optional[str]:
         return hit_resize_handle(pos, corners)
 
-    def _crop_edge_midpoint_screen_points(self) -> Optional[Dict[str, QPointF]]:
+    def _crop_edge_handle_screen_points(self) -> Optional[Dict[str, QPointF]]:
         if self._crop_rect_norm is None or self._view_rect.isEmpty() or self.state.config.geometry.autocrop_ratio != "Free":
             return None
         corners = self._crop_corner_screen_points()
         if corners is None:
             return None
-        return {
-            "top": (corners["tl"] + corners["tr"]) / 2.0,
-            "bottom": (corners["bl"] + corners["br"]) / 2.0,
-            "left": (corners["tl"] + corners["bl"]) / 2.0,
-            "right": (corners["tr"] + corners["br"]) / 2.0,
+
+        edge_ends = {
+            "top": (corners["tl"], corners["tr"]),
+            "bottom": (corners["bl"], corners["br"]),
+            "left": (corners["tl"], corners["bl"]),
+            "right": (corners["tr"], corners["br"]),
         }
+        rotation_handles = self._crop_rotation_handle_points() or {}
+        reserved = [
+            *((point, _CROP_HANDLE_PX) for point in corners.values()),
+            *((point, _ROT_HANDLE_RADIUS_PX) for point in rotation_handles.values()),
+        ]
+        result = {}
+
+        for name, (start, end) in edge_ends.items():
+            horizontal = name in ("top", "bottom")
+            fixed = start.y() if horizontal else start.x()
+            limit = float(self.width() if horizontal else self.height())
+            fixed_limit = float(self.height() if horizontal else self.width())
+            if fixed < 0.0 or fixed > fixed_limit:
+                continue
+
+            # Only the part of an edge inside the viewport can hold its handle.
+            start_along = start.x() if horizontal else start.y()
+            end_along = end.x() if horizontal else end.y()
+            midpoint = (start_along + end_along) / 2.0
+            visible_low = max(0.0, min(start_along, end_along))
+            visible_high = min(limit, max(start_along, end_along))
+            if visible_low > visible_high:
+                continue
+
+            # Prefer a visible bar with a small border gap, then relax the gap if needed.
+            inset = _CROP_HANDLE_PX
+            for margin in (inset, 0.0):
+                low = max(visible_low, margin)
+                high = min(visible_high, limit - margin)
+                if low > high:
+                    continue
+                available = [(low, high)]
+
+                # Keep edge handles clear of corner and rotation-handle grab radii.
+                for point, other_radius in reserved:
+                    across = (fixed - point.y()) if horizontal else (fixed - point.x())
+                    combined_radius = _CROP_HANDLE_PX + other_radius
+                    if abs(across) > combined_radius:
+                        continue
+                    along = point.x() if horizontal else point.y()
+                    half_width = math.sqrt(max(0.0, combined_radius**2 - across**2))
+                    blocked_start = along - half_width - 1e-3
+                    blocked_end = along + half_width + 1e-3
+                    remaining = []
+                    for low, high in available:
+                        if blocked_end < low or blocked_start > high:
+                            remaining.append((low, high))
+                        else:
+                            if blocked_start > low:
+                                remaining.append((low, min(high, blocked_start)))
+                            if blocked_end < high:
+                                remaining.append((max(low, blocked_end), high))
+                    available = remaining
+                    if not available:
+                        break
+
+                if not available:
+                    continue
+
+                # Keep the midpoint when possible; otherwise use the nearest safe position.
+                along = min(
+                    (min(max(midpoint, low), high) for low, high in available),
+                    key=lambda value: (abs(value - midpoint), value),
+                )
+                result[name] = QPointF(along, fixed) if horizontal else QPointF(fixed, along)
+                break
+
+        return result
 
     def _hit_test_crop_edge(self, pos: QPointF, edges: Dict[str, QPointF]) -> Optional[str]:
         return hit_resize_handle(pos, edges)
@@ -2537,7 +2663,7 @@ class CanvasOverlay(QWidget):
         if corner is not None:
             self.setCursor(resize_cursor(corner))
             return
-        edges = self._crop_edge_midpoint_screen_points()
+        edges = self._crop_edge_handle_screen_points()
         edge = self._hit_test_crop_edge(pos, edges) if edges else None
         if edge is not None:
             self.setCursor(resize_cursor(edge))
@@ -2654,7 +2780,12 @@ class CanvasOverlay(QWidget):
 
         self._draw_crop_guides(painter, QRectF(corners["tl"], corners["br"]))
 
-        draw_resize_handles(painter, corners, self._crop_edge_midpoint_screen_points())
+        draw_resize_handles(
+            painter,
+            corners,
+            self._crop_edge_handle_screen_points(),
+            QRectF(0.0, 0.0, float(self.width()), float(self.height())),
+        )
 
         self._draw_rotation_handles(painter, corners)
 
@@ -2876,11 +3007,12 @@ class CanvasOverlay(QWidget):
         path = self.state.current_file_path
         return os.path.basename(path) if path else ""
 
-    def _recipe_lines(self) -> List[str]:
+    def recipe(self, *, brief: bool = False, with_frame: bool = True) -> List[str]:
+        """The print recipe with the metered values the sliders show."""
         conf = self.state.config
         meters = self.state.auto_meters.get(self.state.current_file_hash or "", {})
-        exposure = replace(conf.exposure, **shown_values(conf, meters))
-        return recipe_lines(exposure, conf.local, conf.finish, frame=self._frame_name())
+        exposure = replace(printed_exposure(conf.process, conf.exposure), **shown_values(conf, meters))
+        return recipe_lines(exposure, conf.local, conf.finish, frame=self._frame_name() if with_frame else "", brief=brief)
 
     def _draw_printing_notes(self, painter: QPainter) -> None:
         """The printer's marked-up work print: hatched burns, open dodges, ±stop badges,
@@ -2894,7 +3026,7 @@ class CanvasOverlay(QWidget):
             if mask.enabled and len(ctrl) >= min_points(mask.shape)
         ]
         paint_map(painter, polys, palette_for(self.state.color_vision).dodge_burn)
-        paint_card(painter, QPointF(rect.x() + _NOTES_CARD_INSET_PX, rect.y() + _NOTES_CARD_TOP_PX), self._recipe_lines())
+        paint_card(painter, QPointF(rect.x() + _NOTES_CARD_INSET_PX, rect.y() + _NOTES_CARD_TOP_PX), self.recipe())
 
     def printing_notes_sheet(self) -> Optional[QImage]:
         """The exportable notes sheet: the frame the canvas rendered, the map baked on
@@ -2914,7 +3046,7 @@ class CanvasOverlay(QWidget):
             self._content_rect,
             self.state.config.local,
             uv_grid,
-            self._recipe_lines(),
+            self.recipe(),
             palette_for(self.state.color_vision).dodge_burn,
             self.state.config.exposure.grade,
         )
@@ -3242,7 +3374,7 @@ class CanvasOverlay(QWidget):
             self.setCursor(Qt.CursorShape.SizeFDiagCursor if corner in ("tl", "br") else Qt.CursorShape.SizeBDiagCursor)
             return
 
-        edges = self._crop_edge_midpoint_screen_points()
+        edges = self._crop_edge_handle_screen_points()
         edge = self._hit_test_crop_edge(pos, edges) if edges else None
         if edge is not None:
             self._crop_drag_mode = "edge"
@@ -3630,6 +3762,9 @@ class CanvasOverlay(QWidget):
         elif self._tool_mode == ToolMode.CROP_MANUAL:
             self._end_crop_drag()
             self.crop_confirmed.emit()
+        elif self._tool_mode == ToolMode.ANALYSIS_DRAW:
+            self._end_analysis_drag()
+            self.analysis_confirmed.emit()
         elif self._tool_mode == ToolMode.ZONE_PLACE and self.state.zone_pins:
             self.zone_placement_confirmed.emit()
 

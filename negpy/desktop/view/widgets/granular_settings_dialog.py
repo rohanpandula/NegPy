@@ -11,11 +11,12 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from negpy.desktop.settings_catalog import SettingRow, catalog_sections
+from negpy.desktop.settings_catalog import CATALOG, SettingRow, catalog_sections
 from negpy.desktop.view.styles.templates import (
     field_label,
     hint_label,
@@ -33,6 +34,22 @@ from negpy.desktop.view.widgets.dialog_geometry import remember_dialog_geometry
 
 def _triplet(values) -> str:
     return " / ".join(f"{v:g}" for v in values)
+
+
+def _value_row(box: QPushButton, value: str = "") -> QWidget:
+    """A toggle and its value. Every row splits its width alike, so the toggles line up whatever the value."""
+    line = QWidget()
+    layout = QHBoxLayout(line)
+    layout.setContentsMargins(0, 0, 0, 0)
+    val = QLabel(value)
+    # A value too long for its third of the row shows its end; the tooltip holds all of it.
+    val.setToolTip(value)
+    val.setStyleSheet(f"color: {THEME.text_hint};")
+    val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    for widget, stretch in ((box, 2), (val, 1)):
+        widget.setSizePolicy(QSizePolicy.Policy.Ignored, widget.sizePolicy().verticalPolicy())
+        layout.addWidget(widget, stretch)
+    return line
 
 
 def build_scope_row(sel_count: int, roll_count: int, show_current: bool = False) -> tuple[QHBoxLayout, SegmentedChoice]:
@@ -62,8 +79,8 @@ def build_scope_row(sel_count: int, roll_count: int, show_current: bool = False)
 class GranularSettingsDialog(QDialog):
     """Per-setting picker for paste / apply-to-many. Lists one collapsible section
     per edit area, each setting with a toggle and its value. Settings still at
-    their default are built but hidden until "Show unchanged settings" — they must
-    stay pickable so a roll can be reset back to a default value (#656). Reuses the
+    their default are built but hidden until "Show Defaults": they stay
+    pickable so a roll can be reset to a default value (#656). Reuses the
     shortcut-editor's CollapsibleSection look."""
 
     def __init__(
@@ -78,6 +95,7 @@ class GranularSettingsDialog(QDialog):
         roll_count: int = 0,
         ask_name: bool = False,
         exclude_sections: frozenset[str] = frozenset(),
+        exclude_rows: frozenset[str] = frozenset(),
         show_current: bool = False,
         show_apply_mode: bool = False,
         preselect_ids: frozenset[str] | None = None,
@@ -129,7 +147,7 @@ class GranularSettingsDialog(QDialog):
         if show_apply_mode:
             root.addLayout(self._build_mode_row())
         root.addLayout(self._build_checks_row())
-        root.addWidget(self._build_sections(source_cfg, bounds_mode, exclude_sections), 1)
+        root.addWidget(self._build_sections(source_cfg, bounds_mode, exclude_sections, exclude_rows), 1)
         root.addLayout(self._build_footer(ask_name))
 
         self._apply_visibility()
@@ -163,7 +181,7 @@ class GranularSettingsDialog(QDialog):
         check_none = labeled_action("", tr("All Off"), tr("Turn off every listed setting"))
         check_none.clicked.connect(lambda: self._set_all_checked(False))
         self._show_unchanged = labeled_toggle(
-            "fa5s.eye", tr("Show Unchanged"), False, tr("List settings still at their default, so they can be applied too")
+            "fa5s.eye", tr("Show Defaults"), False, tr("List settings still at their default, so they can be applied too")
         )
         self._show_unchanged.toggled.connect(self._apply_visibility)
         self._show_unchanged.setVisible(self._preselect_ids is None)
@@ -173,7 +191,9 @@ class GranularSettingsDialog(QDialog):
         row.addWidget(self._show_unchanged)
         return row
 
-    def _build_sections(self, source_cfg, bounds_mode: str, exclude_sections: frozenset[str] = frozenset()) -> QScrollArea:
+    def _build_sections(
+        self, source_cfg, bounds_mode: str, exclude_sections: frozenset[str] = frozenset(), exclude_rows: frozenset[str] = frozenset()
+    ) -> QScrollArea:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -184,7 +204,8 @@ class GranularSettingsDialog(QDialog):
 
         pick_mode = self._preselect_ids is not None
         for title, rows in catalog_sections(source_cfg):
-            if title in exclude_sections:
+            rows = [entry for entry in rows if entry[0].id not in exclude_rows]
+            if title in exclude_sections or not rows:
                 continue
             edited_count = sum(1 for _r, _v, edited in rows if edited)
             section = CollapsibleSection(tr(title), expanded=not pick_mode, select=pick_mode)
@@ -219,21 +240,14 @@ class GranularSettingsDialog(QDialog):
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(THEME.space_xs)
         for row, value, edited in rows:
-            # One widget per row (not a grid) so an unchanged row hides as a unit.
-            line = QWidget()
-            line_layout = QHBoxLayout(line)
-            line_layout.setContentsMargins(0, 0, 0, 0)
             label = tr(row.label)
             box = tool_toggle("", label, tr("Include {value}", value=label), align_left=True)
             box.setChecked(row.id in self._preselect_ids if self._preselect_ids is not None else edited)
             box.toggled.connect(self._update_apply_enabled)
             box.toggled.connect(self._refresh_section_states)
+            # One widget per row (not a grid) so an unchanged row hides as a unit.
+            line = _value_row(box, value)
             self._checks.append((box, row, edited, line))
-            val = QLabel(value)
-            val.setStyleSheet(f"color: {THEME.text_hint};")
-            val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            line_layout.addWidget(box, 1)
-            line_layout.addWidget(val)
             col.addWidget(line)
         return body
 
@@ -245,24 +259,19 @@ class GranularSettingsDialog(QDialog):
         self._bounds_color = tool_toggle("", tr("Color Balance"), tr("Take the per-channel color balance from this frame"), align_left=True)
         for box in (self._bounds_luma, self._bounds_color):
             box.toggled.connect(self._update_apply_enabled)
-            col.addWidget(box)
+            col.addWidget(_value_row(box))
         return body
 
     def _build_local_bounds_row(self, process) -> QWidget:
         """The source frame's own metered bounds, as one opt-out row: they are not
         catalog fields, so they cannot be listed with the rest."""
-        body = QWidget()
-        row = QHBoxLayout(body)
-        row.setContentsMargins(0, 0, 0, 0)
         label = tr("Copied frame's bounds (locked)") if process.lock_bounds else tr("Copied frame's bounds")
         self._bounds_local = tool_toggle("", label, tr("Apply the copied frame's own metered bounds"), align_left=True)
         self._bounds_local.setChecked(True)
         self._bounds_local.toggled.connect(self._update_apply_enabled)
-        val = QLabel(tr("{value} → {value1}", value=_triplet(process.local_floors), value1=_triplet(process.local_ceils)))
-        val.setStyleSheet(f"color: {THEME.text_hint};")
-        row.addWidget(self._bounds_local, 1)
-        row.addWidget(val)
-        return body
+        return _value_row(
+            self._bounds_local, tr("{value} → {value1}", value=_triplet(process.local_floors), value1=_triplet(process.local_ceils))
+        )
 
     def _build_footer(self, ask_name: bool = False) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -349,6 +358,12 @@ class GranularSettingsDialog(QDialog):
         for box, row, _edited, _line in self._checks:
             box.setChecked(row.id in wanted)
 
+    def uncheck_rows(self, row_ids) -> None:
+        """Start these rows off; the user can still turn them on."""
+        for box, row, _edited, _line in self._checks:
+            if row.id in row_ids:
+                box.setChecked(False)
+
     def limit_to_rows(self, row_ids) -> None:
         """Show only these rows, for a picker opened from one section's own header. The
         rest leave _checks entirely, so All On and the Apply gate never see them."""
@@ -366,11 +381,18 @@ class GranularSettingsDialog(QDialog):
         # what is left rather than over what it was built with.
         kept_edited = {row.id for _box, row, edited, _line in kept if edited}
         rebuilt = []
+        rebuilt_ids = []
         for (section, _old), ids in zip(self._sections, self._section_ids):
+            # A section with no row left has nothing for Show Defaults to list.
+            if not wanted.intersection(ids):
+                section.setVisible(False)
+                continue
             count = sum(1 for i in ids if i in kept_edited)
             section.set_modified(count)
             rebuilt.append((section, count))
+            rebuilt_ids.append(ids)
         self._sections = rebuilt
+        self._section_ids = rebuilt_ids
         self._apply_visibility()
         self._update_apply_enabled()
 
@@ -495,6 +517,11 @@ def open_sync_bounds_dialog(parent, session) -> None:
         session.sync_selected_settings([], dlg.bounds_flags(), dlg.scope())
 
 
+# One frame's placement on its film: the full picker starts these off, so a copy to the roll
+# never crops or turns every frame alike by default.
+_PLACEMENT_ROW_IDS = frozenset({"geometry.crop_rect"} | {r.id for title, rows in CATALOG if title == "Straighten" for r in rows})
+
+
 def open_apply_dialog(parent, session, rows=None, title: str = "") -> tuple[list, str] | None:
     """Apply the active frame's settings to the selection or the whole roll.
 
@@ -527,6 +554,10 @@ def open_apply_dialog(parent, session, rows=None, title: str = "") -> tuple[list
     )
     if rows is not None:
         dlg.limit_to_rows([r.id for r in rows])
+        # One card lists every row: a value set back to its default must reach the roll too.
+        dlg.show_unchanged_settings()
+    else:
+        dlg.uncheck_rows(_PLACEMENT_ROW_IDS)
     if title:
         dlg.setWindowTitle(title)
     if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -700,6 +731,8 @@ def open_paste_dialog(parent, controller) -> None:
     dlg = GranularSettingsDialog(parent, state.clipboard, tr("clipboard"), bounds_mode=bounds_mode, repo=session.repo)
     if card_rows is not None:
         dlg.limit_to_rows([r.id for r in card_rows])
+        if state.clipboard_whole_card:
+            dlg.set_checked_rows([r.id for r in card_rows])
     if dlg.exec() == QDialog.DialogCode.Accepted:
         session.apply_pasted_fields(dlg.selected(), include_bounds=dlg.paste_bounds())
 
@@ -708,11 +741,11 @@ def open_sticky_dialog(parent, controller) -> None:
     """Pick which settings carry onto a freshly-opened file. Values shown are the last
     saved edit's, so the list reads as what would actually carry."""
     from negpy.domain.models import WorkspaceConfig
-    from negpy.desktop.sticky import load_sticky_config, load_sticky_rows, save_sticky_rows
+    from negpy.desktop.sticky import ALWAYS_STICKY_ROW_IDS, load_sticky_config, load_sticky_rows, save_sticky_rows
 
     repo = controller.session.repo
     source = load_sticky_config(repo) or WorkspaceConfig()
     chosen = frozenset(r.id for r in load_sticky_rows(repo))
-    dlg = GranularSettingsDialog(parent, source, "", preselect_ids=chosen, repo=repo)
+    dlg = GranularSettingsDialog(parent, source, "", preselect_ids=chosen, exclude_rows=ALWAYS_STICKY_ROW_IDS, repo=repo)
     if dlg.exec() == QDialog.DialogCode.Accepted:
         save_sticky_rows(repo, dlg.selected_ids())

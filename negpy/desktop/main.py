@@ -21,21 +21,22 @@ from negpy.services.assets.gear import GearProfiles
 from negpy.services.assets.migrations.gear_presets import migrate_gear_presets
 from negpy.services.assets.migrations.normalization_roll import migrate_legacy_normalization_rolls
 from negpy.services.assets.migrations.positive_auto import migrate_auto_meter_for_positive_frames
+from negpy.services.assets.migrations.source_color import migrate_bw_source_color
 from negpy.services.assets.migrations.roll_fields import (
     migrate_auto_crop_roll_locks,
     migrate_baseline_card_split,
     migrate_cast_removal_to_frames,
     migrate_crop_to_frames,
+    migrate_film_card_source_encoding,
     migrate_linear_raw_card_split,
     migrate_new_roll_field_locks,
-    migrate_paper_card_split,
+    migrate_drop_section_pushes,
 )
 from negpy.kernel.system.config import APP_CONFIG, BASE_USER_DIR
 from negpy.kernel.system.logging import get_logger, setup_logging
 from negpy.kernel.system.override import apply as apply_override
 from negpy.kernel.system.override import apply_stored as apply_stored_override
 from negpy.kernel.system.override import load_or_create as load_override
-from negpy.kernel.system.parallel import configure_cpu_parallel, parallel_enabled, resolve_cpu_parallel, set_parallel_enabled
 from negpy.kernel.system.paths import get_resource_path
 
 logger = get_logger(__name__)
@@ -66,11 +67,17 @@ def _filter_qt_messages(mode, context, message: str) -> None:
 
 class AppEventFilter(QObject):
     """The app-wide event rules, in one filter so each event crosses into Python once. Combo and
-    spin boxes never take the wheel, every tooltip wraps (Qt never wraps plain text), and an
-    icon-only button takes its tooltip's first clause as its accessible name."""
+    spin boxes never take the wheel, every tooltip wraps (Qt never wraps plain text), an
+    icon-only button takes its tooltip's first clause as its accessible name, and a macOS window
+    takes the theme's background (``mac_window``)."""
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         kind = event.type()
+        if kind == QEvent.Type.Show and isinstance(obj, QWidget):
+            from negpy.desktop.view.mac_window import paint_window_background
+
+            paint_window_background(obj)
+            return False
         if kind == QEvent.Type.Wheel and isinstance(obj, (QComboBox, QAbstractSpinBox)):
             event.ignore()
             return True
@@ -216,33 +223,24 @@ def _bootstrap_environment() -> None:
     GearProfiles.ensure_user_dir()
 
 
-def _offer_to_disable_cpu_parallel(repo, parent) -> None:
-    """The previous run had multi-core kernels on and did not exit cleanly. Say so.
+def _run_headless_render(launch, override_cfg) -> int:
+    """``--render``: no window, no hand-off, no database writes. The saved performance settings
+    apply when the settings database exists, as they do for a normal start."""
+    from PyQt6.QtCore import QCoreApplication
 
-    Numba's workqueue threading layer terminates the process on concurrent entry, with no
-    Python exception to catch and nothing written to the log, so the app cannot report the
-    crash as it happens — only notice afterwards that the last run never finished. Without
-    this the setting is un-diagnosable: a user turns it on, hits an abort weeks later, and
-    reports a crash nobody can connect to it.
-    """
-    from PyQt6.QtWidgets import QMessageBox
+    from negpy.desktop.headless import run_render
 
-    box = QMessageBox(parent)
-    box.setIcon(QMessageBox.Icon.Warning)
-    box.setWindowTitle(tr("NegPy Closed Unexpectedly"))
-    box.setText(tr("The last session ended unexpectedly with multi-core CPU rendering turned on."))
-    box.setInformativeText(
-        tr(
-            "That setting is the most likely cause. Turning it off costs some speed on merges "
-            "and exports, and is the safe setting.\n\nTurn multi-core CPU rendering off?"
-        )
-    )
-    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-    box.setDefaultButton(QMessageBox.StandardButton.Yes)
-    if box.exec() == QMessageBox.StandardButton.Yes:
-        repo.save_global_setting("cpu_parallel", False)
-        set_parallel_enabled(False)
-        logger.warning("CPU parallel kernels disabled after an unclean shutdown")
+    apply_override(override_cfg, APP_CONFIG)
+    if os.path.isfile(APP_CONFIG.settings_db_path) and os.path.isfile(APP_CONFIG.edits_db_path):
+        repo = StorageRepository(APP_CONFIG.edits_db_path, APP_CONFIG.settings_db_path)
+        apply_stored_override(override_cfg, APP_CONFIG, repo.get_global_setting)
+    app = QCoreApplication(sys.argv)
+    app.setApplicationName("NegPy")
+    try:
+        return run_render(launch)
+    except Exception:
+        logger.critical("Render stopped on an unhandled exception", exc_info=True)
+        return 1
 
 
 def main() -> None:
@@ -253,9 +251,23 @@ def main() -> None:
     setup_logging(level=override_cfg.log_level_int)
     _install_exception_hook()  # log unhandled slot exceptions to negpy.log instead of aborting
 
-    try:
-        os.environ["NUMBA_THREADING_LAYER"] = "workqueue"
+    from negpy.desktop.launch import LaunchArgsError, LaunchServer, hand_off, parse_launch_args, server_name
 
+    # Before any database opens: a second launch hands its files to the open window and exits.
+    try:
+        launch = parse_launch_args(sys.argv[1:])
+    except LaunchArgsError as error:
+        logger.error("NegPy did not start: %s", error)
+        print(f"NegPy: {error}", file=sys.stderr)
+        sys.exit(2)
+    if launch.render:
+        sys.exit(_run_headless_render(launch, override_cfg))
+    handoff_name = server_name(BASE_USER_DIR)
+    if hand_off(handoff_name, launch):
+        logger.info("Handed the launch paths to the running NegPy: %d", len(launch.paths))
+        sys.exit(0)
+
+    try:
         apply_override(override_cfg, APP_CONFIG)
 
         try:
@@ -290,18 +302,6 @@ def main() -> None:
         if override_cfg.low_vram_export_tiling is None:
             APP_CONFIG.low_vram_export_tiling = bool(repo.get_global_setting("low_vram_export_tiling", False))
 
-        # Multi-core Numba kernels: override.toml, then the saved setting, then the platform
-        # default (off on macOS). Read before the flags below are overwritten.
-        prev_clean_exit = bool(repo.get_global_setting("clean_shutdown", True))
-        prev_run_parallel = bool(repo.get_global_setting("cpu_parallel_active", False))
-        stored_parallel = repo.get_global_setting("cpu_parallel", None)
-        configure_cpu_parallel(resolve_cpu_parallel(APP_CONFIG.cpu_parallel, None if stored_parallel is None else bool(stored_parallel)))
-        # Numba's workqueue layer aborts the process outright on concurrent entry, with no
-        # exception, no dialog and nothing in the log. A marker is the only way an abort can
-        # later be attributed to this setting rather than reported as a mystery.
-        repo.save_global_setting("clean_shutdown", False)
-        repo.save_global_setting("cpu_parallel_active", parallel_enabled())
-
         # Resolve flat-field gains by profile id from the on-disk store, which keeps the numpy
         # logic layer free of any storage dependency, then migrate any legacy DB-backed profiles
         # into that store.
@@ -313,13 +313,15 @@ def main() -> None:
         migrate_auto_meter_for_positive_frames(repo)
         migrate_legacy_slide_cast_removal(repo)
         migrate_baseline_card_split(repo)
-        migrate_paper_card_split(repo)
+        migrate_drop_section_pushes(repo)
         migrate_linear_raw_card_split(repo)
         migrate_new_roll_field_locks(repo)
         migrate_cast_removal_to_frames(repo)
         migrate_auto_crop_roll_locks(repo)
         migrate_crop_to_frames(repo)
+        migrate_film_card_source_encoding(repo)
         migrate_stale_frame_bounds(repo)
+        migrate_bw_source_color(repo)
 
         scale = float(repo.get_global_setting("ui_scale", 1.0) or 1.0)
         scale = max(0.8, min(1.2, scale))
@@ -352,13 +354,14 @@ def main() -> None:
         controller = AppController(session_manager)
 
         window = MainWindow(controller)
-        if prev_clean_exit is False and prev_run_parallel:
-            _offer_to_disable_cpu_parallel(repo, window)
+        launch_server = LaunchServer(handoff_name, app)
+        launch_server.received.connect(window.open_launch_request)
+        if launch.paths:
+            window.open_launch_request(launch)
         window.show()
 
         exit_code = app.exec()
         controller.cleanup()
-        repo.save_global_setting("clean_shutdown", True)
         # PyQt's at-exit cleanup walks sip's wrapper map while it deletes these, and the Python
         # code their destructors run (event filters, the proxy style) can reallocate the map.
         for widget in [w for w in app.topLevelWidgets() if w.parent() is None and sip.ispyowned(w)]:

@@ -4,6 +4,8 @@ Every shortcut, including the slider steps, can be changed in the app. Press `?`
 
 A slider shortcut reports its new value in the canvas HUD, so you can keep a control on a hidden tab and still read what you set.
 
+Hold a slider shortcut to move faster. The step doubles after a short hold and becomes five times the set step after a longer one. Release the key and tap for a fine adjustment.
+
 A control that the current mode or a lock has retired does not move by keyboard. Temperature on a B&W frame is an example: the shortcut changes nothing, and the HUD shows the control name instead of a value. A control on another tab, in a collapsed section or behind a closed panel still works.
 
 `Ctrl` in this list is `⌘` on macOS. The app writes each key the way your platform writes it, so a menu, a tooltip and the overlay show `⇧⌘C` there and `Ctrl + Shift + C` elsewhere.
@@ -53,6 +55,7 @@ until **Copy to next** or **Apply to roll / session** is used.
 | `Ctrl + R` | Toggle analysis region draw |
 | `M` | Peek flat scan (digital intermediate); hold to peek only while down |
 | `N` | Peek negative (source as loaded); hold to peek only while down |
+| `U` | Peek the roll average; hold to peek only while down |
 | `P` | Peek the camera's embedded preview; hold to peek only while down |
 | `Shift + Z` | Adams zone overlay |
 | `Shift + T` | Density × grade test strip |
@@ -61,7 +64,7 @@ until **Copy to next** or **Apply to roll / session** is used.
 | `Shift + N` | Printing notes (dodge/burn map + print recipe) |
 | `Shift + I` | Probe at cursor (zone, print density and ΔD beside the pointer) |
 | `Shift + P` | Soft proof the print on screen |
-| `Esc` | Leave the current view (peek, split, strip, zone overlay) or cancel the active tool |
+| `Esc` | Leave the current view (peek, split, strip, zone overlay) or cancel the active tool; Crop and Draw Region undo their changes |
 
 ## Geometry
 | Key | Action |
@@ -109,11 +112,19 @@ until **Copy to next** or **Apply to roll / session** is used.
 | `Q` / `A` | Increase / decrease **Print Density** (default step 0.01) |
 | `W` / `S` | Increase / decrease **ISO-R Grade** (default step 10 ISO-R) |
 | `Alt + T` / `Alt + Shift + T` | Increase / decrease **Toe** (default step 0.01) |
-| `Alt + Y` / `Alt + Shift + Y` | Increase / decrease **Toe Width** (default step 0.01) |
 | `Alt + U` / `Alt + Shift + U` | Increase / decrease **Shoulder** (default step 0.01) |
-| `Alt + I` / `Alt + Shift + I` | Increase / decrease **Shoulder Width** (default step 0.01) |
 | `Alt + P` / `Alt + Shift + P` | Increase / decrease **White Point** (default step 0.01) |
 | `Alt + O` / `Alt + Shift + O` | Increase / decrease **Black Point** (default step 0.01) |
+
+## Lab
+| Key | Action |
+|-----|--------|
+| `Alt + 2` / `Alt + Shift + 2` | Increase / decrease **Chroma Denoise** (default step 0.01) |
+| `Alt + 3` / `Alt + Shift + 3` | Increase / decrease **Chroma** (default step 0.01) |
+| `Alt + 5` / `Alt + Shift + 5` | Increase / decrease **CLAHE** (default step 0.01) |
+| `Alt + 6` / `Alt + Shift + 6` | Increase / decrease **Sharpening** (default step 0.01) |
+| `Alt + 7` / `Alt + Shift + 7` | Increase / decrease **Glow** (default step 0.01) |
+| `Alt + 8` / `Alt + Shift + 8` | Increase / decrease **Halation** (default step 0.01) |
 
 ## Actions
 | Key | Action |
@@ -135,16 +146,6 @@ until **Copy to next** or **Apply to roll / session** is used.
 | `Alt + N` / `Alt + Shift + N` | Increase / decrease **Luma Range Clip** (default step 1) |
 | `Alt + E` / `Alt + Shift + E` | Increase / decrease **Color Clip** (default step 1) |
 | `Alt + 1` / `Alt + Shift + 1` | Increase / decrease **Crosstalk** (default step 0.01) |
-
-## Lab
-| Key | Action |
-|-----|--------|
-| `Alt + 2` / `Alt + Shift + 2` | Increase / decrease **Chroma Denoise** (default step 0.01) |
-| `Alt + 3` / `Alt + Shift + 3` | Increase / decrease **Chroma** (default step 0.01) |
-| `Alt + 5` / `Alt + Shift + 5` | Increase / decrease **CLAHE** (default step 0.01) |
-| `Alt + 6` / `Alt + Shift + 6` | Increase / decrease **Sharpening** (default step 0.01) |
-| `Alt + 7` / `Alt + Shift + 7` | Increase / decrease **Glow** (default step 0.01) |
-| `Alt + 8` / `Alt + Shift + 8` | Increase / decrease **Halation** (default step 0.01) |
 
 ## Toning
 | Key | Action |

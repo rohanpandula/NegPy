@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Optional, Any, Callable, Tuple
 
 import numpy as np
@@ -17,6 +18,7 @@ from negpy.features.exposure.processor import (
     NormalizationProcessor,
     PhotometricProcessor,
 )
+from negpy.features.exposure.bw_filter import collapse_weights, plane_weights, printed_exposure
 from negpy.features.exposure.logic import expand_mask_plane
 from negpy.features.exposure.normalization import (
     contrast_mask_plane,
@@ -27,15 +29,18 @@ from negpy.features.exposure.normalization import (
     geometry_kwargs,
     normalized_roi,
 )
+from negpy.features.process.fade import fade_white_target, render_white_space, with_fade_white
 from negpy.features.process.hue import apply_hue_trim
-from negpy.features.process.models import ProcessMode
-from negpy.features.process.path import RenderPath, render_path
+from negpy.features.process.path import RenderPath, is_mono, render_path
+from negpy.features.transparency.logic import slide_exposure, slide_mono_weights
 from negpy.features.transparency.processor import TransferProcessor, TransparencyBaseProcessor
 from negpy.features.exposure.papers import effective_paper_profile
 from negpy.features.cyanotype.processor import CyanotypeProcessor
 from negpy.features.lith.processor import LithProcessor
 from negpy.features.sabattier.processor import SabattierProcessor
 from negpy.features.toning.processor import ToningProcessor
+from negpy.features.altprocess.models import AltProcess
+from negpy.features.process.models import FADE_RENDER_FIELDS, ProcessMode
 from negpy.features.lab.logic import apply_clahe
 from negpy.features.lab.processor import PhotoLabProcessor
 from negpy.features.finish.processor import FinishProcessor, rebate_tone
@@ -51,14 +56,21 @@ def base_processor(settings: WorkspaceConfig) -> Any:
     """The base stage's normalization: the negative's measured stretch, or a slide's fixed window."""
     if render_path(settings.process) is RenderPath.PRINT:
         return NormalizationProcessor(settings.process)
-    return TransparencyBaseProcessor(settings.process, settings.exposure.cast_removal_strength)
+    return TransparencyBaseProcessor(settings.process, slide_exposure(settings.process, settings.exposure).cast_removal_strength)
 
 
-def exposure_processor(settings: WorkspaceConfig) -> Any:
+def exposure_processor(settings: WorkspaceConfig, white_space: str = "") -> Any:
     """The exposure stage's curve: the print or a slide's transfer, or the Flat master on either base."""
     if settings.exposure.render_intent == RenderIntent.FLAT or render_path(settings.process) is RenderPath.PRINT:
-        return PhotometricProcessor(settings.exposure, settings.local)
-    return TransferProcessor(settings.exposure, settings.process.positive_source)
+        return PhotometricProcessor(
+            printed_exposure(settings.process, settings.exposure), settings.local, collapse_weights(settings.process, settings.exposure)
+        )
+    return TransferProcessor(
+        slide_exposure(settings.process, settings.exposure),
+        settings.process.positive_source,
+        fade_white_target(settings.process, white_space),
+        slide_mono_weights(settings.process, settings.exposure),
+    )
 
 
 def print_stages(settings: WorkspaceConfig, img: ImageBuffer, context: PipelineContext) -> ImageBuffer:
@@ -68,7 +80,8 @@ def print_stages(settings: WorkspaceConfig, img: ImageBuffer, context: PipelineC
     img = LithProcessor(settings.altproc, paper).process(img, context)
     img = CyanotypeProcessor(settings.altproc).process(img, context)
     img = SabattierProcessor(settings.altproc, paper).process(img, context)
-    return ToningProcessor(settings.toning, settings.altproc.alt_process).process(img, context)
+    alt = settings.altproc.alt_process if settings.process.process_mode == ProcessMode.BW else AltProcess.NONE
+    return ToningProcessor(settings.toning, alt, is_mono(settings.process)).process(img, context)
 
 
 _WEDGE_PATCH_PX = 16
@@ -232,12 +245,13 @@ class DarkroomEngine:
             settings.process.crosstalk_matrix,
             context.metrics.get("film_base"),  # the roll's picked base: the stage reads the densities above it
             settings.process.crosstalk_process,
+            *(getattr(settings.process, f) for f in FADE_RENDER_FIELDS),
             settings.process.lock_bounds,
             settings.process.use_cast_average,
             settings.process.locked_neutral_axis,
             distortion_k1,
             # The transparency branch meters its neutral axis only when Cast Removal is on.
-            settings.exposure.cast_removal_strength > 0.0,
+            slide_exposure(settings.process, settings.exposure).cast_removal_strength > 0.0,
             # Auto Density metering reads retuned targets from EXPOSURE_CONSTANTS, which no config
             # hash sees, so the revision keys them in. Re-running base sets pipeline_changed, so the
             # exposure stage follows.
@@ -258,20 +272,27 @@ class DarkroomEngine:
         # Built from the source and keyed on base, so the GPU calls the same helper and the slider re-runs only exposure.
         # Pre-trim bounds, as on the GPU: White/Black Point trims are a look, not the source.
         mask_bounds = context.metrics.get("pre_trim_bounds", context.metrics.get("final_bounds"))
-        if settings.exposure.contrast_mask != 0.0 and mask_bounds is not None:
+        # Print curve only, as Diffusion: the transfer curve and the Flat master take no plane.
+        if (
+            settings.exposure.contrast_mask_strength > 0.0
+            and mask_bounds is not None
+            and render_path(settings.process) is RenderPath.PRINT
+            and settings.exposure.render_intent != RenderIntent.FLAT
+        ):
             mask_roi = context.active_roi
-            mask_key = (source_hash, calculate_config_hash(base_key), mask_roi, current_img.shape[:2], settings.exposure.mask_spacer)
+            bw_weights = plane_weights(settings.process, settings.exposure)
+            mask_key = (source_hash, calculate_config_hash(base_key), mask_roi, current_img.shape[:2], bw_weights)
             if self._mask_plane is None or self._mask_plane[0] != mask_key:
                 plane, centre = contrast_mask_plane(
                     img,
                     mask_bounds,
                     effective_crosstalk_matrix(settings.process, settings.process.process_mode),
                     roi_norm=normalized_roi(mask_roi, current_img.shape[:2]),
-                    spacer=settings.exposure.mask_spacer,
+                    bw_weights=bw_weights,
                     **geometry_kwargs(settings.geometry, distortion_k1),
                 )
                 # Expanded here, not in the exposure stage: the slider re-runs that stage,
-                # and only the scalar moves with it.
+                # and only the coefficients move with it.
                 expanded = expand_mask_plane(plane, current_img.shape[:2], mask_roi)
                 self._mask_plane = None if expanded is None else (mask_key, expanded, centre)
             if self._mask_plane is not None:
@@ -291,13 +312,13 @@ class DarkroomEngine:
             and settings.exposure.render_intent != RenderIntent.FLAT
         ):
             diff_roi = context.active_roi
-            panchromatic = settings.process.process_mode == ProcessMode.BW
+            diff_weights = plane_weights(settings.process, settings.exposure)
             diff_key = (
                 source_hash,
                 calculate_config_hash(base_key),
                 diff_roi,
                 current_img.shape[:2],
-                panchromatic,
+                diff_weights,
             )
             # A None plane (an unmetered frame) is cached under its key like any other.
             cached = self._diffusion_plane
@@ -308,7 +329,7 @@ class DarkroomEngine:
                     roi_norm=normalized_roi(diff_roi, current_img.shape[:2]),
                     **geometry_kwargs(settings.geometry, distortion_k1),
                 )
-                plane = diffusion_plane(grid, diff_bounds, panchromatic)
+                plane = diffusion_plane(grid, diff_bounds, diff_weights)
                 cached = (diff_key, plane)
                 self._diffusion_plane = cached
             if cached[1] is not None:
@@ -317,7 +338,11 @@ class DarkroomEngine:
         timing.lap("diffusion")
 
         def run_exposure(img_in: ImageBuffer, ctx: PipelineContext) -> ImageBuffer:
-            img_out = exposure_processor(settings).process(img_in, ctx)
+            # The base stage reports a white it measured for itself (`resolve_fade_white`).
+            measured = replace(settings, process=with_fade_white(settings.process, ctx.metrics.get("fade_white")))
+            img_out = exposure_processor(
+                measured, render_white_space(settings.process, ctx.process_mode, ctx.cam_xyz, ctx.camera_wb)
+            ).process(img_in, ctx)
             # Rides this stage: it needs the print, and its own stage would re-run everything behind
             # it on a drag. Stays inside the flat intent below, being a capture fix, not a look.
             return apply_hue_trim(img_out, settings.process.hue_trim)
@@ -325,7 +350,13 @@ class DarkroomEngine:
         # Dodge/burn masks are print-exposure inputs, so they key this stage.
         current_img, pipeline_changed = self._run_stage(
             current_img,
-            (settings.exposure, settings.local, settings.process.hue_trim),
+            (
+                settings.exposure,
+                settings.local,
+                settings.process.hue_trim,
+                settings.process.slide_bw,
+                collapse_weights(settings.process, settings.exposure),
+            ),
             "exposure",
             run_exposure,
             context,
@@ -356,7 +387,7 @@ class DarkroomEngine:
             timing.lap("CLAHE")
 
             def run_lab(img_in: ImageBuffer, ctx: PipelineContext) -> ImageBuffer:
-                return PhotoLabProcessor(settings.lab).process(img_in, ctx)
+                return PhotoLabProcessor(settings.lab, is_mono(settings.process)).process(img_in, ctx)
 
             current_img, pipeline_changed = self._run_stage(current_img, settings.lab, "lab", run_lab, context, pipeline_changed)
             timing.lap("lab")

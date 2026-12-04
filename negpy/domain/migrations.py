@@ -17,6 +17,7 @@ there needs a done flag rather than a per-load equality check, since a load can'
 a legacy row from a value the user just saved.
 """
 
+import math
 from typing import Any, Dict
 
 # Old field name → new field name.
@@ -36,8 +37,6 @@ KEY_RENAMES: Dict[str, str] = {
     "density_saturation_trim_green": "dye_separation_trim_green",
     "density_saturation_trim_blue": "dye_separation_trim_blue",
     "use_colour_average": "use_color_average",
-    # The contrast mask's radius is named for the darkroom spacer, not for the blur.
-    "mask_blur": "mask_spacer",
     # An old save with True and no rect lands armed, so it resolves on the next render.
     "manual_crop_rect": "crop_rect",
     "auto_crop_enabled": "crop_from_auto",
@@ -50,6 +49,14 @@ KEY_RENAMES: Dict[str, str] = {
 DROPPED_KEYS: frozenset[str] = frozenset(
     {
         "flare",  # veiling-glare floor
+        "toe_width",  # Toe and Shoulder set the knee shape
+        "shoulder_width",
+        "toe_width_trim_red",
+        "toe_width_trim_green",
+        "toe_width_trim_blue",
+        "shoulder_width_trim_red",
+        "shoulder_width_trim_green",
+        "shoulder_width_trim_blue",
         "ir_inpaint_radius",  # IR stroke synthesis, replaced by score-weighted fill
         "ir_method",  # one IR reconstruction method left
         "auto_cast_removal",  # cast removal became always-on
@@ -74,6 +81,9 @@ DROPPED_KEYS: frozenset[str] = frozenset(
         # Optical-removal exclusions became strokes (dust_exclusion_strokes); the loose
         # patch list they replaced cannot be unpacked as one.
         "dust_exclusions",
+        # The Contrast Mask's blur scale (spacer); the tone mask's blur is fixed.
+        "mask_blur",
+        "mask_spacer",
         # Slide Normalize (a metered stretch through the print curve) was retired: every slide
         # renders through the transfer curve (migrate_flat_config reads it before this pop).
         "e6_normalize",
@@ -81,6 +91,8 @@ DROPPED_KEYS: frozenset[str] = frozenset(
         "sync_to_batch",
         # Narrowband and its bundled input profile became the Pakon print stock (migrate_flat_config).
         "narrowband_scan",
+        # Export sharpening: a resized export runs the Lab Sharpening at its final size instead.
+        "output_sharpen",
         # The pixel-grid contact sheet; the darkroom sheet keeps its settings app-wide, not per edit.
         "contact_sheet_cell_px",
         "contact_sheet_gap",
@@ -148,6 +160,12 @@ def migrate_flat_config(data: Dict[str, Any]) -> Dict[str, Any]:
             data["auto_exposure"] = data["auto_normalize_contrast"] = True
         elif not data.get("positive_source"):
             data["auto_exposure"] = data["auto_normalize_contrast"] = False
+
+    # The linear Contrast Mask (gamma ±0.5) became the one-way tone mask (strength 0..1). Its
+    # positive side maps across the range; the contrast boost (negative) has no equivalent.
+    if "contrast_mask" in data:
+        legacy = float(data.pop("contrast_mask") or 0.0)
+        data.setdefault("contrast_mask_strength", min(max(legacy, 0.0) / 0.5, 1.0))
 
     # True Black (BPC on) renamed to Paper Black with inverted polarity.
     if "true_black" in data:
@@ -224,6 +242,19 @@ def migrate_flat_config(data: Dict[str, Any]) -> Dict[str, Any]:
         and data.get("paper_profile", "neutral") == "neutral"
     ):
         data["paper_profile"] = "pakon"
+
+    # A print edit with toe_width set its knee softness by the widths, which Toe and Shoulder set now.
+    # Each slider takes the value that prints closest to its width's knee; a negative Shoulder did nothing.
+    if "toe_width" in data and str(data.get("process_mode", "")) not in ("Transparency", "E-6") and not data.get("positive_source"):
+
+        def _width(key: str) -> float:
+            return max(float(data.get(key) or 2.5), 0.1)
+
+        def _clamp(value: float) -> float:
+            return min(max(value, -1.0), 1.0)
+
+        data["toe"] = _clamp(float(data.get("toe", 0.0)) + 0.12 * (_width("toe_width") - 2.5))
+        data["shoulder"] = _clamp(1.4 * max(float(data.get("shoulder", 0.0)), 0.0) + math.log(_width("shoulder_width") / 2.5, 1.9))
 
     if "export_fmt" in data:
         data["export_fmt"] = migrate_export_fmt(str(data["export_fmt"]))

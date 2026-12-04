@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from negpy.infrastructure.capture.lento_dock import LentoDock
+from negpy.infrastructure.capture.lento_transport import LentoDock
 
 
 class FakeSerial:
@@ -196,7 +196,7 @@ def _timed_dock(monkeypatch, serial):
     import threading
     import types
 
-    import negpy.infrastructure.capture.lento_dock as dock_module
+    import negpy.infrastructure.capture.lento_transport as dock_module
 
     class NoThread:
         def __init__(self, **_kwargs):

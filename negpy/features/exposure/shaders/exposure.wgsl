@@ -5,30 +5,28 @@ struct ExposureUniforms {
     cmy_offsets: vec4<f32>,
     shadow_cmy: vec4<f32>,
     highlight_cmy: vec4<f32>,
-    // Per-channel knee widths (per_channel_widths, pre-clamped CPU-side): six
-    // lanes in the ex-scalar toe/shoulder/midtone_gamma slots (those values ride
-    // the vec4 w-lanes) and the former flare pad, keeping the 256B layout.
-    toe_width_r: f32,
-    toe_width_g: f32,
-    toe_width_b: f32,
-    shoulder_width_r: f32,
+    // Per-channel knee stretches (print_knees): four lanes here, two further down.
+    toe_stretch_r: f32,
+    toe_stretch_g: f32,
+    toe_stretch_b: f32,
+    shoulder_stretch_r: f32,
     // Zone Density ΔD shadow offset in the ex-d_min slot (the curve reads d_min_rgb).
     shadow_density: f32,
     d_max: f32,
     a_toe_base: f32,
     a_sh_base: f32,
-    // Separation Damping (0 = off; toeshoulder_width_ref is the 2.5 literal below).
+    // Separation Damping (0 = off).
     sep_damping: f32,
     toe_height: f32,
     sh_height: f32,
     zone_center: f32,
-    shoulder_width_g: f32,
+    shoulder_stretch_g: f32,
     // Separation Damping's per-layer k, red (green/blue ride split_sh.w/split_hi.w);
     // was the ex-surround_gamma pad.
     sep_k_r: f32,
     mode: u32,
     v_star: f32,
-    shoulder_width_b: f32,
+    shoulder_stretch_b: f32,
     gamma_width: f32,
     use_dye: u32,
     // Black point compensation flag (0/1); was the 16B pad before d_min_rgb.
@@ -51,11 +49,14 @@ struct ExposureUniforms {
     // Hue Trim: x = rotation in radians; yzw = preflash fraction (0 = off), threshold
     // value and paper gamma (preflash_params). Costs no slot; 288B already spanned two.
     hue: vec4<f32>,
-    // x = Contrast Mask stops per unit of plane (0 = off), yz = the printed frame's origin
-    // in rotated pixels, w = the Diffusion mix (0 = off).
+    // x = Contrast Mask stop cap (0 = off), yz = the printed frame's origin in rotated
+    // pixels, w = the Diffusion mix (0 = off).
     mask: vec4<f32>,
-    // The printed frame's span in rotated pixels in xy, shared by both planes; zw pad.
+    // The printed frame's span in rotated pixels in xy, shared by both planes; zw = the
+    // Contrast Mask's code clamp (lo, hi).
     mask_span: vec4<f32>,
+    // Contrast Mask (contrast_mask_coeffs): code = x * plane + y, z/w = the gain below/above zero.
+    mask_tone: vec4<f32>,
     // Tone-limited masks (limited_mask_params): stops, ISO-R delta, key edges e0/e1 each.
     keyed: array<vec4<f32>, 4>,
     // x = limited mask count, y = frame ISO-R, zw = the ISO-R ladder's ends.
@@ -65,6 +66,8 @@ struct ExposureUniforms {
     diff_range: vec4<f32>,
     // Print-stock LUT: xyz = e_max per dye (0 = no LUT), w = the black luminance BPC maps to 0.
     lut: vec4<f32>,
+    // B&W collapse weights on the normalized log channels (collapse_weights); w is a pad.
+    bw: vec4<f32>,
 };
 
 @group(0) @binding(0) var input_tex: texture_2d<f32>;
@@ -134,9 +137,12 @@ fn plane_sample(coords: vec2<i32>) -> vec4<f32> {
     return mix(top, bot, f.y);
 }
 
-// The Contrast Mask plane at this pixel, in stops.
+// The Contrast Mask at this pixel, in stops. Mirrors contrast_mask_stops in negpy_core.
 fn contrast_mask_stops(coords: vec2<i32>) -> f32 {
-    return params.mask.x * plane_sample(coords).r;
+    let k = params.mask_tone;
+    let d = clamp(k.x * plane_sample(coords).r + k.y, params.mask_span.z, params.mask_span.w);
+    let t = select(-k.w * d * d, k.z * d * d, d < 0.0);
+    return clamp(t, -params.mask.x, params.mask.x);
 }
 
 fn fast_sigmoid(x: f32) -> f32 {
@@ -242,35 +248,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coords = vec2<i32>(i32(gid.x), i32(gid.y));
     var color = textureLoad(input_tex, coords, 0);
 
-    // B&W: panchromatic luminance BEFORE the curve (single-density response).
+    // B&W: one weighted density before the curve, in matmul_3x3's fma order.
     if (params.mode == 1u) {
-        let luma = dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        color = vec4<f32>(luma, luma, luma, color.a);
+        let v = fma(color.b, params.bw.z, fma(color.g, params.bw.y, color.r * params.bw.x));
+        color = vec4<f32>(v, v, v, color.a);
     }
 
     let eps = 1e-6;
-    // Asymmetric H&D print curve (toe-linear-shoulder); mirrors the CPU
-    // _apply_print_curve_kernel. toe -> shadow (paper-black) bound, shoulder ->
-    // highlight (paper-white) bound. a_toe_base/a_sh_base carry shadow/highlight
-    // sharpness; width sets gentleness, slider sets roll-off height.
-    let toe_w3 = vec3<f32>(params.toe_width_r, params.toe_width_g, params.toe_width_b);
-    let sh_w3 = vec3<f32>(params.shoulder_width_r, params.shoulder_width_g, params.shoulder_width_b);
-    // 2.5 mirrors toeshoulder_width_ref in models.py — change together.
-    let a_hl = params.a_sh_base * 2.5 / max(sh_w3, vec3<f32>(eps));
-    let a_sh_base = params.a_toe_base * 2.5 / max(toe_w3, vec3<f32>(eps));
+    // Asymmetric H&D print curve; mirrors negpy_core print_curve.rs. toe is the shadow
+    // (paper-black) bound, shoulder the highlight (paper-white) bound.
+    let inv_sh = 1.0 / vec3<f32>(params.toe_stretch_r, params.toe_stretch_g, params.toe_stretch_b);
+    let inv_hl = 1.0 / vec3<f32>(params.shoulder_stretch_r, params.shoulder_stretch_g, params.shoulder_stretch_b);
+    let a_hl = params.a_sh_base;
+    let a_sh = params.a_toe_base;
     // Per-channel toe/shoulder, pre-scaled CPU-side (per_channel_toe_shoulder).
     // The uniform block is full at 256B, so the vec4 w-lanes carry them.
     let toe3 = vec3<f32>(params.pivots.w, params.slopes.w, params.curvatures.w);
     let sh3 = vec3<f32>(params.cmy_offsets.w, params.shadow_cmy.w, params.highlight_cmy.w);
     // Per-channel Snap rides the dye-row w-lanes; scalar midtone_gamma is layout-only.
     let mg3 = vec3<f32>(params.dye_r.w, params.dye_g.w, params.dye_b.w);
-    let toe_neg = toe3 < vec3<f32>(0.0);
-    // Negative toe: tighten shadow roll-off (sharper knee) rather than extending
-    // d_max_eff beyond paper black (perceptually near-zero effect above d_max).
-    let a_sh = select(a_sh_base, a_sh_base * (1.0 - toe3 * 4.0), toe_neg);
     let d_min_rgb = params.d_min_rgb.xyz;
     let d_min_eff = max(d_min_rgb + sh3 * params.sh_height, vec3<f32>(0.0));
-    let d_max_base = select(vec3<f32>(params.d_max) - toe3 * params.toe_height, vec3<f32>(params.d_max), toe_neg);
+    let d_max_base = vec3<f32>(params.d_max) - toe3 * params.toe_height;
     let d_max_eff = max(d_max_base, d_min_eff + vec3<f32>(0.1));
 
     // .r = dodge/burn stops (positive = burn), .g = flash fraction, .b = ISO-R deltas, turned into a
@@ -287,7 +286,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (n_key > 0) {
             // The unburned tone: no mask can move the pixels it selects. Mirrors the CPU
             // kernel; the grade sums in ISO-R space, then clamps once to the ladder.
-            let lum = dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let lum = dot(color.rgb, vec3<f32>(0.2974, 0.6273, 0.0753));
             let alphas = textureLoad(key_tex, coords, 0);
             for (var k = 0; k < n_key; k++) {
                 let e = params.keyed[k];
@@ -357,10 +356,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let w_zhi = 1.0 - fast_sigmoid(4.0 * (v - (params.zone_center - 0.40)));
         v = v + params.shadow_density * w_zsh + params.d_min_rgb.w * w_zhi;
 
+        // 0.7 mirrors KNEE_REACH in logic.py.
+        let kd = v - params.v_star;
+        let kr = max(0.7 * select(d_max_eff[ch] - params.v_star, params.v_star - d_min_eff[ch], kd < 0.0), eps);
+        let kinv = select(inv_sh[ch], inv_hl[ch], kd < 0.0);
+        let ku = kd / kr;
+        v = params.v_star + kd * (kinv + (1.0 - kinv) * inverseSqrt(1.0 + ku * ku));
+
         // Shoulder: smooth lower bound at paper white (highlights).
-        let v1 = d_min_eff[ch] + softplus(a_hl[ch] * (v - d_min_eff[ch])) / a_hl[ch];
+        let v1 = d_min_eff[ch] + softplus(a_hl * (v - d_min_eff[ch])) / a_hl;
         // Toe: smooth upper bound at paper black (shadows).
-        dens[ch] = d_max_eff[ch] - softplus(a_sh[ch] * (d_max_eff[ch] - v1)) / a_sh[ch];
+        dens[ch] = d_max_eff[ch] - softplus(a_sh * (d_max_eff[ch] - v1)) / a_sh;
     }
 
     // Dye unwanted absorptions: mix the densities above paper base.
@@ -374,7 +380,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Separation Damping: chroma-selective dye separation, in place of the
-    // frame-wide saturation matrix. Mirrors _apply_print_curve_kernel.
+    // frame-wide saturation matrix. Mirrors negpy_core print_curve.rs.
     if (params.sep_damping > 0.0) {
         let s = dens - d_min_rgb;
         let s_mean = (s.x + s.y + s.z) / 3.0;
@@ -396,17 +402,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             transmittance = (transmittance - vec3<f32>(params.lut.w)) / (1.0 - params.lut.w);
         }
     } else if (params.bpc != 0.0) {
-        // BPC: physical paper black -> display 0; mirrors the CPU kernel prologue
-        // (negative toe raises the clip point). oetf_encode clamps the tail to 0.
-        let db = vec3<f32>(params.d_max) + select(vec3<f32>(0.0), toe3 * params.toe_height, toe_neg);
-        let tb = pow(vec3<f32>(10.0), -db);
-        transmittance = (transmittance - tb) / (vec3<f32>(1.0) - tb);
+        // BPC: physical paper black -> display 0; mirrors the CPU kernel prologue.
+        // oetf_encode clamps the tail to 0.
+        let tb = pow(10.0, -params.d_max);
+        transmittance = (transmittance - vec3<f32>(tb)) / (1.0 - tb);
     }
 
     // B&W: re-collapse after the curve — per-channel trims must not tint a
     // B&W print. Mirrors the CPU post-curve collapse in exposure/processor.py.
     if (params.mode == 1u) {
-        let l = dot(transmittance, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let l = dot(transmittance, vec3<f32>(0.2974, 0.6273, 0.0753));
         transmittance = vec3<f32>(l, l, l);
     }
 

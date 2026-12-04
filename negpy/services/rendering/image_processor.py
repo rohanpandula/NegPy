@@ -1,10 +1,11 @@
+from negpy.kernel.system.i18n import tr
 import hashlib
 import os
 import ctypes
 import threading
-import cv2
 import rawpy
 import imagecodecs
+import negpy_core
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace as dc_replace
@@ -23,9 +24,9 @@ from negpy.domain.models import (
     ProofIntent,
 )
 from negpy.features.altprocess.models import AltProcess
-from negpy.features.process.capture_color import wb_only_cam_xyz
+from negpy.features.process.capture_color import is_source_profile, wb_only_cam_xyz
 from negpy.features.process.models import DemosaicMode, ProcessMode, invalidate_local_bounds
-from negpy.features.process.path import RenderPath, render_path
+from negpy.features.process.path import RenderPath, is_mono, positive_decode, render_path
 from negpy.features.process.logic import (
     demosaic_token,
     effective_highlight_reconstruction,
@@ -61,13 +62,15 @@ from negpy.features.retouch.logic import (
     ir_defect_score,
     ir_detect_cutoff,
     ir_detect_target,
-    ir_ratio_and_gain,
+    ir_attenuation_onset,
+    ir_gain,
+    ir_ratio,
     lines_to_score,
     manual_bake_token,
     repair_components,
     repair_coverage,
     route_wide_defects,
-    strokes_to_score,
+    paint_to_score,
 )
 from negpy.features.retouch.clone import apply_clone_strokes, clone_token
 from negpy.features.rgbscan.logic import merge_rgb_triplet, rgbscan_token
@@ -88,6 +91,7 @@ from negpy.kernel.image.logic import (
     float_to_uint8,
     float_to_uint16,
     ensure_rgb,
+    uint8_to_float32,
     uint16_to_float32,
     float_to_uint_luma,
     working_oetf_decode,
@@ -96,6 +100,7 @@ from negpy.infrastructure.loaders.factory import loader_factory
 from negpy.infrastructure.loaders.helpers import (
     NonStandardFileWrapper,
     camera_wb_multipliers,
+    decodes_camera_wb,
     camera_xyz_matrix,
     get_best_demosaic_algorithm,
     is_xtrans,
@@ -104,7 +109,7 @@ from negpy.features.metadata.resolution import Resolution
 from negpy.services.export.print import PrintService
 from negpy.services.export.encoders import encode_jpeg, encode_jxl, encode_png, encode_tiff, encode_webp
 from negpy.infrastructure.display.color_spaces import ColorSpaceRegistry, WORKING_COLOR_SPACE
-from negpy.infrastructure.display.icc_lut import DEFAULT_LUT_SIZE, apply_icc_u16_rgb, apply_matrix_trc_u8
+from negpy.infrastructure.display.icc_lut import DEFAULT_LUT_SIZE, apply_icc_u16_rgb, apply_matrix_trc_u16, apply_matrix_trc_u8
 
 # Preview soft-proof LUT grid. Finer than the display LUT because the proof clips at the
 # output gamut boundary, and interpolating across that kink is where the error is.
@@ -158,6 +163,31 @@ def _cms_transform_strips(img_u16: np.ndarray, src_bytes: bytes, dst_bytes: byte
 
     with ThreadPoolExecutor(max_workers=n) as ex:
         list(ex.map(run, range(n)))
+    return out
+
+
+@lru_cache(maxsize=8)
+def _grey_reencode_lut(working_color_space: Optional[str], bits: int) -> np.ndarray:
+    """The greyscale export re-encode as a table over every uint16 luma code: working TRC
+    decode, sRGB OETF, 16-bit, then 8-bit for ``bits`` 8. None keeps the working TRC."""
+    codes = np.arange(65536, dtype=np.uint16)
+    out = codes
+    if working_color_space is not None:
+        lin = np.clip(np.asarray(working_oetf_decode(codes.astype(np.float32) / 65535.0)), 0.0, 1.0)
+        gray = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1.0 / 2.4) - 0.055)
+        out = np.clip(gray * 65535.0 + 0.5, 0.0, 65535.0).astype(np.uint16)
+    if bits == 8:
+        out = _u16_to_u8_lut()[out]
+    out = np.ascontiguousarray(out)
+    out.setflags(write=False)
+    return out
+
+
+@lru_cache(maxsize=1)
+def _u16_to_u8_lut() -> np.ndarray:
+    """Round every uint16 code to the nearest uint8 code, as a table for negpy_core.lut_u16."""
+    out = np.clip(np.round(np.arange(65536, dtype=np.float32) / 257.0), 0.0, 255.0).astype(np.uint8)
+    out.setflags(write=False)
     return out
 
 
@@ -262,7 +292,8 @@ def _camera_token(cam_xyz: Optional[list], camera_wb: Optional[list]) -> str:
     """The camera matrix and as-shot WB a slide's transfer reads; an Input ICC swaps them."""
     if cam_xyz is None and camera_wb is None:
         return ""
-    return "|cam" + hashlib.md5(repr((np.asarray(cam_xyz).tolist() if cam_xyz is not None else None, camera_wb)).encode()).hexdigest()[:12]
+    rows = np.asarray(cam_xyz).tolist() if cam_xyz is not None else None
+    return "|cam" + hashlib.md5(repr((rows, is_source_profile(cam_xyz), camera_wb)).encode()).hexdigest()[:12]
 
 
 def _use_half_size_decode(raw: Any) -> bool:
@@ -290,7 +321,7 @@ def _downsample_to_long_edge(buf: np.ndarray, long_px: int) -> np.ndarray:
     if long_px <= 0 or long_edge <= long_px:
         return buf
     s = long_px / long_edge
-    return cv2.resize(buf, (max(1, int(round(w * s))), max(1, int(round(h * s)))), interpolation=cv2.INTER_AREA)
+    return negpy_core.resize_area(np.ascontiguousarray(buf, dtype=np.float32), (max(1, int(round(w * s))), max(1, int(round(h * s)))))
 
 
 def _detection_downsample(buf: np.ndarray) -> np.ndarray:
@@ -319,7 +350,7 @@ def _without_ir(score: Optional[np.ndarray], hairs: List[np.ndarray], ir_mask: n
 def _resize_mask(mask: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
     if mask.shape[:2] == tuple(shape):
         return mask > 0
-    return cv2.resize(mask.astype(np.uint8), (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    return negpy_core.resize_nearest(mask.astype(np.uint8), (shape[1], shape[0])) > 0
 
 
 def preview_takes_unmix(params: WorkspaceConfig) -> bool:
@@ -339,7 +370,7 @@ def precorrect_key(
         shape,
         linear_raw_token(settings.process),
         demosaic_token(settings.process.demosaic_preview),
-        settings.process.positive_source,
+        positive_decode(settings.process),
         skip_flatfield,
         gain_slices,
         source_orientation,
@@ -428,8 +459,8 @@ class ImageProcessor:
         self._dust_stats_value: Optional[tuple] = None
         # IR ratio + gain map at detection scale, keyed on source only so it survives
         # threshold drags. Shared by the attenuation bake and IR detection.
-        self._ir_gain_key: Optional[tuple] = None
-        self._ir_gain_value: Optional[tuple] = None
+        self._ir_ratio_key: Optional[tuple] = None
+        self._ir_ratio_value: Optional[tuple] = None
         # Inpainted source for hairs, keyed on (source+detection params, buffer res)
         # so creative-slider drags reuse it instead of re-inpainting every frame.
         self._hair_key: Optional[tuple] = None
@@ -459,6 +490,9 @@ class ImageProcessor:
         self._manual_inc_dust_spots: tuple = ()
         self._manual_inc_lines: tuple = ()
         self._manual_inc_threshold: Optional[float] = None
+        self._manual_inc_hair: Optional[np.ndarray] = None
+        self._paint_planes_src: Optional[tuple] = None
+        self._paint_planes: Optional[Tuple[np.ndarray, np.ndarray]] = None
         self._manual_inc_score: Optional[np.ndarray] = None
         self._manual_inc_out: Optional[np.ndarray] = None
         # Clone cache, keyed on input identity like the manual baseline; a strict append extends it.
@@ -499,8 +533,8 @@ class ImageProcessor:
         if self.on_slow_step is not None:
             self.on_slow_step(label)
 
-    def _ir_ratio_gain(self, ir_buffer: np.ndarray, img: np.ndarray, source_key: str) -> tuple:
-        """Cached (ratio_det, gain_det, degenerate, gammas) at detection scale."""
+    def _ir_ratio_terms(self, ir_buffer: np.ndarray, img: np.ndarray, source_key: str) -> tuple:
+        """Cached (ratio_det, img_det, degenerate, gammas) at detection scale."""
         # Detection follows the buffer it will repair (capped). The score is upsampled onto
         # that buffer, so a coarse detection writes a fat mask and averages over a wide
         # support. See _IR_MAX_UPSAMPLE.
@@ -510,15 +544,15 @@ class ImageProcessor:
         # Keying on the result made the second caller repay a full-res erode to build a
         # key it then hit.
         key = (source_key, ir_buffer.shape, target)
-        if key == self._ir_gain_key and self._ir_gain_value is not None:
-            return self._ir_gain_value
+        if key == self._ir_ratio_key and self._ir_ratio_value is not None:
+            return self._ir_ratio_value
         # Min-preserving, not _downsample_to_long_edge: INTER_AREA averages a sub-pixel
         # hair's dip away. A no-op on the preview path, where preview_ir already arrives
         # min-pooled at this scale.
         ir_det = downsample_ir(np.ascontiguousarray(ir_buffer, dtype=np.float32), target)
-        val = ir_ratio_and_gain(ir_det, _downsample_to_long_edge(img, target))
-        self._ir_gain_key = key
-        self._ir_gain_value = val
+        val = ir_ratio(ir_det, _downsample_to_long_edge(img, target))
+        self._ir_ratio_key = key
+        self._ir_ratio_value = val
         return val
 
     def _ir_bake(
@@ -536,23 +570,24 @@ class ImageProcessor:
         ret = settings.retouch
         if self._is_flat(settings) or ir_buffer is None or not ret.ir_dust_remove:
             return img, None, False, None
-        # The ratio and gain do not depend on the threshold or the attenuation toggle, so their
+        # The ratio does not depend on the threshold or the attenuation toggle, so its
         # cache is keyed without the IR token and survives a slider drag.
-        ratio_det, gain_det, degenerate, _ = self._ir_ratio_gain(ir_buffer, img, source_key.replace(ir_bake_token(ret, True), ""))
+        ratio_det, img_det, degenerate, gammas = self._ir_ratio_terms(ir_buffer, img, source_key.replace(ir_bake_token(ret, True), ""))
         if degenerate:
             return img, None, True, None
         key = (source_key, round(float(ret.ir_threshold), 6), bool(ret.ir_attenuation), img.shape)
+        onset = ir_attenuation_onset(ret.ir_threshold)
         if key == self._ir_recon_key and self._ir_recon_value is not None:
             out, routed = self._ir_recon_value
         else:
             self._slow_step("removing IR dust")
-            score_det = ir_defect_score(ratio_det, ir_detect_cutoff(ret.ir_threshold, ret.ir_attenuation))
-            out = apply_ir_attenuation(img, gain_det) if ret.ir_attenuation else img
+            score_det = ir_defect_score(ratio_det, ir_detect_cutoff(ret.ir_threshold, ret.ir_attenuation), onset)
+            out = apply_ir_attenuation(img, ir_gain(ratio_det, img_det, gammas, onset)) if ret.ir_attenuation else img
             out = apply_score_repair(out, score_det)
             routed = route_wide_defects(score_det)
             self._ir_recon_key = key
             self._ir_recon_value = (out, routed)
-        return out, (ratio_det < 0.97), False, routed
+        return out, (ratio_det < onset), False, routed
 
     def _hair_inpaint(self, img: np.ndarray, hair_masks: List[np.ndarray], cache_key: str, label: str = _DUST_STEP) -> np.ndarray:
         """Structure-following inpaint of detected hairs, baked into the source before
@@ -622,29 +657,50 @@ class ImageProcessor:
         self._luma_value = out
         return out
 
-    def _manual_bake(self, img: np.ndarray, settings: WorkspaceConfig, source_key: str) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-        """Painted strokes and traced scratch lines repaired into the linear source, by the
-        same fill the IR and luma paths use (mirrors _ir_bake; the GPU re-uploads source each
-        frame, so the bake reaches both engines parity-free). Both hold raw-frame coordinates,
-        so this runs before geometry and needs no mapping. Returns the buffer and the mask of
-        defects too wide for the fill, for the caller to inpaint."""
+    def _paint_plane(
+        self, img: np.ndarray, settings: WorkspaceConfig, detect_buffer: Optional[np.ndarray]
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """The planes the painted heals gate on, ``(min-pooled, averaged)`` at one shape, or None
+        with nothing painted. Call it on the buffer no bake has touched: the preview's
+        ``detect_buffer`` is pooled from that state, so the export gates on the same image."""
+        ret = settings.retouch
+        if self._is_flat(settings) or not (ret.manual_heal_strokes or ret.manual_dust_spots):
+            return None
+        src = self._paint_planes_src
+        if src is not None and src[0] is img and src[1] is detect_buffer and self._paint_planes is not None:
+            return self._paint_planes
+        pooled = detect_buffer if detect_buffer is not None else _detection_downsample(img)
+        h, w = pooled.shape[:2]
+        averaged = img if img.shape[:2] == (h, w) else negpy_core.resize_area(np.ascontiguousarray(img, dtype=np.float32), (w, h))
+        self._paint_planes_src = (img, detect_buffer)
+        self._paint_planes = (pooled, averaged)
+        return self._paint_planes
+
+    def _manual_bake(
+        self,
+        img: np.ndarray,
+        settings: WorkspaceConfig,
+        source_key: str,
+        paint_planes: Optional[Tuple[np.ndarray, np.ndarray]],
+    ) -> Tuple[np.ndarray, List[np.ndarray]]:
+        """Painted strokes and traced scratch lines repaired into the linear source, by the fill
+        the IR and luma paths use. Both hold raw-frame coordinates, so this runs before geometry.
+        Returns the buffer and the masks the caller inpaints: defects too wide for the fill, and painted hairs."""
         ret = settings.retouch
         lines = tuple(getattr(ret, "scratch_lines", []))
         heal_strokes = tuple(ret.manual_heal_strokes)
         dust_spots = tuple(ret.manual_dust_spots)
         threshold = getattr(ret, "scratch_threshold", 0.5)
         if self._is_flat(settings) or not (heal_strokes or dust_spots or lines):
-            return img, None
+            return img, []
         key = (source_key, img.shape)
         if key == self._manual_key and self._manual_value is not None:
             return self._manual_value
 
         self._slow_step("repairing dust")
-        score, out = self._manual_bake_incremental(img, heal_strokes, dust_spots, lines, threshold)
-        if score is None:
-            value: Tuple[np.ndarray, Optional[np.ndarray]] = (img, None)
-        else:
-            value = (out, route_wide_defects(score, budget=None))
+        score, out, hair = self._manual_bake_incremental(img, paint_planes, heal_strokes, dust_spots, lines, threshold)
+        routed = route_wide_defects(score, budget=None) if score is not None else None
+        value = (out, [m for m in (routed, hair) if m is not None])
         self._manual_key = key
         self._manual_value = value
         return value
@@ -668,21 +724,15 @@ class ImageProcessor:
     def _manual_bake_incremental(
         self,
         img: np.ndarray,
+        paint_planes: Optional[Tuple[np.ndarray, np.ndarray]],
         heal_strokes: tuple,
         dust_spots: tuple,
         lines: tuple,
         threshold: float,
-    ) -> Tuple[Optional[np.ndarray], np.ndarray]:
-        """(combined_score, filled_buffer) for the current strokes/spots/lines.
-
-        A painted session is almost always additive — one more stroke on top of the ones
-        already there — so when every list is a strict extension of what was baked last
-        time (same source image, same scratch threshold), only the *new* entries run
-        through detection, and `repair_components` only re-fills the connected components
-        they actually touch; everything else is copied from the previous fill unchanged.
-        Repainting from scratch costs the same as before either way: undoing past the
-        cached baseline, or a fresh source, falls back to it below.
-        """
+    ) -> Tuple[Optional[np.ndarray], np.ndarray, Optional[np.ndarray]]:
+        """(combined_score, filled_buffer, painted_hair_mask) for the current strokes, spots and lines.
+        When every list extends the last bake (same source, same scratch threshold), only the new
+        entries are detected and only the components they touch are filled again."""
         can_extend = (
             self._manual_inc_img is img
             and threshold == self._manual_inc_threshold
@@ -697,20 +747,23 @@ class ImageProcessor:
             new_lines = lines[len(self._manual_inc_lines) :]
             base_score = self._manual_inc_score
             base_out = self._manual_inc_out
+            hair = self._manual_inc_hair
         else:
             new_strokes, new_spots, new_lines = heal_strokes, dust_spots, lines
-            base_score, base_out = None, None
+            base_score, base_out, hair = None, None, None
+
+        painted, new_hair = (
+            (None, None) if paint_planes is None else paint_to_score(paint_planes[0], new_strokes, new_spots, paint_planes[1])
+        )
+        if painted is not None and painted.shape[:2] != img.shape[:2]:
+            # The line score is at the buffer's resolution, so the painted one joins it there.
+            painted = negpy_core.resize_linear(painted, (img.shape[1], img.shape[0]))
+        if new_hair is not None:
+            hair = new_hair if hair is None else np.maximum(hair, new_hair)
 
         # One pass for both hand-placed sources: whichever calls a pixel more damaged wins,
         # and the fill sees every hole at once.
-        parts = [
-            s
-            for s in (
-                strokes_to_score(img, new_strokes, new_spots),
-                lines_to_score(img, new_lines, threshold),
-            )
-            if s is not None
-        ]
+        parts = [s for s in (painted, lines_to_score(img, new_lines, threshold)) if s is not None]
         delta = parts[0] if len(parts) == 1 else (np.minimum(*parts) if parts else None)
 
         if base_score is None:
@@ -747,7 +800,8 @@ class ImageProcessor:
         self._manual_inc_threshold = threshold
         self._manual_inc_score = score
         self._manual_inc_out = out
-        return score, out
+        self._manual_inc_hair = hair
+        return score, out, hair
 
     def run_pipeline(
         self,
@@ -763,16 +817,19 @@ class ImageProcessor:
         crop_preview_full: bool = False,
         wants_uv_grid: bool = True,
         skip_flatfield: bool = False,
+        source_baked: bool = False,
         cam_xyz: Optional[list] = None,
         camera_wb: Optional[list] = None,
         cache_stages: bool = True,
         gain_slices: tuple = (),
         source_orientation: int = 1,
         film_base: Optional[tuple] = None,
+        wants_fade_grid: bool = False,
     ) -> Tuple[Any, Dict[str, Any]]:
-        """Executes rendering pipeline. Returns result (ndarray/GPUTexture) and metrics. ``skip_flatfield``: the export CPU
-        fallbacks pass an already flat-fielded buffer. ``gain_slices``: the ``slice_half`` cuts that took *img* out of the
-        decoded frame. ``source_orientation``: the EXIF orientation baked into *img*. The flat-field gain takes both."""
+        """Runs the pipeline; returns the result (ndarray or GPUTexture) and metrics. ``source_baked``:
+        *img* already holds the painted heals. ``skip_flatfield``: *img* is already flat-fielded.
+        ``gain_slices`` and ``source_orientation``: the ``slice_half`` cuts and the EXIF orientation
+        of *img*, for the flat-field gain."""
         # Flat-field is a source pre-correction, before geometry and crop. Folding its token
         # into source_hash invalidates the engine cache when it changes. Stitch buffers arrive
         # per-part flat-fielded, because correcting the composite canvas as one frame would
@@ -827,6 +884,7 @@ class ImageProcessor:
         want_ir = settings.retouch.ir_dust_remove and ir_buffer is not None and not self._is_flat(settings)
         with self._prepare_gate:
             timing.lap("wait for prefetch")
+            paint_planes = None if source_baked else self._paint_plane(img, settings, detect_buffer)
             img, ir_corrected_mask, ir_degenerate, ir_routed = self._ir_bake(img, ir_buffer, settings, auto_hash)
             timing.lap("IR repair")
 
@@ -839,9 +897,11 @@ class ImageProcessor:
             timing.lap("dust detect")
             img = self._luma_bake(img, detected_dust, auto_hash + hair_bake_token(orig_ret), dust_label)
             timing.lap("dust repair")
-            img, manual_routed = self._manual_bake(img, settings, repair_hash)
+            manual_routed: List[np.ndarray] = []
+            if not source_baked:
+                img, manual_routed = self._manual_bake(img, settings, repair_hash, paint_planes)
             timing.lap("heal")
-            extra = [m for m in (ir_routed, manual_routed) if m is not None]
+            extra = ([] if ir_routed is None else [ir_routed]) + manual_routed
             if extra:
                 hair_masks = hair_masks + extra  # never mutate the cached list
             # Inpaint long/twisted hairs into the source, where both engines see it. The token
@@ -871,6 +931,7 @@ class ImageProcessor:
             camera_wb=camera_wb,
             cache_stages=cache_stages,
             readback_metrics=readback_metrics,
+            wants_fade_grid=wants_fade_grid,
         )
         if metrics:
             context.metrics.update(metrics)
@@ -956,7 +1017,7 @@ class ImageProcessor:
     def buffer_to_pil(self, buffer: Any, settings: WorkspaceConfig, bit_depth: int = 8) -> Image.Image:
         """Converts float32 buffer to calibrated PIL Image."""
         if not isinstance(buffer, np.ndarray):
-            raise ValueError("Direct GPU textures cannot be converted to PIL without readback.")
+            raise ValueError(tr("Direct GPU textures cannot be converted to PIL without readback."))
 
         t = settings.toning
         # Any toner or split tint makes a B&W print chromatic, so collapsing to a single
@@ -971,9 +1032,12 @@ class ImageProcessor:
             or t.shadow_tint_strength != 0.0
             or t.highlight_tint_strength != 0.0
             # A Sabattier print is plain silver; lith and cyanotype carry their own color.
-            or settings.altproc.alt_process not in (AltProcess.NONE, AltProcess.SABATTIER)
+            or (
+                settings.process.process_mode == ProcessMode.BW
+                and settings.altproc.alt_process not in (AltProcess.NONE, AltProcess.SABATTIER)
+            )
         )
-        is_bw = settings.process.process_mode == ProcessMode.BW and not is_toned
+        is_bw = is_mono(settings.process) and not is_toned
 
         if is_bw:
             img_int = float_to_uint_luma(np.ascontiguousarray(buffer), bit_depth=bit_depth)
@@ -985,7 +1049,7 @@ class ImageProcessor:
             if buffer.ndim == 2 or (buffer.ndim == 3 and buffer.shape[2] == 1):
                 return Image.fromarray(float_to_uint16(buffer))
             return Image.fromarray(float_to_uint8(buffer))
-        raise ValueError(f"Unsupported bit depth: {bit_depth}")
+        raise ValueError(tr("Unsupported bit depth: {value}", value=bit_depth))
 
     def _decode_sensor_rgb(
         self,
@@ -994,43 +1058,32 @@ class ImageProcessor:
         fast: bool = False,
         wb_override: Optional[Sequence[float]] = None,
         demosaic: str = DemosaicMode.AUTO,
-        positive_source: bool = False,
+        positive_decode: str = "",
         highlight_mode: int = 0,
         bake_camera_wb: bool = False,
         load_ir: bool = True,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
-        """Decode one RAW to sensor-native (output_color=raw), linear uint16 RGB.
+        """Decode one RAW to sensor-native (output_color=raw), linear RGB.
 
-        `fast` allows a half-size decode (contact-sheet tiles); ignored where
-        half_size would distort colors (see _use_half_size_decode).
+        `fast` allows a half-size decode where it does not distort colors (`_use_half_size_decode`).
+        `wb_override` decodes on another file's white balance: the frames of one bracket share a scale,
+        and the as-shot multipliers differ per frame on a camera in auto white balance.
+        `highlight_mode` is libraw's reconstruction level, resolved by the caller
+        (`effective_highlight_reconstruction`). A non-Clip mode scales the decode against its widest
+        channel multiplier, which `bright` offsets (`highlight_reconstruction_bright_gain`).
+        `bake_camera_wb` applies the file's white balance on a `linear_raw` decode
+        (`highlight_reconstruction_bakes_wb`), because reconstruction's clip thresholds read the decode's
+        multipliers. `wb_override` wins over it.
 
-        `wb_override` decodes on someone else's white balance instead of this file's own.
-        Frames of one bracket must share a scale or the exposure ratios solved between them
-        absorb the difference, and `use_camera_wb` reads each *file's* as-shot multipliers —
-        which differ per frame on a camera left in auto white balance.
-
-        `highlight_mode` is libraw's own reconstruction level; the caller resolves it via
-        `effective_highlight_reconstruction` so this method never has to re-derive the gate.
-
-        `bake_camera_wb` applies this file's own white balance even though `linear_raw` is
-        true, resolved by the caller via `highlight_reconstruction_bakes_wb` — reconstruction's
-        clip thresholds read the decode's own multipliers, which are all neutral on a plain
-        `linear_raw` decode. `wb_override` still wins when both are set, so a bracket sibling
-        pins to the reference frame's white balance rather than reading its own.
-
-        A non-Clip `highlight_mode` makes libraw scale the whole decode down against its
-        widest channel multiplier instead of its narrowest, so whatever real white balance
-        reaches this decode (camera or override) is offset back out via `bright` —
-        see `highlight_reconstruction_bright_gain`.
-
-        Returns (rgb_uint16, loader_metadata).
+        Returns (rgb, loader_metadata): uint16 from a camera RAW or a linear 16-bit source, float32 in
+        [0, 1] from any other source.
         """
-        ctx_mgr, metadata = loader_factory.get_loader(file_path, linear_raw=linear_raw, positive_source=positive_source, load_ir=load_ir)
+        ctx_mgr, metadata = loader_factory.get_loader(file_path, linear_raw=linear_raw, positive_decode=positive_decode, load_ir=load_ir)
         with ctx_mgr as raw:
             algo = get_best_demosaic_algorithm(raw, demosaic)
             # Read before postprocess: camera_whitebalance is sensor metadata, unaffected by it,
             # and highlight_reconstruction_bright_gain needs it ahead of the postprocess call.
-            camera_wb = camera_wb_multipliers(raw)
+            camera_wb = camera_wb_multipliers(raw, file_path)
             if wb_override is not None:
                 # rawpy's user_wb is [R, G, B, G2]; camera_wb_multipliers only ever supplies
                 # [R, G, B], so pad with G2=G rather than pass rawpy a length it rejects.
@@ -1039,7 +1092,7 @@ class ImageProcessor:
                     user_wb.append(user_wb[1])
                 use_camera_wb_flag = False
                 wb_for_gain: Optional[Sequence[float]] = user_wb
-            elif bake_camera_wb or not linear_raw:
+            elif decodes_camera_wb(raw, bake_camera_wb or not linear_raw, file_path):
                 user_wb = None
                 use_camera_wb_flag = True
                 wb_for_gain = camera_wb
@@ -1100,6 +1153,7 @@ class ImageProcessor:
             mtime,
             lens_decode_token(metadata_lens_corrections(params), params.flatfield),
             effective_linear_raw(params.process),
+            positive_decode(params.process),
             effective_highlight_reconstruction(params.process),
             highlight_reconstruction_bakes_wb(params.process),
             rgbscan_token(params.rgbscan),
@@ -1178,7 +1232,7 @@ class ImageProcessor:
             # agree on, a triplet has none to agree on even if every frame's gains matched.
             for label, path in (("green", rgbcfg.green_path), ("blue", rgbcfg.blue_path)):
                 if not os.path.exists(path):
-                    raise FileNotFoundError(f"RGB-scan {label} exposure not found: {path}")
+                    raise FileNotFoundError(tr("RGB-scan {value} exposure not found: {value1}", value=label, value1=path))
             siblings = [p for p in dict.fromkeys((rgbcfg.green_path, rgbcfg.blue_path)) if p != file_path]
             with ThreadPoolExecutor(max_workers=1 if self._decode_in_turn else 1 + len(siblings)) as pool:
                 primary_future = pool.submit(
@@ -1188,7 +1242,7 @@ class ImageProcessor:
                     fast=fast_decode,
                     wb_override=_NEUTRAL_WB,
                     demosaic=demosaic,
-                    positive_source=params.process.positive_source,
+                    positive_decode=positive_decode(params.process),
                     highlight_mode=highlight_mode,
                 )
                 decoded = dict(
@@ -1200,7 +1254,7 @@ class ImageProcessor:
                                 linear_raw,
                                 wb_override=_NEUTRAL_WB,
                                 demosaic=demosaic,
-                                positive_source=params.process.positive_source,
+                                positive_decode=positive_decode(params.process),
                                 highlight_mode=highlight_mode,
                             )[0],
                             siblings,
@@ -1215,7 +1269,7 @@ class ImageProcessor:
                 fast=fast_decode,
                 wb_override=wb_override,
                 demosaic=demosaic,
-                positive_source=params.process.positive_source,
+                positive_decode=positive_decode(params.process),
                 highlight_mode=highlight_mode,
                 bake_camera_wb=bake_wb,
                 load_ir=params.retouch.ir_dust_remove,
@@ -1233,15 +1287,13 @@ class ImageProcessor:
         ir_full = metadata.get("ir")
 
         if is_triplet:
-
+            # Merged in float, as the preview merges: the align's cubic warp overshoots the
+            # sensor ceiling, and a cast of the merge back to uint16 wraps it to black.
             def _decode(path: str) -> np.ndarray:
-                if path == file_path:
-                    return rgb
-                return decoded[path]
+                return uint16_to_float32(rgb if path == file_path else decoded[path])
 
-            rgb = merge_rgb_triplet(_decode, file_path, rgbcfg.green_path, rgbcfg.blue_path, align=rgbcfg.align)
-
-        if hdr_active(params.hdr):
+            f32_buffer = merge_rgb_triplet(_decode, file_path, rgbcfg.green_path, rgbcfg.blue_path, align=rgbcfg.align)
+        elif hdr_active(params.hdr):
             # Merged straight to float32: the recovered detail sits below the reference
             # exposure's quantization step, so a uint16 round-trip would discard it. This
             # runs before flat-field and the sensor unmix, both applied below. The decode
@@ -1269,7 +1321,7 @@ class ImageProcessor:
                                 fast=fast_decode,
                                 wb_override=bracket_wb,
                                 demosaic=demosaic,
-                                positive_source=params.process.positive_source,
+                                positive_decode=positive_decode(params.process),
                                 highlight_mode=highlight_mode,
                             )[0],
                             hdr_siblings,
@@ -1402,6 +1454,7 @@ class ImageProcessor:
             + luma_bake_token(params.retouch)
             + clone_token(params.retouch)
         )
+        paint_planes = self._paint_plane(f32_buffer, params, None)
         f32_buffer, _, _, ir_routed = self._ir_bake(f32_buffer, ir_full, params, detect_key)
         timing.lap("IR repair")
         orig_ret = params.retouch
@@ -1410,9 +1463,9 @@ class ImageProcessor:
         dust_label = _dust_step_label(orig_ret)
         f32_buffer = self._luma_bake(f32_buffer, detected, detect_key + hair_bake_token(orig_ret), dust_label)
         timing.lap("dust repair")
-        f32_buffer, manual_routed = self._manual_bake(f32_buffer, params, detect_key)
+        f32_buffer, manual_routed = self._manual_bake(f32_buffer, params, detect_key, paint_planes)
         timing.lap("heal")
-        extra = [m for m in (ir_routed, manual_routed) if m is not None]
+        extra = ([] if ir_routed is None else [ir_routed]) + manual_routed
         if extra:
             hair_masks = hair_masks + extra
         if hair_masks:
@@ -1468,8 +1521,9 @@ class ImageProcessor:
         crop_rect: Optional[tuple[float, float, float, float]] = None,
         gutter_thickness: float = 0.0,
         split_axis: str = "x",
-    ) -> Tuple[np.ndarray, str]:
-        """Full-res render of one frame; returns the float buffer and its color space."""
+    ) -> Tuple[np.ndarray, str, Optional[Tuple[int, int, int, int]]]:
+        """Full-res render of one frame; returns the float buffer, its color space and the
+        (x, y, w, h) the picture fills inside the mat."""
         f32_buffer, source_cs, export_token = self._prepare_export_source(
             file_path,
             params,
@@ -1505,6 +1559,10 @@ class ImageProcessor:
 
         if self._is_flat(params):
             prefer_gpu = False
+        # A resized export sharpens after the resize, so the radius is in exported pixels as it is
+        # in the preview's own pixels.
+        sharpen_after = self._sharpens_after_resize(params)
+        render_params = dc_replace(params, lab=dc_replace(params.lab, sharpen=0.0)) if sharpen_after else params
 
         if prefer_gpu and self.engine_gpu and params.finish.look in ("neutral", "trichroma", "noritsu"):
             # Mirrors run_pipeline's base_hash, so a multi-preset batch of one frame
@@ -1513,7 +1571,7 @@ class ImageProcessor:
             with timing.step("GPU"):
                 buffer, _gpu_metrics = self.engine_gpu.process(
                     f32_buffer,
-                    params,
+                    render_params,
                     scale_factor=export_scale,
                     bounds_override=bounds_override,
                     readback_metrics=False,
@@ -1526,7 +1584,7 @@ class ImageProcessor:
         else:
             buffer, _ = self.run_pipeline(
                 f32_buffer,
-                params,
+                render_params,
                 source_hash,
                 render_size_ref=float(APP_CONFIG.preview_render_size),
                 metrics=metrics or {"log_bounds": bounds_override} if bounds_override else metrics,
@@ -1534,6 +1592,7 @@ class ImageProcessor:
                 wants_uv_grid=False,
                 cache_stages=False,
                 skip_flatfield=True,  # f32_buffer already flat-fielded by _load_source_f32
+                source_baked=True,
                 cam_xyz=cam_xyz,
                 camera_wb=camera_wb,
             )
@@ -1548,27 +1607,31 @@ class ImageProcessor:
             self.engine_cpu.cache.clear()
             timing.lap("print layout")
 
-        buffer = self._sharpen_resized_content(buffer, content_rect, params)
-        timing.lap("output sharpen")
-        return buffer, color_space
+        if sharpen_after:
+            buffer = self._sharpen_resized_content(buffer, content_rect, params)
+            timing.lap("output sharpen")
+        return buffer, color_space, content_rect
 
+    @staticmethod
+    def _sharpens_after_resize(params: WorkspaceConfig) -> bool:
+        """A Print or Pixels export with Lab Sharpening on, or any with Auto Masking, which measures
+        the whole exported image where a tiled render sees one tile. Otherwise an Original-size
+        export and a flat master sharpen in the pipeline."""
+        return (
+            params.lab.sharpen > 0.0
+            and (params.export.export_resolution_mode != ExportResolutionMode.ORIGINAL.value or params.lab.sharpen_auto_masking)
+            and not ImageProcessor._is_flat(params)
+        )
+
+    @staticmethod
     def _sharpen_resized_content(
-        self, buffer: np.ndarray, content_rect: Optional[Tuple[int, int, int, int]], params: WorkspaceConfig
+        buffer: np.ndarray, content_rect: Optional[Tuple[int, int, int, int]], params: WorkspaceConfig
     ) -> np.ndarray:
-        """Export sharpening: runs once on the CPU for both engines, on the scaled content
-        inside the mat. An Original-size export and a flat master skip it."""
-        amount = float(params.export.output_sharpen)
-        if (
-            amount <= 0.0
-            or content_rect is None
-            or params.export.export_resolution_mode == ExportResolutionMode.ORIGINAL.value
-            or self._is_flat(params)
-        ):
-            return buffer
-        x, y, w, h = content_rect
+        """The Lab Sharpening on the scaled content inside the mat, on the CPU for both engines."""
+        x, y, w, h = content_rect or (0, 0, buffer.shape[1], buffer.shape[0])
         if not buffer.flags.writeable:
             buffer = buffer.copy()
-        buffer[y : y + h, x : x + w] = apply_resize_sharpening(buffer[y : y + h, x : x + w], amount)
+        buffer[y : y + h, x : x + w] = apply_resize_sharpening(buffer[y : y + h, x : x + w], params.lab)
         return buffer
 
     def render_export(
@@ -1613,6 +1676,54 @@ class ImageProcessor:
         logger.info("export-timing render %s | %s", timing.summary(times), os.path.basename(file_path))
         return result
 
+    def render_export_view(
+        self,
+        file_path: str,
+        params: WorkspaceConfig,
+        export_settings,
+        source_hash: str,
+        prefer_gpu: bool = True,
+        bounds_override: Optional[Any] = None,
+        half: int = 0,
+        split_x: float = 0.5,
+        crop_rect: Optional[tuple[float, float, float, float]] = None,
+        gutter_thickness: float = 0.0,
+        split_axis: str = "x",
+        diptych: Optional[Tuple[WorkspaceConfig, WorkspaceConfig]] = None,
+    ) -> Tuple[np.ndarray, Optional[Tuple[int, int, int, int]]]:
+        """The export render of one frame, still in the working space, and the rect its picture
+        fills inside the mat (None for a diptych). Raises on failure."""
+        if diptych is not None:
+            buffer, status = self.render_export(
+                file_path,
+                params,
+                export_settings,
+                source_hash,
+                prefer_gpu=prefer_gpu,
+                split_x=split_x,
+                crop_rect=crop_rect,
+                gutter_thickness=gutter_thickness,
+                split_axis=split_axis,
+                diptych=diptych,
+            )
+            if buffer is None:
+                raise RuntimeError(status)
+            return buffer, None
+        buffer, _, content_rect = self._render_export_buffer(
+            file_path,
+            params,
+            export_settings,
+            source_hash,
+            prefer_gpu=prefer_gpu,
+            bounds_override=bounds_override,
+            half=half,
+            split_x=split_x,
+            crop_rect=crop_rect,
+            gutter_thickness=gutter_thickness,
+            split_axis=split_axis,
+        )
+        return buffer, content_rect
+
     def _render_export(
         self,
         file_path: str,
@@ -1648,11 +1759,11 @@ class ImageProcessor:
                     )
                     for n, cfg in ((1, diptych[0]), (2, diptych[1]))
                 ]
-                (left, color_space), (right, _) = rendered
+                (left, color_space, _), (right, _, _) = rendered
                 along = 1 if split_axis == "x" else 0
                 buffer = join_halves(left, right, gap_px(left.shape[along], right.shape[along], gutter_thickness), axis=split_axis)
             else:
-                buffer, color_space = self._render_export_buffer(
+                buffer, color_space, _ = self._render_export_buffer(
                     file_path,
                     params,
                     export_settings,
@@ -1772,22 +1883,22 @@ class ImageProcessor:
         exif_bytes, xmp_bytes = (embed_plan[0], embed_plan[1]) if embed_plan is not None else (None, None)
 
         if fmt == ExportFormat.TIFF:
+            from negpy.features.metadata.writer import attach_exif_ifd, tiff_metadata_kwargs
+
             meta_kwargs = {}
             if embed_plan is not None:
-                from negpy.features.metadata.writer import tiff_metadata_kwargs
-
                 plan_exif, plan_xmp, fold = embed_plan
                 meta_kwargs = tiff_metadata_kwargs(plan_exif, plan_xmp, fold_user_comment=fold)
-            return (
-                encode_tiff(
-                    img_out,
-                    icc=icc_bytes,
-                    resolution=_tiff_resolution(resolution, export_settings),
-                    compression=export_settings.tiff_compression,
-                    **meta_kwargs,
-                ),
-                "tiff",
+            tiff_bytes = encode_tiff(
+                img_out,
+                icc=icc_bytes,
+                resolution=_tiff_resolution(resolution, export_settings),
+                compression=export_settings.tiff_compression,
+                **meta_kwargs,
             )
+            if exif_bytes:
+                tiff_bytes = attach_exif_ifd(tiff_bytes, exif_bytes)
+            return tiff_bytes, "tiff"
         elif fmt == ExportFormat.PNG:
             return (
                 encode_png(
@@ -1804,8 +1915,11 @@ class ImageProcessor:
             tag = _JXL_COLOR.get(color_space)
             if tag is None:
                 raise ValueError(
-                    f"JPEG XL export does not support the {color_space} color space. "
-                    "Use sRGB, P3 D65, Rec 2020, or Greyscale, or pick another format."
+                    tr(
+                        "JPEG XL export does not support the {color_space} color space. "
+                        "Use sRGB, P3 D65, Rec 2020, or Greyscale, or pick another format.",
+                        color_space=color_space,
+                    )
                 )
             photometric, primaries, transfer = tag
             return (
@@ -1865,12 +1979,28 @@ class ImageProcessor:
                 return self._apply_color_management_u16_greyscale(img_int, working_color_space, color_space, icc_output, icc_input)
             return self._apply_color_management_u16(float_to_uint16(buffer), working_color_space, color_space, icc_output, icc_input)
         if is_greyscale:
-            pil_img, icc_bytes = self._greyscale_to_pil_u8(buffer, working_color_space, color_space, icc_output, icc_input)
-        else:
-            pil_img, icc_bytes = self.apply_color_management(
-                Image.fromarray(float_to_uint8(buffer)), working_color_space, color_space, icc_output, icc_input
-            )
-        return np.asarray(pil_img), icc_bytes
+            return self._greyscale_to_u8(buffer, working_color_space, color_space, icc_output, icc_input)
+        if not self._has_custom_icc(icc_input, icc_output) and working_color_space == color_space:
+            return float_to_uint8(buffer), self._get_target_icc_bytes(color_space, None)
+        # Convert at 16 bits and round to 8 once: near the destination gamut edge, one 8-bit
+        # source step moves a near-zero destination channel by many codes. The 8-bit PIL
+        # transform is the fallback when the CMS codec cannot load or refuses the profiles.
+        src_bytes = self._get_target_icc_bytes(working_color_space, icc_input)
+        dst_bytes = self._get_target_icc_bytes(color_space, icc_output)
+        if src_bytes and dst_bytes:
+            img16 = float_to_uint16(buffer)
+            out16 = apply_matrix_trc_u16(img16, src_bytes, dst_bytes)
+            if out16 is None:
+                try:
+                    out16 = _cms_transform_strips(np.ascontiguousarray(img16), src_bytes, dst_bytes)
+                except ImportError as e:
+                    self._log_cms_codec_dlopen_error()
+                    logger.warning(f"imagecodecs CMS codec unavailable on this build ({e}); using the 8-bit transform")
+                except Exception as e:
+                    logger.warning(f"16-bit CMS transform failed ({e}); using the 8-bit transform")
+            if out16 is not None:
+                return negpy_core.lut_u16(out16, _u16_to_u8_lut()), dst_bytes
+        return self.apply_color_management(float_to_uint8(buffer), working_color_space, color_space, icc_output, icc_input)
 
     def render_display_array(
         self,
@@ -1913,7 +2043,7 @@ class ImageProcessor:
             f32_buffer = _downsample_to_long_edge(f32_buffer, target_long_px)
             if ir_full is not None and ir_full.shape[:2] != f32_buffer.shape[:2]:
                 th, tw = f32_buffer.shape[:2]
-                ir_full = cv2.resize(ir_full, (tw, th), interpolation=cv2.INTER_AREA)
+                ir_full = negpy_core.resize_area(np.ascontiguousarray(ir_full, dtype=np.float32), (tw, th))
             # Keep the decode only for the other half of the same scan, rendered next; else it pins memory across the next decode.
             if not keep_source:
                 self._source_cache_key = None
@@ -1955,12 +2085,13 @@ class ImageProcessor:
                 + luma_bake_token(params.retouch)
                 + clone_token(params.retouch)
             )
+            paint_planes = self._paint_plane(f32_buffer, params, None)
             f32_buffer, _, _, ir_routed = self._ir_bake(f32_buffer, ir_full, params, detect_key)
             orig_ret = params.retouch
             detected, hair_masks = self._detect_luma(params, f32_buffer, detect_key)
             f32_buffer = self._luma_bake(f32_buffer, detected, detect_key + hair_bake_token(orig_ret))
-            f32_buffer, manual_routed = self._manual_bake(f32_buffer, params, detect_key)
-            extra = [m for m in (ir_routed, manual_routed) if m is not None]
+            f32_buffer, manual_routed = self._manual_bake(f32_buffer, params, detect_key, paint_planes)
+            extra = ([] if ir_routed is None else [ir_routed]) + manual_routed
             if extra:
                 hair_masks = hair_masks + extra
             if hair_masks:
@@ -1992,6 +2123,7 @@ class ImageProcessor:
                     wants_uv_grid=False,
                     readback_metrics=False,
                     skip_flatfield=True,  # f32_buffer already flat-fielded by _load_source_f32
+                    source_baked=True,
                     cam_xyz=self._cam_xyz_by_path.get(file_path, (None, None))[0],
                     camera_wb=self._cam_xyz_by_path.get(file_path, (None, None))[1],
                 )
@@ -2148,30 +2280,27 @@ class ImageProcessor:
         """
         if working_color_space == color_space:
             return img_u16, self._get_target_icc_bytes(color_space, output_icc_path)
-        lin = np.clip(np.asarray(working_oetf_decode(img_u16.astype(np.float32) / 65535.0)), 0.0, 1.0)
-        gray = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1.0 / 2.4) - 0.055)
-        out = np.clip(gray * 65535.0 + 0.5, 0.0, 65535.0).astype(np.uint16)
+        out = negpy_core.lut_u16(np.ascontiguousarray(img_u16), _grey_reencode_lut(working_color_space, 16))
         return out, self._get_target_icc_bytes(color_space, output_icc_path)
 
-    def _greyscale_to_pil_u8(
+    def _greyscale_to_u8(
         self,
         buffer: np.ndarray,
         working_color_space: str,
         color_space: str,
         output_icc_path: Optional[str],
         input_icc_path: Optional[str] = None,
-    ) -> Tuple[Image.Image, Optional[bytes]]:
-        """Greyscale buffer -> color-managed 8-bit L image for JPEG/WebP.
+    ) -> Tuple[np.ndarray, Optional[bytes]]:
+        """Greyscale buffer -> color-managed 8-bit luma for JPEG/WebP.
 
         Runs the 16-bit grey re-encode first so the 8-bit result carries the same
         TRC (and profile bytes) as the greyscale TIFF/PNG of the same edit.
         """
         img16 = float_to_uint_luma(np.ascontiguousarray(buffer), bit_depth=16)
-        img16, icc_bytes = self._apply_color_management_u16_greyscale(
-            img16, working_color_space, color_space, output_icc_path, input_icc_path
-        )
-        img8 = np.clip(np.round(img16.astype(np.float32) / 257.0), 0.0, 255.0).astype(np.uint8)
-        return Image.fromarray(img8), icc_bytes
+        icc_bytes = self._get_target_icc_bytes(color_space, output_icc_path)
+        if working_color_space == color_space:
+            return negpy_core.lut_u16(img16, _grey_reencode_lut(None, 8)), icc_bytes
+        return negpy_core.lut_u16(img16, _grey_reencode_lut(working_color_space, 8)), icc_bytes
 
     def _apply_color_management_u16(
         self,
@@ -2203,6 +2332,13 @@ class ImageProcessor:
             if src_bytes is None or dst_bytes is None:
                 logger.warning("CMS skipped: ICC profile not found")
                 return img_u16, self._get_target_icc_bytes(color_space, output_icc_path)
+
+            # Matrix/TRC pairs take the exact kernel: lcms resamples a 16-bit transform to a
+            # grid, which drifts near the destination gamut edge. LUT profiles keep lcms.
+            if img_u16.ndim == 3:
+                fast = apply_matrix_trc_u16(img_u16, src_bytes, dst_bytes)
+                if fast is not None:
+                    return fast, dst_bytes
 
             try:
                 result = _cms_transform_strips(np.ascontiguousarray(img_u16), src_bytes, dst_bytes)
@@ -2244,37 +2380,35 @@ class ImageProcessor:
 
     def apply_color_management(
         self,
-        pil_img: Image.Image,
+        img: np.ndarray,
         working_color_space: str,
         color_space: str,
         output_icc_path: Optional[str],
         input_icc_path: Optional[str] = None,
-    ) -> Tuple[Image.Image, Optional[bytes]]:
-        """ICC transform for export. Source is the input override or working space;
-        destination is the output override or target space."""
+    ) -> Tuple[np.ndarray, Optional[bytes]]:
+        """ICC transform of a uint8 HxWx3 or HxW export buffer. Source is the input override or
+        working space; destination is the output override or target space."""
         has_custom = self._has_custom_icc(input_icc_path, output_icc_path)
         if not has_custom and working_color_space == color_space:
-            return pil_img, self._get_target_icc_bytes(color_space, None)
+            return img, self._get_target_icc_bytes(color_space, None)
 
         try:
             p_src = self._resolve_src_profile(working_color_space, input_icc_path)
             p_dst = self._resolve_dst_profile(color_space, output_icc_path)
             if p_dst is None:
-                return pil_img, self._get_target_icc_bytes(color_space, None)
+                return img, self._get_target_icc_bytes(color_space, None)
 
-            if pil_img.mode not in ("RGB", "L"):
-                pil_img = pil_img.convert("RGB" if pil_img.mode != "I;16" else "L")
-
-            if pil_img.mode == "RGB":
+            if img.ndim == 3:
                 # Matrix/TRC pairs take the parallel kernel; LUT profiles (printer
                 # ICCs) return None and fall through to exact lcms.
                 src_bytes = self._get_target_icc_bytes(working_color_space, input_icc_path)
                 dst_bytes = self._get_target_icc_bytes(color_space, output_icc_path)
                 if src_bytes and dst_bytes:
-                    fast = apply_matrix_trc_u8(np.asarray(pil_img), src_bytes, dst_bytes)
+                    fast = apply_matrix_trc_u8(img, src_bytes, dst_bytes)
                     if fast is not None:
-                        return Image.fromarray(fast), dst_bytes
+                        return fast, dst_bytes
 
+            pil_img = Image.fromarray(img)
             result_pil = ImageCms.profileToProfile(
                 pil_img,
                 p_src,
@@ -2283,14 +2417,13 @@ class ImageProcessor:
                 outputMode="RGB" if pil_img.mode != "L" else "L",
                 flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
             )
-            if result_pil:
-                pil_img = result_pil
-            return pil_img, self._get_target_icc_bytes(color_space, output_icc_path)
+            out = np.asarray(result_pil) if result_pil else img
+            return out, self._get_target_icc_bytes(color_space, output_icc_path)
         except Exception as e:
             logger.error(f"CMS transformation failed: {e}")
             # The pixels never left the working space, so tag them with it (a CMYK or Gray
             # profile cannot take RGB pixels). Untagged, the export reads as sRGB.
-            return pil_img, self._get_target_icc_bytes(working_color_space, input_icc_path)
+            return img, self._get_target_icc_bytes(working_color_space, input_icc_path)
 
     @staticmethod
     def soft_proof_preview(
@@ -2325,11 +2458,11 @@ class ImageProcessor:
             # littleCMS needs RGB against the RGB working/output profiles.
             if pil_img.mode != "RGB":
                 pil_img = pil_img.convert("RGB")
-            buf_f32 = np.asarray(pil_img, dtype=np.float32) / 255.0
-            buf_f32, bypassed = ImageProcessor._try_matrix_bypass(buf_f32, input_icc_path)
-            if bypassed:
-                pil_img = Image.fromarray(np.clip(buf_f32 * 255.0 + 0.5, 0, 255).astype(np.uint8))
-                input_icc_path = None
+            if input_icc_path and os.path.exists(input_icc_path):
+                buf_f32, bypassed = ImageProcessor._try_matrix_bypass(uint8_to_float32(np.asarray(pil_img)), input_icc_path)
+                if bypassed:
+                    pil_img = Image.fromarray(float_to_uint8(buf_f32))
+                    input_icc_path = None
             p_src = ImageProcessor._resolve_src_profile(working_color_space, input_icc_path)
             # Custom output profile, or the working space when only an input is set.
             p_dst = ImageProcessor._resolve_dst_profile(working_color_space, output_icc_path)

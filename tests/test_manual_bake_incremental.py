@@ -56,6 +56,10 @@ def _source_key(settings: WorkspaceConfig) -> str:
     return "src" + manual_bake_token(settings.retouch)
 
 
+def _bake(proc: ImageProcessor, img, settings: WorkspaceConfig, key: str):
+    return proc._manual_bake(img, settings, key, proc._paint_plane(img, settings, None))
+
+
 class TestIncrementalMatchesFullRecompute:
     def test_appending_one_stroke_at_a_time(self):
         img, strokes = _scene()
@@ -63,10 +67,10 @@ class TestIncrementalMatchesFullRecompute:
         for n in range(1, len(strokes) + 1):
             settings = _config(strokes[:n])
             key = _source_key(settings)
-            got, got_wide = proc._manual_bake(img, settings, key)
-            want, want_wide = ImageProcessor()._manual_bake(img, settings, key)
+            got, got_wide = _bake(proc, img, settings, key)
+            want, want_wide = _bake(ImageProcessor(), img, settings, key)
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=f"mismatch at {n} strokes")
-            assert (got_wide is None) == (want_wide is None)
+            assert len(got_wide) == len(want_wide)
 
     def test_appending_all_at_once_matches_one_at_a_time(self):
         """The end state must not depend on how you got there."""
@@ -74,10 +78,10 @@ class TestIncrementalMatchesFullRecompute:
         stepwise = ImageProcessor()
         for n in range(1, len(strokes) + 1):
             settings = _config(strokes[:n])
-            out, _ = stepwise._manual_bake(img, settings, _source_key(settings))
+            out, _ = _bake(stepwise, img, settings, _source_key(settings))
 
         settings_all = _config(strokes)
-        direct_out, _ = ImageProcessor()._manual_bake(img, settings_all, _source_key(settings_all))
+        direct_out, _ = _bake(ImageProcessor(), img, settings_all, _source_key(settings_all))
         np.testing.assert_array_equal(np.asarray(out), np.asarray(direct_out))
 
     def test_a_stroke_that_finds_nothing_still_matches(self):
@@ -85,13 +89,13 @@ class TestIncrementalMatchesFullRecompute:
         treat that as if the earlier strokes' bake had changed."""
         img, strokes = _scene()
         shape = img.shape[:2]
-        clean_stroke = _stroke(0.5, 0.5, shape, diameter_px=6.0)  # nothing there
+        clean_stroke = ([[0.4, 0.5], [0.5, 0.5], [0.6, 0.5]], _size_at_ref(6.0, shape), 0.0, 0.0)  # a drag over nothing
         proc = ImageProcessor()
         settings1 = _config(strokes[:1])
-        proc._manual_bake(img, settings1, _source_key(settings1))
+        _bake(proc, img, settings1, _source_key(settings1))
         settings2 = _config(strokes[:1] + [clean_stroke])
-        got, _ = proc._manual_bake(img, settings2, _source_key(settings2))
-        want, _ = ImageProcessor()._manual_bake(img, settings2, _source_key(settings2))
+        got, _ = _bake(proc, img, settings2, _source_key(settings2))
+        want, _ = _bake(ImageProcessor(), img, settings2, _source_key(settings2))
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
     def test_removing_a_stroke_falls_back_and_still_matches(self):
@@ -100,11 +104,11 @@ class TestIncrementalMatchesFullRecompute:
         img, strokes = _scene()
         proc = ImageProcessor()
         settings3 = _config(strokes)
-        proc._manual_bake(img, settings3, _source_key(settings3))
+        _bake(proc, img, settings3, _source_key(settings3))
 
         settings2 = _config(strokes[:2])
-        got, _ = proc._manual_bake(img, settings2, _source_key(settings2))
-        want, _ = ImageProcessor()._manual_bake(img, settings2, _source_key(settings2))
+        got, _ = _bake(proc, img, settings2, _source_key(settings2))
+        want, _ = _bake(ImageProcessor(), img, settings2, _source_key(settings2))
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
     def test_a_new_source_key_falls_back_and_still_matches(self):
@@ -113,9 +117,9 @@ class TestIncrementalMatchesFullRecompute:
         img, strokes = _scene()
         proc = ImageProcessor()
         settings = _config(strokes[:2])
-        proc._manual_bake(img, settings, _source_key(settings) + "|other")
-        got, _ = proc._manual_bake(img, settings, _source_key(settings))
-        want, _ = ImageProcessor()._manual_bake(img, settings, _source_key(settings))
+        _bake(proc, img, settings, _source_key(settings) + "|other")
+        got, _ = _bake(proc, img, settings, _source_key(settings))
+        want, _ = _bake(ImageProcessor(), img, settings, _source_key(settings))
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
@@ -126,60 +130,55 @@ class TestIncrementalSkipsUnchangedWork:
         img, strokes = _scene()
         proc = ImageProcessor()
         seen_counts: list[int] = []
-        real = ip_mod.strokes_to_score
+        real = ip_mod.paint_to_score
 
-        def counting(image, s, spots):
+        def counting(image, s, spots, averaged=None):
             seen_counts.append(len(s))
-            return real(image, s, spots)
+            return real(image, s, spots, averaged)
 
-        with patch.object(ip_mod, "strokes_to_score", side_effect=counting):
+        with patch.object(ip_mod, "paint_to_score", side_effect=counting):
             for n in range(1, len(strokes) + 1):
                 settings = _config(strokes[:n])
-                proc._manual_bake(img, settings, _source_key(settings))
+                _bake(proc, img, settings, _source_key(settings))
 
         assert seen_counts == [1, 1, 1], f"expected one new stroke scored per call, got {seen_counts}"
 
     def test_appending_a_stroke_only_fills_the_new_component(self):
-        """apply_score_repair does the actual pixel fill per connected component; a
-        previously-filled, untouched component must not be redone. repair_components
-        looks the name up in its own defining module (retouch.logic), not image_processor's
-        imported reference to it, so that is what has to be patched."""
+        """repair_components re-fills only the components that hold a dirty pixel; an
+        untouched one keeps what base_out already holds there."""
         from negpy.features.retouch import logic as retouch_logic
 
         img, strokes = _scene()
-        proc = ImageProcessor()
-        call_counts: list[int] = []
-        real = retouch_logic.apply_score_repair
-
-        def counting(*a, **k):
-            call_counts.append(1)
-            return real(*a, **k)
-
-        with patch.object(retouch_logic, "apply_score_repair", side_effect=counting):
-            for n in range(1, len(strokes) + 1):
-                call_counts.clear()
-                settings = _config(strokes[:n])
-                proc._manual_bake(img, settings, _source_key(settings))
-                assert call_counts == [1], f"expected exactly one fill for the new component at {n} strokes, got {len(call_counts)}"
+        score, _ = retouch_logic.paint_to_score(img, strokes, [])
+        assert score is not None
+        base = np.full_like(img, 7.0)
+        dirty = np.zeros(img.shape[:2], dtype=bool)
+        dirty[188:196, 58:66] = True  # the newest stroke only
+        out = np.asarray(retouch_logic.repair_components(img, score, floor=False, base_out=base, dirty=dirty))
+        fresh = np.asarray(retouch_logic.repair_components(img, score, floor=False))
+        for y, x in ((31, 31), (121, 121)):
+            np.testing.assert_array_equal(out[y, x], base[y, x])
+        np.testing.assert_array_equal(out[191, 61], fresh[191, 61])
+        assert not np.array_equal(out[191, 61], base[191, 61])
 
     def test_dust_removal_on_detects_once_and_stays_incremental(self):
         img, strokes = _scene()
         proc = ImageProcessor()
         stats_calls: list[int] = []
         seen_counts: list[int] = []
-        real_stats, real_score = ip_mod.compute_dust_stats, ip_mod.strokes_to_score
+        real_stats, real_score = ip_mod.compute_dust_stats, ip_mod.paint_to_score
 
         def counting_stats(*a, **k):
             stats_calls.append(1)
             return real_stats(*a, **k)
 
-        def counting_score(image, s, spots):
+        def counting_score(image, s, spots, averaged=None):
             seen_counts.append(len(s))
-            return real_score(image, s, spots)
+            return real_score(image, s, spots, averaged)
 
         with (
             patch.object(ip_mod, "compute_dust_stats", side_effect=counting_stats),
-            patch.object(ip_mod, "strokes_to_score", side_effect=counting_score),
+            patch.object(ip_mod, "paint_to_score", side_effect=counting_score),
         ):
             for n in range(1, len(strokes) + 1):
                 base = _config(strokes[:n])
@@ -188,3 +187,67 @@ class TestIncrementalSkipsUnchangedWork:
 
         assert len(stats_calls) == 1
         assert seen_counts == [1, 1, 1]
+
+
+class TestPaintPlane:
+    def test_a_smaller_detection_plane_repairs_under_the_stroke(self):
+        img = _grainy(480, 480, seed=9)
+        img[238:242, 238:242] = 0.92
+        plane = np.ascontiguousarray(img[::2, ::2])
+        settings = _config([_stroke(0.5, 0.5, img.shape[:2], diameter_px=24.0)])
+        out, _ = ImageProcessor()._manual_bake(img, settings, _source_key(settings), (plane, plane))
+        assert out[238:242, 238:242].max() < 0.7
+        assert np.array_equal(out[:100], img[:100])
+
+    def test_paint_over_a_mark_that_an_earlier_bake_repaired(self):
+        """The plane is pooled before the bakes, so it still shows a mark the buffer has lost."""
+        plane, strokes = _scene()
+        baked = _grainy(240, 240, seed=7)
+        settings = _config(strokes[:1])
+        out, _ = ImageProcessor()._manual_bake(baked, settings, _source_key(settings), (plane, plane))
+        assert np.isfinite(out).all()
+        assert abs(float(out[30:33, 30:33].mean()) - 0.5) < 0.05
+
+    def test_a_painted_hair_reaches_the_inpaint_masks(self):
+        img = _grainy(200, 200)
+        for i in range(40, 160):
+            img[100 + (i - 100) // 6, i] = 0.95
+        stroke = ([[0.2, 0.47], [0.5, 0.5], [0.8, 0.53]], _size_at_ref(20.0, (200, 200)), 0.0, 0.0)
+        settings = _config([stroke])
+        _, masks = _bake(ImageProcessor(), img, settings, _source_key(settings))
+        assert any(m[100, 100] for m in masks)
+
+    def test_a_bright_scratch_survives_the_pooled_plane(self):
+        """Min-pooling erases a thin bright mark, so the scratch pass reads the averaged plane."""
+        from negpy.features.retouch.logic import downsample_ir
+
+        img = _grainy(480, 480, seed=11)
+        img[239:241, 200:280] = 0.9
+        proc = ImageProcessor()
+        settings = _config([([[0.42, 0.5], [0.5, 0.5], [0.58, 0.5]], _size_at_ref(16.0, img.shape[:2]), 0.0, 0.0)])
+        pooled = np.ascontiguousarray(downsample_ir(img, 240), dtype=np.float32)
+        assert pooled[120, 105:135].max() < 0.7, "the pooled plane must have lost the scratch for this test to mean anything"
+        planes = proc._paint_plane(img, settings, pooled)
+        out, masks = proc._manual_bake(img, settings, _source_key(settings), planes)
+        if masks:
+            from negpy.features.retouch.logic import apply_hair_inpaint
+
+            out = np.asarray(apply_hair_inpaint(out, masks))
+        assert out[239:241, 215:265].max() < 0.7
+
+    def test_an_already_baked_source_is_not_baked_again(self):
+        """The export fallback hands run_pipeline a buffer with the heals in it: a second gate
+        finds repaired film, and a click would then fill its whole disc."""
+        img, strokes = _scene()
+        settings = _config(strokes[:1])
+        proc = ImageProcessor()
+        with patch.object(ImageProcessor, "_manual_bake", side_effect=AssertionError("baked twice")):
+            proc.run_pipeline(img, settings, "src", render_size_ref=240, prefer_gpu=False, readback_metrics=False, source_baked=True)
+
+    def test_the_planes_are_pooled_once_per_source(self):
+        _, strokes = _scene()
+        img = _grainy(300, 6000, seed=2)
+        proc = ImageProcessor()
+        first = proc._paint_plane(img, _config(strokes[:1]), None)
+        assert first[0].shape != img.shape
+        assert proc._paint_plane(img, _config(strokes[:2]), None)[0] is first[0]

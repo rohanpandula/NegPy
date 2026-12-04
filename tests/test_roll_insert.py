@@ -12,7 +12,7 @@ from conftest import FakeRepo
 from negpy.desktop.controller import AppController
 from negpy.desktop.view.sidebar.scan_output import ScanOutputPanel
 from negpy.desktop.view.sidebar.scanlight import ScanlightSidebar
-from negpy.infrastructure.capture.lento_dock import DockEvent, LentoDock, insert_pressed
+from negpy.infrastructure.capture.lento_transport import DockEvent, LentoDock, insert_pressed
 from negpy.infrastructure.capture.settings import KeepMode
 from negpy.services.assets import rolls
 from negpy.services.assets.rolls import following_roll_name
@@ -316,7 +316,7 @@ class _Serial:
 
 
 def _dock(monkeypatch):
-    from negpy.infrastructure.capture import lento_dock
+    from negpy.infrastructure.capture import lento_transport as lento_dock
 
     class _NoThread:
         def __init__(self, target=None, name=None, daemon=None):

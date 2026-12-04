@@ -1,7 +1,7 @@
-"""Roll membership: a Roll is a named, navigable group of frames -- either a real
-library folder recognized as a roll, or a virtual roll built by hand from whatever the
-Film Strip currently holds (a search result, a hand-picked selection, extras added to a
-folder roll that are not physically in that folder).
+"""Roll membership: a Roll is a named, navigable group of frames: either a folder roll,
+the image files of one library folder minus those removed from it, or a virtual roll, a
+fixed list of frames saved from whatever the Film Strip held (a search result, a
+hand-picked selection).
 
 Edits are not stored here and are not scoped by roll by default: they stay in the edits
 DB under each frame's own content hash, exactly as if no Roll existed. A Roll only
@@ -13,22 +13,25 @@ a handful of film, rig and scanning facts that describe the roll rather than one
 frame's own look.
 """
 
+import copy
 import os
 import re
 import time
 import uuid
 from dataclasses import replace
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
 from negpy.features.exposure.normalization import BOUNDS_VERSION
 from negpy.features.metadata.models import GEAR_FIELDS, PROCESS_FIELDS, SCANNING_FIELDS
-from negpy.features.process.models import neutral_axis_tuple, with_film_fields
-from negpy.services.assets.library import folder_counts
+from negpy.features.process.models import FADE_CARD_FIELDS, neutral_axis_tuple, with_film_fields
+from negpy.services.assets.library import folder_counts, folder_image_paths
 
 if TYPE_CHECKING:
     from negpy.domain.models import WorkspaceConfig
 
+# A folder roll is the image files in its folder minus its "excluded_paths". Nothing reads a record's
+# "extra_paths"; a new folder roll keeps an empty one for older versions, which read it without a default.
 ROLLS_KEY = "rolls_by_id"
 IMPORT_SOURCES_KEY = "roll_import_sources"
 DISMISSED_FOLDERS_KEY = "dismissed_folder_rolls"
@@ -36,6 +39,9 @@ ROLL_PATH_SEP = "/"
 DISCOVERY_FILTERS_KEY = "roll_discovery_filters"
 DEFAULT_DISCOVERY_FILTERS = ("export",)
 _FORK_SEP = "#roll:"
+# A folder roll a Discovery Filter skips keeps its record under this mark, out of every roll list,
+# until its folder is recognized again. It stays in the one store, so every migration still reaches it.
+FILTERED = "filtered"
 
 
 def _read(repo: Any) -> Dict[str, dict]:
@@ -127,24 +133,73 @@ def following_roll_name(name: str, taken: Callable[[str], bool]) -> str:
 def recognize_folder(repo: Any, path: str, name: str = "") -> str:
     """Mark *path* as a recognized folder roll. Idempotent: returns the existing id
     when the folder is already recognized, without touching its stored name."""
-    dismissed = _dismissed_folders(repo)
-    kept = [p for p in dismissed if _folder_key(p) != _folder_key(path)]
-    if kept != dismissed:
-        repo.save_global_setting(DISMISSED_FOLDERS_KEY, kept)
+    _undismiss(repo, path)
     existing = folder_roll_id_for_path(repo, path)
     if existing:
+        if _view(repo)[existing].get(FILTERED):
+            store = _read(repo)
+            store[existing] = {k: v for k, v in store[existing].items() if k != FILTERED}
+            _write(repo, store)
         return existing
     store = _read(repo)
     roll_id = uuid.uuid4().hex
     store[roll_id] = {
         "kind": "folder",
-        "name": name or _import_name(repo, path) or path.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1] or path,
+        "name": name or folder_roll_name(repo, path),
         "folder_path": path,
         "extra_paths": [],
         "created_at": time.time(),
     }
     _write(repo, store)
     return roll_id
+
+
+def _undismiss(repo: Any, path: str) -> None:
+    dismissed = _dismissed_folders(repo)
+    kept = [p for p in dismissed if _folder_key(p) != _folder_key(path)]
+    if kept != dismissed:
+        repo.save_global_setting(DISMISSED_FOLDERS_KEY, kept)
+
+
+def folder_roll_name(repo: Any, path: str) -> str:
+    """The name a folder roll of *path* takes: its path from the import source, else the folder's name."""
+    return _import_name(repo, path) or path.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1] or path
+
+
+def folder_scope(paths: Collection[str]) -> tuple[Optional[str], List[str]]:
+    """The one folder every one of *paths* sits directly in, or None, and that folder's image files
+    not among *paths*."""
+    folders = {_folder_key(os.path.dirname(p)): os.path.dirname(p) for p in paths}
+    if len(folders) != 1:
+        return None, []
+    folder = next(iter(folders.values()))
+    have = {_folder_key(p) for p in paths}
+    return folder, [p for p in folder_image_paths(folder) if _folder_key(p) not in have]
+
+
+def create_folder_roll(repo: Any, path: str, excluded: Sequence[str] = ()) -> str:
+    """A new folder roll of *path* that leaves out *excluded*; *path* must have no folder roll yet."""
+    roll_id = recognize_folder(repo, path)
+    if excluded:
+        store = _read(repo)
+        store[roll_id]["excluded_paths"] = list(excluded)
+        _write(repo, store)
+    return roll_id
+
+
+def convert_to_folder_roll(repo: Any, roll_id: str, folder: str, excluded: Sequence[str]) -> str:
+    """Make virtual roll *roll_id* the folder roll of *folder* in place, leaving out *excluded*.
+    The id, and every record keyed by it, stays. Returns the roll's new name."""
+    store = _read(repo)
+    entry = store.get(roll_id)
+    if entry is None or entry.get("kind") != "virtual":
+        return ""
+    _undismiss(repo, folder)
+    name = folder_roll_name(repo, folder)
+    entry.pop("member_paths", None)
+    entry.update(kind="folder", name=name, folder_path=folder, extra_paths=[], excluded_paths=list(excluded))
+    _write(repo, store)
+    return name
 
 
 def _import_name(repo: Any, path: str) -> str:
@@ -231,14 +286,15 @@ def _under(key: str, folder_key: str) -> bool:
 
 
 def prune_filtered_rolls(repo: Any) -> int:
-    """Drop folder rolls under an import source whose path from it matches a discovery
-    filter; returns how many. Not a delete, so removing the filter brings them back."""
+    """Hide folder rolls under an import source whose path from it matches a discovery
+    filter; returns how many it hid. A hidden roll keeps its settings, locks and forks,
+    and a walk that finds its folder again shows it."""
     filters = discovery_filters(repo)
     sources = [_folder_key(p) for p in import_sources(repo)]
     store = _read(repo)
     dropped = []
     for roll_id, entry in store.items():
-        if entry.get("kind") != "folder":
+        if entry.get("kind") != "folder" or entry.get(FILTERED):
             continue
         key = _folder_key(entry.get("folder_path") or "")
         for source in sources:
@@ -247,24 +303,39 @@ def prune_filtered_rolls(repo: Any) -> int:
                     dropped.append(roll_id)
                 break
     for roll_id in dropped:
-        del store[roll_id]
+        store[roll_id] = {**store[roll_id], FILTERED: True}
     if dropped:
         _write(repo, store)
     return len(dropped)
 
 
-def delete_folder_rolls(repo: Any, folder: str) -> None:
-    """Delete every folder roll at or under *folder*, and forget import sources there."""
-    key = _folder_key(folder)
-    ids = [
+def is_hidden(repo: Any, roll_id: Optional[str]) -> bool:
+    """Whether a Discovery Filter hides *roll_id* from every roll list."""
+    return bool(roll_id) and bool((_view(repo).get(roll_id) or {}).get(FILTERED))
+
+
+def hidden_rolls_under(repo: Any, folders: Sequence[str]) -> List[str]:
+    """The hidden folder rolls at or under one of *folders*."""
+    keys = [_folder_key(folder) for folder in folders]
+    return [
         roll_id
         for roll_id, entry in _view(repo).items()
-        if entry.get("kind") == "folder" and _under(_folder_key(entry.get("folder_path") or ""), key)
+        if entry.get(FILTERED) and any(_under(_folder_key(entry.get("folder_path") or ""), key) for key in keys)
     ]
-    for roll_id in ids:
-        delete_roll(repo, roll_id)
+
+
+def forget_import_sources(repo: Any, folders: List[str]) -> None:
+    """Forget every import source at or under one of *folders* that no remaining folder roll
+    sits under: Refresh still walks a source for the rolls it keeps."""
+    keys = [_folder_key(folder) for folder in folders]
+    remaining = [_folder_key(entry.get("folder_path") or "") for entry in _view(repo).values() if entry.get("kind") == "folder"]
+
+    def forget(source: str) -> bool:
+        key = _folder_key(source)
+        return any(_under(key, folder) for folder in keys) and not any(_under(roll, key) for roll in remaining)
+
     sources = import_sources(repo)
-    kept = [p for p in sources if not _under(_folder_key(p), key)]
+    kept = [p for p in sources if not forget(p)]
     if kept != sources:
         repo.save_global_setting(IMPORT_SOURCES_KEY, kept)
 
@@ -282,27 +353,39 @@ def create_virtual_roll(repo: Any, name: str, member_paths: List[str]) -> str:
     return roll_id
 
 
-def add_extra_members(repo: Any, roll_id: str, paths: List[str], parts: Sequence[str] = ()) -> None:
-    """Extend a roll's membership, in one write: a folder roll's extra_paths, or a virtual
-    roll's member_paths. Skips an unknown roll id, paths already members and files the
-    folder's own walk already finds. *parts* (a composite's or triplet's other files) leave
-    excluded_paths with *paths* but never join the membership."""
+def add_members(repo: Any, roll_id: str, paths: List[str], parts: Sequence[str] = ()) -> List[str]:
+    """Add *paths* to a roll, in one write. A virtual roll gains them in member_paths. A folder
+    roll holds only its folder's files, so *paths* and *parts* (a composite's or triplet's other
+    files) only leave its excluded_paths. Returns the *paths* that left excluded_paths."""
     store = _read(repo)
     entry = store.get(roll_id)
     if entry is None:
-        return
-    key = "extra_paths" if entry["kind"] == "folder" else "member_paths"
-    known = set(entry[key])
-    folder = _folder_key(entry["folder_path"]) if entry["kind"] == "folder" else None
-    new = [p for p in dict.fromkeys(paths) if p not in known and _folder_key(os.path.dirname(p)) != folder]
+        return []
+    if entry["kind"] == "folder":
+        new = []
+    else:
+        known = set(entry["member_paths"])
+        new = [p for p in dict.fromkeys(paths) if p not in known]
     added = {_folder_key(p) for p in (*paths, *parts)}
     excluded = entry.get("excluded_paths", [])
     kept = [p for p in excluded if _folder_key(p) not in added]
+    if new:
+        entry["member_paths"] = [*entry["member_paths"], *new]
+    if kept != excluded:
+        entry["excluded_paths"] = kept
     if new or kept != excluded:
-        entry[key] = [*entry[key], *new]
-        if kept != excluded:
-            entry["excluded_paths"] = kept
         _write(repo, store)
+    lifted = {_folder_key(p) for p in excluded} - {_folder_key(p) for p in kept}
+    return [p for p in dict.fromkeys(paths) if _folder_key(p) in lifted]
+
+
+def outside_folder(repo: Any, roll_id: str, paths: List[str]) -> List[str]:
+    """The *paths* a folder roll cannot hold: those not directly in its folder. [] for a virtual roll."""
+    entry = _view(repo).get(roll_id)
+    if entry is None or entry.get("kind") != "folder":
+        return []
+    folder = _folder_key(entry.get("folder_path") or "")
+    return [p for p in paths if _folder_key(os.path.dirname(p)) != folder]
 
 
 def remove_members(repo: Any, roll_id: str, paths: List[str], hashes: List[str]) -> List[str]:
@@ -315,9 +398,8 @@ def remove_members(repo: Any, roll_id: str, paths: List[str], hashes: List[str])
     if entry is None:
         return []
     gone = {_folder_key(p) for p in paths}
-    for key in ("extra_paths", "member_paths"):
-        if key in entry:
-            entry[key] = [p for p in entry[key] if _folder_key(p) not in gone]
+    if "member_paths" in entry:
+        entry["member_paths"] = [p for p in entry["member_paths"] if _folder_key(p) not in gone]
     if entry["kind"] == "folder":
         folder = _folder_key(entry["folder_path"])
         own = [p for p in dict.fromkeys(paths) if _folder_key(os.path.dirname(p)) == folder]
@@ -327,6 +409,8 @@ def remove_members(repo: Any, roll_id: str, paths: List[str], hashes: List[str])
     drop = set(hashes)
     if "frame_overrides" in entry:
         entry["frame_overrides"] = {h: cards for h, cards in entry["frame_overrides"].items() if h not in drop}
+    if "frame_baselines" in entry:
+        entry["frame_baselines"] = {h: cards for h, cards in entry["frame_baselines"].items() if h not in drop}
     if "scenes" in entry:
         scenes = dict(entry["scenes"])
         _pull_members(scenes, list(drop))
@@ -352,6 +436,26 @@ def excluded_paths(repo: Any, folders: Sequence[str]) -> frozenset:
 
 def is_excluded_key(path: str, excluded: Collection[str]) -> bool:
     return _folder_key(path) in excluded
+
+
+def removed_paths(repo: Any, roll_id: str) -> List[str]:
+    """The files Remove from Roll took out of a folder roll that are still on disk."""
+    entry = _view(repo).get(roll_id)
+    if entry is None or entry.get("kind") != "folder":
+        return []
+    return [p for p in entry.get("excluded_paths", ()) if os.path.isfile(p)]
+
+
+def restore_removed(repo: Any, roll_id: str) -> List[str]:
+    """Empty a folder roll's excluded_paths, in one write. Returns the files still on disk."""
+    store = _read(repo)
+    entry = store.get(roll_id)
+    if entry is None or entry.get("kind") != "folder" or not entry.get("excluded_paths"):
+        return []
+    back = [p for p in entry["excluded_paths"] if os.path.isfile(p)]
+    entry["excluded_paths"] = []
+    _write(repo, store)
+    return back
 
 
 def roll_edit_hash(from_hash: str, roll_id: str) -> str:
@@ -419,6 +523,27 @@ def unfork_edit(repo: Any, roll_id: str, from_hash: str) -> None:
     repo.delete_file_settings(roll_edit_hash(from_hash, roll_id))
 
 
+def home_roll_lookup(repo: Any) -> Callable[[str], Optional[str]]:
+    """`home_roll` for many paths from one read of the store; a folder *path* answers the roll
+    of that folder. A folder roll wins over a virtual one, the first in store order."""
+    folders: Dict[str, str] = {}
+    members: Dict[str, str] = {}
+    for roll_id, entry in _view(repo).items():
+        if entry.get("kind") == "folder":
+            if entry.get("folder_path"):
+                folders.setdefault(_folder_key(entry["folder_path"]), roll_id)
+        else:
+            for member in entry.get("member_paths", ()):
+                members.setdefault(member, roll_id)
+
+    def lookup(path: str) -> Optional[str]:
+        if os.path.isdir(path):
+            return folders.get(_folder_key(path))
+        return folders.get(_folder_key(os.path.dirname(os.path.abspath(path)))) or members.get(path)
+
+    return lookup
+
+
 def home_roll(repo: Any, path: str) -> Optional[str]:
     """The roll *path* belongs to when none is active: a folder roll wins over a virtual
     one, being the file's physical home and the likeliest place its facts were set."""
@@ -437,20 +562,16 @@ def frame_roll(repo: Any, active_roll_id: Optional[str], asset: dict) -> Optiona
 
 
 def rolls_containing_path(repo: Any, path: str) -> List[str]:
-    """Every roll *path* belongs to: under a folder roll's own folder or in its
-    extra_paths, or listed in a virtual roll's member_paths. A cheap path comparison
-    against the small rolls store, not a disk walk -- good enough to decide whether
-    forking a path is meaningful (it is shared with at least one other roll)."""
-    norm = os.path.normcase(os.path.abspath(path))
+    """Every roll *path* belongs to: directly in a folder roll's folder (not a subfolder, which
+    its walk never opens) and not removed from it, or listed in a virtual roll's member_paths.
+    A cheap path comparison against the small rolls store, not a disk walk."""
+    parent = os.path.normcase(os.path.dirname(os.path.abspath(path)))
     out = []
     for roll_id, entry in _view(repo).items():
         if entry.get("kind") == "folder":
             folder = entry.get("folder_path", "")
-            folder_norm = os.path.normcase(os.path.abspath(folder)) if folder else ""
-            in_folder = bool(folder_norm) and norm.startswith(folder_norm + os.sep)
-            if in_folder and _folder_key(path) in {_folder_key(p) for p in entry.get("excluded_paths", ())}:
-                continue
-            if in_folder or path in entry.get("extra_paths", []):
+            in_folder = bool(folder) and os.path.normcase(os.path.abspath(folder)) == parent
+            if in_folder and _folder_key(path) not in {_folder_key(p) for p in entry.get("excluded_paths", ())}:
                 out.append(roll_id)
         elif path in entry.get("member_paths", []):
             out.append(roll_id)
@@ -474,15 +595,17 @@ def adopt_replacement(
     gone = set(dropped_paths)
     forked_in = []
     for roll_id, entry in store.items():
-        for key in ("extra_paths", "member_paths"):
-            if key in entry:
-                paths = [p for p in entry[key] if p not in gone]
-                if old_path in paths:
-                    paths = [*paths, new_path] if keep_source else [new_path if p == old_path else p for p in paths]
-                entry[key] = list(dict.fromkeys(paths))
+        if "member_paths" in entry:
+            paths = [p for p in entry["member_paths"] if p not in gone]
+            if old_path in paths:
+                paths = [*paths, new_path] if keep_source else [new_path if p == old_path else p for p in paths]
+            entry["member_paths"] = list(dict.fromkeys(paths))
         overrides = entry.get("frame_overrides", {})
         if old_hash in overrides and new_hash not in overrides:
             entry["frame_overrides"] = {**overrides, new_hash: list(overrides[old_hash])}
+            baselines = entry.get("frame_baselines", {})
+            if old_hash in baselines:
+                entry["frame_baselines"] = {**baselines, new_hash: copy.deepcopy(baselines[old_hash])}
         for scene_id, scene in entry.get("scenes", {}).items():
             if old_hash in scene["member_hashes"] and new_hash not in scene["member_hashes"]:
                 entry["scenes"][scene_id] = {**scene, "member_hashes": [*scene["member_hashes"], new_hash]}
@@ -535,32 +658,78 @@ def rename_folder_roll_disk(repo: Any, roll_id: str, new_name: str) -> Optional[
 def rehome_paths(repo: Any, move: Callable[[str], str]) -> None:
     """Pass every folder and member path of every roll through *move*."""
     store = _read(repo)
-    for entry in store.values():
+    owned = {_folder_key(e["folder_path"]): rid for rid, e in store.items() if e.get("kind") == "folder" and e.get("folder_path")}
+    for roll_id, entry in store.items():
         if entry.get("folder_path"):
-            entry["folder_path"] = move(entry["folder_path"])
-        for key in ("member_paths", "extra_paths", "excluded_paths"):
+            moved = move(entry["folder_path"])
+            # A folder roll never moves onto a folder that another folder roll holds; its removed frames stay with it.
+            if owned.get(_folder_key(moved), roll_id) != roll_id:
+                continue
+            entry["folder_path"] = moved
+        for key in ("member_paths", "excluded_paths"):
             if key in entry:
                 entry[key] = [move(p) for p in entry[key]]
     _write(repo, store)
 
 
-def delete_roll(repo: Any, roll_id: str) -> None:
-    """Forget a roll. A deleted folder roll is not recognized again by a Library refresh."""
+def delete_roll(repo: Any, roll_id: str) -> List[str]:
+    """Forget a roll. A deleted folder roll is not recognized again by a Library refresh.
+    Returns the edit hashes of its forks, which the caller deletes."""
     store = _read(repo)
     entry = store.pop(roll_id, None)
     if entry is None:
-        return
+        return []
     _write(repo, store)
     path = entry.get("folder_path")
     if entry.get("kind") == "folder" and path:
         dismissed = _dismissed_folders(repo)
         if _folder_key(path) not in {_folder_key(p) for p in dismissed}:
             repo.save_global_setting(DISMISSED_FOLDERS_KEY, [*dismissed, path])
+    return [roll_edit_hash(h, roll_id) for h in entry.get("forked_hashes", [])]
+
+
+_ROLL_SETTINGS_KEYS = (
+    "defaults",
+    "frame_seed",
+    "frame_overrides",
+    "frame_baselines",
+    "normalization",
+    "scenes",
+    "film_base",
+    "fade_crossover_source",
+)
+
+
+def reset_roll_settings(repo: Any, roll_id: str) -> Dict[str, Any]:
+    """Drop the roll's own values, card locks, baseline, film base and scenes. The name, the
+    frames and the forks stay. Returns what it dropped, for restore_roll_settings."""
+    store = _read(repo)
+    entry = store.get(roll_id)
+    if entry is None:
+        return {}
+    dropped = {key: entry.pop(key) for key in _ROLL_SETTINGS_KEYS if key in entry}
+    if dropped:
+        _write(repo, store)
+    return dropped
+
+
+def restore_roll_settings(repo: Any, roll_id: str, dropped: Dict[str, Any]) -> None:
+    """Put back what reset_roll_settings dropped, over whatever the roll holds for those keys now."""
+    store = _read(repo)
+    entry = store.get(roll_id)
+    if entry is None:
+        return
+    for key in _ROLL_SETTINGS_KEYS:
+        entry.pop(key, None)
+    entry.update(copy.deepcopy(dropped))
+    _write(repo, store)
 
 
 def all_rolls_sorted(repo: Any) -> List[tuple]:
-    """(roll_id, entry) pairs for every roll, folder and virtual alike, name-sorted."""
-    return sorted(_view(repo).items(), key=lambda pair: pair[1].get("name", "").casefold())
+    """(roll_id, entry) pairs for every roll the Library lists, folder and virtual alike,
+    name-sorted: a roll a Discovery Filter hides is left out."""
+    listed = (pair for pair in _view(repo).items() if not pair[1].get(FILTERED))
+    return sorted(listed, key=lambda pair: pair[1].get("name", "").casefold())
 
 
 def virtual_rolls(repo: Any) -> List[tuple]:
@@ -581,7 +750,7 @@ ROLL_DEFAULT_FIELDS: Dict[str, tuple] = {
     # edited and locked away from the roll exactly like every other card here, even
     # though a roll being one film type, scanned one way, means the common case is
     # every frame following it.
-    "film": ("process", ("process_mode", "positive_source")),
+    "film": ("process", ("process_mode", "positive_source", "slide_bw", "source_encoding")),
     "sensor": (
         "process",
         (
@@ -598,6 +767,10 @@ ROLL_DEFAULT_FIELDS: Dict[str, tuple] = {
             "hue_trim",
         ),
     ),
+    # A roll's slides usually faded alike, so one Estimate or hand-tuned survival serves them
+    # all; its own card, so a per-frame Estimate never locks the crosstalk. A camera RAW's white
+    # stays per frame (`_without_decode_white`).
+    "fade": ("process", FADE_CARD_FIELDS),
     # How the roll's camera RAWs decode: white balance, demosaic and highlight recovery.
     "demosaic": ("process", ("linear_raw", "demosaic_preview", "demosaic_export", "highlight_reconstruction")),
     "process": (
@@ -623,8 +796,7 @@ ROLL_DEFAULT_FIELDS: Dict[str, tuple] = {
     # spread (a metering run, not an edit).
     "baseline": ("process", ("use_luma_average", "use_color_average", "use_cast_average")),
     "lens": ("geometry", ("distortion_k1", "lens_distortion_from_metadata", "lens_ca_from_metadata")),
-    # profile_id also has a rig-global fallback, applied upstream of roll defaults, so a
-    # roll that names no profile of its own still gets the active one.
+    # A camera frame that names no profile_id takes the last chosen one, upstream of roll defaults.
     "flatfield": ("flatfield", ("apply", "profile_id")),
     # Metadata describes the roll almost by definition: one camera, one stock, one
     # development, one scanning rig. capture_frame is unique to one frame, and
@@ -659,12 +831,35 @@ def same_value(a: Any, b: Any) -> bool:
     return config_value(a) == config_value(b)
 
 
+# The fade white of a camera RAW: a reading of one frame's decode, which moves with its exposure.
+DECODE_WHITE_FIELDS = ("fade_white_r", "fade_white_g", "fade_white_b", "fade_white_space")
+
+
+def _without_decode_white(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """*fields* without a camera RAW's fade white (a set `fade_white_space`), which no other frame can use."""
+    if not fields.get("fade_white_space"):
+        return fields
+    return {k: v for k, v in fields.items() if k not in DECODE_WHITE_FIELDS}
+
+
+def frame_roll_defaults(defaults: Dict[str, Any], process: Any) -> Dict[str, Any]:
+    """*defaults* as they apply to a frame with *process*: a camera RAW frame that has measured
+    its own white keeps it over a roll's scanner white."""
+    if not getattr(process, "fade_white_space", ""):
+        return defaults
+    return {k: v for k, v in defaults.items() if k not in DECODE_WHITE_FIELDS}
+
+
 def roll_defaults(repo: Any, roll_id: str) -> Dict[str, Any]:
     """The roll's own value for each field it has set at least once. A field absent
     here has no roll default yet -- the frame's own saved value is what is used,
     exactly as before roll defaults existed."""
     entry = roll_for_id(repo, roll_id)
-    return dict(entry["defaults"]) if entry and entry.get("defaults") else {}
+    defaults = _without_decode_white(dict(entry["defaults"])) if entry and entry.get("defaults") else {}
+    # A roll Red stored before the Red trim existed has no trim, so a frame's own trim would sit on it.
+    if "fade_ratio_r" in defaults:
+        defaults.setdefault("fade_red_trim", 1.0)
+    return defaults
 
 
 def set_roll_defaults(repo: Any, roll_id: str, **fields: Any) -> None:
@@ -677,9 +872,27 @@ def set_roll_defaults(repo: Any, roll_id: str, **fields: Any) -> None:
     if entry is None:
         return
     defaults = dict(entry.get("defaults", {}))
-    defaults.update(fields)
+    defaults.update(_without_decode_white(fields))
     entry["defaults"] = defaults
     _write(repo, store)
+
+
+def set_roll_crossover_source(repo: Any, roll_id: str, name: str, table: Any) -> None:
+    """Records the frame *name* whose crossover *table* Share Crossover gave the roll. No-op for an unknown id."""
+    store = _read(repo)
+    entry = store.get(roll_id)
+    if entry is None:
+        return
+    entry["fade_crossover_source"] = {"name": name, "table": list(table)}
+    _write(repo, store)
+
+
+def roll_crossover_source(repo: Any, roll_id: str, table: Any) -> str:
+    """The frame Share Crossover took *table* from, "" when the roll's table came from elsewhere since."""
+    source = (roll_for_id(repo, roll_id) or {}).get("fade_crossover_source")
+    if not isinstance(source, dict) or table is None or not same_value(tuple(source.get("table") or ()), tuple(table)):
+        return ""
+    return str(source.get("name", ""))
 
 
 # A snapshot value for a field the roll had no default for.
@@ -700,6 +913,26 @@ def restore_roll_fields(repo: Any, roll_id: str, snapshot: Dict[str, Any]) -> No
         else:
             defaults[name] = value
     entry["defaults"] = defaults
+    _write(repo, store)
+
+
+def copy_roll_settings(repo: Any, from_id: str, to_id: str, file_hashes: Collection[str]) -> None:
+    """Give roll *to_id* the roll-level settings of *from_id* (its defaults and frame seed) and the
+    card locks of *file_hashes* (unforked), in one write. A lock keeps a frame's own value against
+    the copied defaults. Scenes, forks and the baseline stay behind. No-op for an unknown id."""
+    store = _read(repo)
+    source, target = store.get(from_id), store.get(to_id)
+    if source is None or target is None:
+        return
+    for key in ("defaults", "frame_seed"):
+        if source.get(key):
+            target[key] = copy.deepcopy(source[key])
+    locks = {h: list(cards) for h, cards in source.get("frame_overrides", {}).items() if h in file_hashes and cards}
+    if locks:
+        target["frame_overrides"] = locks
+        baselines = {h: copy.deepcopy(b) for h, b in source.get("frame_baselines", {}).items() if h in locks}
+        if baselines:
+            target["frame_baselines"] = baselines
     _write(repo, store)
 
 
@@ -741,20 +974,24 @@ def clear_frame_overrides(repo: Any, roll_id: str, file_hash: str) -> None:
     if entry is None or file_hash not in entry.get("frame_overrides", {}):
         return
     entry["frame_overrides"] = {h: cards for h, cards in entry["frame_overrides"].items() if h != file_hash}
+    entry["frame_baselines"] = {h: b for h, b in entry.get("frame_baselines", {}).items() if h != file_hash}
     _write(repo, store)
 
 
-def set_frame_override(repo: Any, roll_id: str, file_hash: str, card_key: str, locked: bool) -> None:
+def set_frame_override(
+    repo: Any, roll_id: str, file_hash: str, card_key: str, locked: bool, baseline: Optional[Dict[str, Any]] = None
+) -> None:
     """Lock (locked=True) or unlock (False) one card for one frame within one roll.
     Locking freezes that card at the frame's current (usually roll-default) value;
-    unlocking reverts it to whatever the roll currently says. No-op for an unknown
-    roll id."""
+    unlocking reverts it to whatever the roll currently says. A new lock keeps *baseline*,
+    a lock that already holds keeps its own, and an unlock drops it. No-op for an unknown roll id."""
     store = _read(repo)
     entry = store.get(roll_id)
     if entry is None:
         return
     overrides = dict(entry.get("frame_overrides", {}))
     cards = set(overrides.get(file_hash, ()))
+    relock = locked and card_key in cards
     if locked:
         cards.add(card_key)
     else:
@@ -764,7 +1001,94 @@ def set_frame_override(repo: Any, roll_id: str, file_hash: str, card_key: str, l
     else:
         overrides.pop(file_hash, None)
     entry["frame_overrides"] = overrides
+    baselines = dict(entry.get("frame_baselines", {}))
+    frame = {c: v for c, v in baselines.get(file_hash, {}).items() if c != card_key or relock}
+    if locked and baseline and not relock:
+        frame[card_key] = dict(baseline)
+    if frame:
+        baselines[file_hash] = frame
+    else:
+        baselines.pop(file_hash, None)
+    entry["frame_baselines"] = baselines
     _write(repo, store)
+
+
+def card_locks_snapshot(repo: Any, roll_id: str, hashes) -> Dict[str, Any]:
+    """For each of *hashes* (unforked) and each card, the baseline its lock holds, or None where the card follows the roll."""
+    entry = roll_for_id(repo, roll_id) or {}
+    overrides, baselines = entry.get("frame_overrides", {}), entry.get("frame_baselines", {})
+    return {
+        h: {c: dict(baselines.get(h, {}).get(c, {})) if c in overrides.get(h, ()) else None for c in ROLL_DEFAULT_FIELDS} for h in hashes
+    }
+
+
+def restore_card_locks(repo: Any, roll_id: str, card_keys, snapshot: Dict[str, Any]) -> None:
+    """Puts back the locks and baselines a card_locks_snapshot holds for *card_keys*. No-op for an unknown roll id."""
+    keys = set(card_keys)
+    store = _read(repo)
+    entry = store.get(roll_id)
+    if entry is None:
+        return
+    overrides = dict(entry.get("frame_overrides", {}))
+    baselines = dict(entry.get("frame_baselines", {}))
+    for file_hash, saved in snapshot.items():
+        cards = set(overrides.get(file_hash, ()))
+        frame = dict(baselines.get(file_hash, {}))
+        for card_key, baseline in saved.items():
+            if card_key not in keys:
+                continue
+            frame.pop(card_key, None)
+            if baseline is None:
+                cards.discard(card_key)
+            else:
+                cards.add(card_key)
+                if baseline:
+                    frame[card_key] = dict(baseline)
+        for table, value in ((overrides, sorted(cards)), (baselines, frame)):
+            if value:
+                table[file_hash] = value
+            else:
+                table.pop(file_hash, None)
+    entry["frame_overrides"] = overrides
+    entry["frame_baselines"] = baselines
+    _write(repo, store)
+
+
+def settle_card_lock(
+    repo: Any,
+    roll_id: str,
+    file_hash: str,
+    card_key: str,
+    values: Dict[str, Any],
+    before: Optional[Dict[str, Any]] = None,
+    *,
+    process: Any = None,
+) -> None:
+    """Locks *card_key* on the frame (unforked hash) where *values* differ from the roll, and unlocks it where
+    they match again. A field the roll has no value for matches the frame's value from before the lock:
+    *before* for a new lock, the stored baseline for a held one. With neither it cannot match, or a card's
+    first edit would hide from Apply. A camera RAW frame's own white (*process*) never locks a card."""
+    defaults = frame_roll_defaults(roll_defaults(repo, roll_id), process)
+    if getattr(process, "fade_white_space", ""):
+        values = {k: v for k, v in values.items() if k not in DECODE_WHITE_FIELDS}
+    locked = card_key in frame_override_cards(repo, roll_id, file_hash)
+    if locked:
+        baseline = frame_baseline(repo, roll_id, file_hash, card_key)
+    else:
+        baseline = {name: value for name, value in (before or {}).items() if name not in defaults}
+    reference = {**baseline, **defaults}
+    diverged = not all(name in reference and same_value(value, reference[name]) for name, value in values.items())
+    if diverged != locked:
+        set_frame_override(repo, roll_id, file_hash, card_key, diverged, baseline=baseline)
+
+
+def frame_baseline(repo: Any, roll_id: str, file_hash: str, card_key: str) -> Dict[str, Any]:
+    """The values a locked card held before its lock, for the fields the roll had no value for.
+    Editing the frame back to them and to the roll's own values unlocks the card."""
+    entry = roll_for_id(repo, roll_id)
+    if not entry:
+        return {}
+    return {n: config_value(v) for n, v in entry.get("frame_baselines", {}).get(file_hash, {}).get(card_key, {}).items()}
 
 
 def resolve_roll_config(repo: Any, roll_id: Optional[str], file_hash: str, config: "WorkspaceConfig") -> "WorkspaceConfig":
@@ -773,7 +1097,7 @@ def resolve_roll_config(repo: Any, roll_id: Optional[str], file_hash: str, confi
     locked leaves *config* unchanged."""
     if roll_id is None:
         return config
-    defaults = roll_defaults(repo, roll_id)
+    defaults = frame_roll_defaults(roll_defaults(repo, roll_id), config.process)
     if not defaults:
         return config
     locked_cards = frame_override_cards(repo, roll_id, file_hash)
@@ -790,53 +1114,17 @@ def resolve_roll_config(repo: Any, roll_id: Optional[str], file_hash: str, confi
     return config
 
 
-def section_push(repo: Any, roll_id: str, section_key: str) -> Dict[str, Any]:
-    """What a frame-level card last pushed to this roll, field by field. Unlike
-    ROLL_DEFAULT_FIELDS this never overlays onto a frame on open -- a look is a copy, not
-    a binding -- it only records what the roll agreed on, so a card can say whether the
-    frame in front of you still matches it."""
-    entry = roll_for_id(repo, roll_id)
-    pushes = entry.get("section_pushes", {}) if entry else {}
-    return dict(pushes.get(section_key, {}))
-
-
-def set_section_push(repo: Any, roll_id: str, section_key: str, values: Dict[str, Any]) -> None:
-    """Records a whole-roll apply of *section_key*, merging into whatever it pushed
-    before: applying two of a card's settings in two goes leaves both at the roll."""
+def drop_section_pushes(repo: Any) -> None:
+    """Removes the ``section_pushes`` record, which nothing reads, from every roll."""
     store = _read(repo)
-    entry = store.get(roll_id)
-    if entry is None:
-        return
-    pushes = dict(entry.get("section_pushes", {}))
-    pushes[section_key] = {**pushes.get(section_key, {}), **values}
-    entry["section_pushes"] = pushes
-    _write(repo, store)
+    if any(entry.pop("section_pushes", None) is not None for entry in list(store.values())):
+        _write(repo, store)
 
 
-def move_section_push_fields(repo: Any, section_key: str, to_key: str, fields: Collection[str]) -> None:
-    """Moves *fields* out of every roll's *section_key* push into its *to_key* push, for a
-    card that splits in two. A push left empty is dropped."""
-    store = _read(repo)
-    wanted = set(fields)
-    for entry in store.values():
-        pushes = dict(entry.get("section_pushes", {}))
-        source = pushes.get(section_key, {})
-        moved = {f: v for f, v in source.items() if f in wanted}
-        if not moved:
-            continue
-        kept = {f: v for f, v in source.items() if f not in wanted}
-        if kept:
-            pushes[section_key] = kept
-        else:
-            pushes.pop(section_key)
-        pushes[to_key] = {**pushes.get(to_key, {}), **moved}
-        entry["section_pushes"] = pushes
-    _write(repo, store)
-
-
-def roll_normalization(repo: Any, roll_id: str) -> Optional[Dict[str, Optional[tuple]]]:
+def roll_normalization(repo: Any, roll_id: str) -> Optional[Dict[str, Any]]:
     """The roll's saved Roll Analysis baseline (floors, ceils, cast, the pooled neutral
-    ``axis`` or None, and the hashes of the frames that keep their own bounds, ``outliers``), or None if it
+    ``axis`` or None, the hashes of the frames that keep their own bounds, ``outliers``, and of
+    the frames measured, ``frames``, None before frames were recorded), or None if it
     has never been analyzed. Unlike roll_defaults, this is written only by Batch
     Analysis itself -- a metering run over the roll's files, not a per-frame edit --
     so a frame's own Use Luma/Color Average axes borrow it directly rather than
@@ -851,6 +1139,8 @@ def roll_normalization(repo: Any, roll_id: str) -> Optional[Dict[str, Optional[t
         "cast": tuple(saved["cast"]),
         "axis": _saved_axis(saved),
         "outliers": tuple(saved.get("outliers", ())),
+        "frames": tuple(saved["frames"]) if "frames" in saved else None,
+        "inputs": dict(saved["inputs"]) if "inputs" in saved else None,
     }
 
 
@@ -868,9 +1158,11 @@ def set_roll_normalization(
     outliers: tuple = (),
     axis: Optional[tuple] = None,
     bounds_version: int = BOUNDS_VERSION,
+    frames: Optional[tuple] = None,
+    inputs: Optional[Dict[str, str]] = None,
 ) -> None:
-    """Records a Roll Analysis result as the roll's own baseline, overwriting
-    whatever was there. No-op for an unknown roll id."""
+    """Records a Roll Analysis result as the roll's own baseline, overwriting whatever was
+    there. *inputs* is each measured frame's meter_inputs_key. No-op for an unknown roll id."""
     store = _read(repo)
     entry = store.get(roll_id)
     if entry is None:
@@ -883,6 +1175,10 @@ def set_roll_normalization(
         "axis": axis,
         "bounds_version": bounds_version,
     }
+    if frames is not None:
+        entry["normalization"]["frames"] = list(frames)
+    if inputs is not None:
+        entry["normalization"]["inputs"] = dict(inputs)
     _write(repo, store)
 
 
@@ -904,6 +1200,22 @@ def frame_baseline_stale(repo: Any, process: Any) -> bool:
             if scene:
                 return baseline_stale(scene.get("normalization"))
     return False
+
+
+def frame_is_outlier(repo: Any, process: Any, file_hash: str) -> bool:
+    """Whether the roll or scene baseline a frame rides measured it as far from the pooled color."""
+    kind, _, ref = process.baseline_source.partition(":")
+    saved: Optional[dict] = None
+    if kind == "roll":
+        entry = roll_for_id(repo, ref)
+        saved = entry.get("normalization") if entry else None
+    elif kind == "scene":
+        for entry in _view(repo).values():
+            scene = entry.get("scenes", {}).get(ref)
+            if scene:
+                saved = scene.get("normalization")
+                break
+    return bool(saved) and bool({file_hash, unforked_hash(file_hash)} & set(saved.get("outliers", ())))
 
 
 def roll_film_base(repo: Any, roll_id: Optional[str]) -> Optional[tuple]:
@@ -1001,8 +1313,9 @@ def delete_scene(repo: Any, roll_id: str, scene_id: str) -> None:
     _edit_scenes(repo, roll_id, lambda scenes: scenes.pop(scene_id, None))
 
 
-def scene_normalization(repo: Any, roll_id: str, scene_id: str) -> Optional[Dict[str, Optional[tuple]]]:
-    """The scene's saved Scene Analysis baseline (floors, ceils, axis, outliers), or None before one."""
+def scene_normalization(repo: Any, roll_id: str, scene_id: str) -> Optional[Dict[str, Any]]:
+    """The scene's saved Scene Analysis baseline (floors, ceils, axis, outliers, and the ``frames``
+    measured, None before frames were recorded), or None before one."""
     saved = dict(roll_scenes(repo, roll_id)).get(scene_id, {}).get("normalization")
     if not saved:
         return None
@@ -1011,11 +1324,21 @@ def scene_normalization(repo: Any, roll_id: str, scene_id: str) -> Optional[Dict
         "ceils": tuple(saved["ceils"]),
         "axis": _saved_axis(saved),
         "outliers": tuple(saved.get("outliers", ())),
+        "frames": tuple(saved["frames"]) if "frames" in saved else None,
+        "inputs": dict(saved["inputs"]) if "inputs" in saved else None,
     }
 
 
 def set_scene_normalization(
-    repo: Any, roll_id: str, scene_id: str, floors: tuple, ceils: tuple, outliers: tuple = (), axis: Optional[tuple] = None
+    repo: Any,
+    roll_id: str,
+    scene_id: str,
+    floors: tuple,
+    ceils: tuple,
+    outliers: tuple = (),
+    axis: Optional[tuple] = None,
+    frames: Optional[tuple] = None,
+    inputs: Optional[Dict[str, str]] = None,
 ) -> None:
     def edit(scenes: Dict[str, dict]) -> None:
         if scene_id in scenes:
@@ -1026,6 +1349,10 @@ def set_scene_normalization(
                 "axis": axis,
                 "bounds_version": BOUNDS_VERSION,
             }
+            if frames is not None:
+                saved["frames"] = list(frames)
+            if inputs is not None:
+                saved["inputs"] = dict(inputs)
             scenes[scene_id] = {**scenes[scene_id], "normalization": saved}
 
     _edit_scenes(repo, roll_id, edit)
@@ -1037,11 +1364,19 @@ def scene_by_hash(repo: Any, roll_id: Optional[str]) -> Dict[str, tuple]:
 
 
 def next_scene_name(repo: Any, roll_id: Optional[str]) -> str:
+    return next_scene_names(repo, roll_id, 1)[0]
+
+
+def next_scene_names(repo: Any, roll_id: Optional[str], count: int) -> List[str]:
+    """*count* free "Scene N" names, numbered on from the roll's scenes."""
     taken = {entry["name"] for _sid, entry in roll_scenes(repo, roll_id)}
-    n = len(taken) + 1
-    while f"Scene {n}" in taken:
+    n = len(taken)
+    names: List[str] = []
+    while len(names) < count:
         n += 1
-    return f"Scene {n}"
+        if f"Scene {n}" not in taken:
+            names.append(f"Scene {n}")
+    return names
 
 
 def resolve_roll_baseline(repo: Any, roll_id: str, file_hash: str, config: "WorkspaceConfig") -> "WorkspaceConfig":
@@ -1051,11 +1386,10 @@ def resolve_roll_baseline(repo: Any, roll_id: str, file_hash: str, config: "Work
     process = config.process
     if process.lock_bounds or process.is_locked_initialized or not (process.use_luma_average or process.use_color_average):
         return config
-    scene = scene_by_hash(repo, roll_id).get(file_hash)
-    saved = scene_normalization(repo, roll_id, scene[1]) if scene else roll_normalization(repo, roll_id)
-    if not saved:
+    found = frame_saved_baseline(repo, roll_id, file_hash)
+    if found is None:
         return config
-    source = f"scene:{scene[1]}" if scene else f"roll:{roll_id}"
+    saved, source = found
     return replace(
         config,
         process=replace(
@@ -1068,10 +1402,34 @@ def resolve_roll_baseline(repo: Any, roll_id: str, file_hash: str, config: "Work
     )
 
 
+def average_scope(process: Any) -> Optional[str]:
+    """``"roll"`` for a frame that chose the roll's average over its scene's, else None."""
+    return "roll" if process.baseline_source.startswith("roll:") else None
+
+
+def frame_saved_baseline(repo: Any, roll_id: Optional[str], file_hash: str, scope: Optional[str] = None) -> Optional[Tuple[dict, str]]:
+    """The baseline a frame's Use Average reads, its scene's else its roll's (always the roll's
+    with *scope* ``"roll"``), with its ``baseline_source``; None before that baseline is measured."""
+    if roll_id is None:
+        return None
+    scene = None if scope == "roll" else scene_by_hash(repo, roll_id).get(unforked_hash(file_hash))
+    saved = scene_normalization(repo, roll_id, scene[1]) if scene else roll_normalization(repo, roll_id)
+    if not saved:
+        return None
+    return saved, f"scene:{scene[1]}" if scene else f"roll:{roll_id}"
+
+
 def baseline_label(repo: Any, process: Any) -> str:
     """What a frame's locked baseline was taken from, for display: “Roll …”, “Scene …” or
     “Frame …”. A baseline saved before sources were recorded names its roll_name, if any."""
-    kind, _, ref = process.baseline_source.partition(":")
+    if not process.baseline_source:
+        return f"Roll “{process.roll_name}”" if process.roll_name else "a saved baseline"
+    return source_label(repo, process.baseline_source)
+
+
+def source_label(repo: Any, source: str) -> str:
+    """A ``baseline_source`` for display: “Roll …”, “Scene …” or “Frame …”."""
+    kind, _, ref = source.partition(":")
     if kind == "roll":
         entry = roll_for_id(repo, ref)
         return f"Roll “{entry['name']}”" if entry else "a deleted roll"
@@ -1083,4 +1441,4 @@ def baseline_label(repo: Any, process: Any) -> str:
         return "a deleted scene"
     if kind == "frame":
         return f"Frame “{ref}”"
-    return f"Roll “{process.roll_name}”" if process.roll_name else "a saved baseline"
+    return "a saved baseline"

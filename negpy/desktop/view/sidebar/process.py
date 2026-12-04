@@ -1,6 +1,8 @@
 from negpy.kernel.system.i18n import tr
+from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+from negpy.kernel.system.text import count_of
 import math
-from dataclasses import replace
+import os
 
 import numpy as np
 from PyQt6.QtWidgets import (
@@ -10,13 +12,14 @@ from PyQt6.QtWidgets import (
 )
 
 from negpy.desktop.session import ToolMode
-from negpy.desktop.view.sidebar.base import BaseSidebar
-from negpy.desktop.view.sidebar.tone import _CH_LABEL, _CH_SUFFIX, channel_selector
+from negpy.desktop.view.sidebar.base import BaseSidebar, SliderPage
+from negpy.desktop.view.sidebar.tone import _CH_LABEL, _CH_SUFFIX, channel_pages, channel_selector
 from negpy.desktop.view.styles.templates import (
-    ICON_BUTTON_WIDTH,
+    channel_markup,
     clearable_tool_toggle,
+    field_row,
+    header_actions,
     hint_label,
-    header_row,
     section_subheader,
     set_hint_kind,
     wrap_tooltip,
@@ -25,13 +28,24 @@ from negpy.desktop.view.widgets.stats import CLIPPING_TOOLTIP
 from negpy.features.exposure.stats import clipping_row
 from negpy.services.assets import rolls
 from negpy.desktop.view.styles.theme import THEME
-from negpy.desktop.view.widgets.segmented_choice import SegmentedChoice
+from negpy.desktop.view.widgets.segmented_choice import RightClickToggleAll, SegmentedChoice
+from negpy.desktop.view.widgets.step_combo import StepCombo
 from negpy.desktop.view.widgets.fold import group_fold, rail_fold
 from negpy.desktop.view.widgets.sliders import CompactSlider
 from negpy.features.exposure.models import EXPOSURE_CONSTANTS
 from negpy.features.hdr.logic import output_scale
 from negpy.features.hdr.models import ANCHOR_EV_UNSET, hdr_active
-from negpy.features.process.models import ProcessMode, invalidate_local_bounds
+from negpy.features.process.models import SOURCE_ENCODING_LABELS, ProcessMode, SourceEncoding, invalidate_local_bounds
+from negpy.infrastructure.loaders.constants import SUPPORTED_TIFF_EXTENSIONS
+
+# The files whose Positive decode follows Source Encoding.
+_ENCODED_EXTENSIONS = SUPPORTED_TIFF_EXTENSIONS
+
+_SOURCE_ENCODING_TIPS = {
+    SourceEncoding.AUTO: tr("Auto: the file's profile or color tag; untagged, linear above 8 bits and sRGB at 8 bits."),
+    SourceEncoding.LINEAR: tr("Linear: the samples are linear light, such as a scanner's raw output."),
+    SourceEncoding.GAMMA_22: tr("2.2: the samples carry a 2.2 gamma in Adobe RGB primaries."),
+}
 
 # Luma Range Clip slider mapping: positions 0 to 100 clip the histogram tails, and
 # negative positions map to an outward log-density margin, a gentler-than-zero stretch.
@@ -50,7 +64,7 @@ _COLOR_CLIP_MAX = 5.0
 # silver grey, slide blue.
 _MODES = (
     (ProcessMode.C41, tr("Color"), THEME.mode_c41, tr("Color Negative (C-41): orange-masked negative")),
-    (ProcessMode.BW, tr("B&W"), THEME.mode_bw, tr("B&W Negative: panchromatic silver negative")),
+    (ProcessMode.BW, tr("B&W"), THEME.mode_bw, tr("B&W: a black-and-white print, from a B&W negative or a color negative.")),
     (ProcessMode.E6, tr("Slide"), THEME.mode_e6, tr("Transparency: slide or reversal film")),
 )
 
@@ -84,6 +98,14 @@ def _color_value_to_slider(v: float) -> float:
     return -100.0 * (lv - ln) / (math.log10(_COLOR_CLIP_MIN) - ln)
 
 
+def _picked_densities(picked: tuple | None) -> str:
+    """A picked end as per-channel density (minus log10 transmittance), or Auto."""
+    if picked is None:
+        return tr("Auto")
+    values = channel_markup([f"{name} {-v:.2f}" for name, v in zip("RGB", picked)])
+    return tr("Picked: {values}", values=values)
+
+
 class ProcessSidebar(BaseSidebar):
     """
     Panel for core film processing, normalization, and roll management.
@@ -92,11 +114,12 @@ class ProcessSidebar(BaseSidebar):
     def set_clipping(self, clip_low: float | None, clip_high: float | None) -> None:
         """Show the print's shadow and highlight clipping shares: the Analysis stats' Clipping row."""
         row = clipping_row(clip_low, clip_high)
-        self.clipping_hint.setText(tr("{value}: {value1}", value=row.name, value1=row.value))
+        self.clipping_hint.setText(tr("{value}: {value1}", value=tr(row.name), value1=row.value))
         set_hint_kind(self.clipping_hint, "warning" if row.warn else "muted")
 
     def _init_ui(self) -> None:
         conf = self.state.config.process
+        default = DEFAULT_WORKSPACE_CONFIG.process
 
         # The top of the "Setup" Roll-tab card -- ControlsPanel wraps it in that section,
         # so it carries no header of its own; deliberately not in
@@ -122,11 +145,30 @@ class ProcessSidebar(BaseSidebar):
             conf.positive_source,
             (tr("Positive, slides only: the file is already a positive, such as a scanned print or another app's export.")),
         )
-        mode_col.addWidget(self.positive_source_btn)
+        # "&&": QPushButton reads a single "&" as a mnemonic and hides it.
+        self.slide_bw_btn = self._labeled_toggle("fa5s.adjust", tr("B&W Slide").replace("&", "&&"), conf.slide_bw, "")
+        slide_row = QHBoxLayout()
+        slide_row.setSpacing(THEME.space_sm)
+        slide_row.addWidget(self.positive_source_btn, 1)
+        slide_row.addWidget(self.slide_bw_btn, 1)
+        mode_col.addLayout(slide_row)
+
+        self.source_encoding_btn = StepCombo.of(
+            [tr(SOURCE_ENCODING_LABELS[enc]) for enc in SourceEncoding],
+            tr("Encoding: how the file's samples encode light."),
+            [enc.value for enc in SourceEncoding],
+        )
+        for i, enc in enumerate(SourceEncoding):
+            self.source_encoding_btn.set_item_tooltip(i, _SOURCE_ENCODING_TIPS[enc])
+        self.source_encoding_row = QWidget()
+        self.source_encoding_row.setLayout(field_row(tr("Encoding"), self.source_encoding_btn))
+        self.source_encoding_row.layout().setContentsMargins(0, 0, 0, 0)
+        self.source_encoding_row.setVisible(False)
+        mode_col.addWidget(self.source_encoding_row)
 
         self.lock_bounds_btn = self._small_toggle(
             "fa5s.lock",
-            "",
+            tr("Lock"),
             False,
             tr("Lock Bounds: keep this frame's measured black and white points, even when the crop or Roll Analysis changes."),
         )
@@ -140,11 +182,14 @@ class ProcessSidebar(BaseSidebar):
         analysis_col = QVBoxLayout(self.analysis_bar)
         analysis_col.setContentsMargins(0, 0, 0, 0)
         analysis_col.setSpacing(THEME.space_sm)
-        self.analysis_buffer_slider = CompactSlider(tr("Analysis Buffer"), 0.0, 0.25, conf.analysis_buffer)
-        self.reanalyze_frame_btn = self._icon_action("fa5s.redo", tr("Reanalyze Frame: measure this frame again from its current crop."))
-        self.lock_bounds_btn.setFixedWidth(ICON_BUTTON_WIDTH)
+        self.analysis_buffer_slider = CompactSlider(tr("Analysis Buffer"), 0.0, 0.25, default.analysis_buffer, value=conf.analysis_buffer)
+        self.reanalyze_frame_btn = self._labeled_action(
+            "fa5s.redo",
+            tr("Measure Alone"),
+            tr("Measure Alone: take this frame off the roll average and measure it on its own, from its current crop."),
+        )
         self.analysis_header = section_subheader(tr("ANALYSIS"))
-        analysis_col.addLayout(header_row(self.analysis_header, self.reanalyze_frame_btn, self.lock_bounds_btn))
+        analysis_col.addLayout(header_actions(self.analysis_header, self.lock_bounds_btn))
         self.clipping_hint = hint_label("")
         self.clipping_hint.setToolTip(wrap_tooltip(CLIPPING_TOOLTIP))
         analysis_col.addWidget(self.clipping_hint)
@@ -154,38 +199,67 @@ class ProcessSidebar(BaseSidebar):
             "fa5s.vector-square",
             tr("Draw Region"),
             tr("Draw a region on the picture for NegPy to measure, then double-click inside it to confirm."),
-            tr("Clear Region: measure with the Analysis Buffer again."),
+            tr("Clear Region: let NegPy pick the area to measure."),
         )
         self.clear_analysis_region_btn = self.analysis_region_btn.clear_btn
-        self.film_base_btn = clearable_tool_toggle(
-            "fa5s.crosshairs",
-            tr("Film Base"),
-            tr("Film Base: click the clear film between frames to set the roll's film base."),
-            tr("Clear Film Base: forget the roll's film base."),
-        )
-        self.clear_film_base_btn = self.film_base_btn.clear_btn
         tools_row = QHBoxLayout()
+        tools_row.addWidget(self.reanalyze_frame_btn, 1)
         tools_row.addWidget(self.analysis_region_btn, 1)
-        tools_row.addWidget(self.film_base_btn, 1)
         analysis_col.addLayout(tools_row)
 
-        initial_luma_slider_val = _luma_range_value_to_slider(conf.luma_range_clip)
         self.luma_range_clip_slider = CompactSlider(
-            tr("Luma Range Clip"), -100, 100, initial_luma_slider_val, precision=1, step=1, has_neutral=True
+            tr("Luma Range Clip"),
+            -100,
+            100,
+            _luma_range_value_to_slider(default.luma_range_clip),
+            value=_luma_range_value_to_slider(conf.luma_range_clip),
+            precision=1,
+            step=1,
+            has_neutral=True,
         )
-        initial_color_slider_val = _color_value_to_slider(conf.color_range_clip)
         self.color_range_clip_slider = CompactSlider(
-            tr("Color Clip"), -100, 100, initial_color_slider_val, precision=1, step=1, has_neutral=True
+            tr("Color Clip"),
+            -100,
+            100,
+            _color_value_to_slider(default.color_range_clip),
+            value=_color_value_to_slider(conf.color_range_clip),
+            precision=1,
+            step=1,
+            has_neutral=True,
         )
         self.clip_fold = rail_fold("metering_clip", self.analysis_buffer_slider, self.luma_range_clip_slider, self.color_range_clip_slider)
         analysis_col.addWidget(self.analysis_buffer_slider)
         analysis_col.addWidget(self.clip_fold)
 
+        self.dmin_btn = clearable_tool_toggle(
+            "mdi6.circle-outline",
+            tr("Dmin: Thinnest Spot"),
+            tr("Dmin: click the film base or the deepest shadow to set this frame's black point by hand."),
+            tr("Clear Dmin: measure the black point automatically again."),
+        )
+        self.dmax_btn = clearable_tool_toggle(
+            "mdi6.circle",
+            tr("Dmax: Densest Spot"),
+            tr("Dmax: click the brightest highlight to set this frame's white point by hand."),
+            tr("Clear Dmax: measure the white point automatically again."),
+        )
+        self.dmin_hint = hint_label("")
+        self.dmax_hint = hint_label("")
+        pick_row, self.pick_fold = group_fold(
+            "metering_picks", tr("Pick by Hand"), self.dmin_btn, self.dmin_hint, self.dmax_btn, self.dmax_hint
+        )
+        analysis_col.addLayout(pick_row)
+        analysis_col.addWidget(self.pick_fold)
+
         self.ch_btn = channel_selector(
             tr("Global changes all colors, and R, G or B changes one color layer."),
         )
-        self.white_point_slider = CompactSlider(tr("White Point"), -0.25, 0.25, conf.white_point_offset, has_neutral=True)
-        self.black_point_slider = CompactSlider(tr("Black Point"), -0.25, 0.25, conf.black_point_offset, has_neutral=True)
+        self.white_point_slider = CompactSlider(
+            tr("White Point"), -0.25, 0.25, default.white_point_offset, value=conf.white_point_offset, has_neutral=True
+        )
+        self.black_point_slider = CompactSlider(
+            tr("Black Point"), -0.25, 0.25, default.black_point_offset, value=conf.black_point_offset, has_neutral=True
+        )
         point_row, point_fold = group_fold(
             "metering_points", tr("White / Black Point"), self.ch_btn, self.white_point_slider, self.black_point_slider
         )
@@ -210,7 +284,7 @@ class ProcessSidebar(BaseSidebar):
             "mdi6.brightness-6",
             tr("Luma"),
             conf.use_luma_average,
-            tr("Use the roll's average black and white points, with color still per frame."),
+            tr("Use the roll's average black and white points, with color still per frame; right-click turns every average on or off."),
         )
         self.use_color_avg_btn = self._small_toggle(
             "mdi6.palette-outline",
@@ -224,10 +298,10 @@ class ProcessSidebar(BaseSidebar):
             conf.use_cast_average,
             tr("Color negatives only: use the roll's gray balance for Cast Removal, so frames under one light match."),
         )
-        avg_row.addWidget(self.use_luma_avg_btn)
-        avg_row.addWidget(self.use_color_avg_btn)
-        avg_row.addWidget(self.use_cast_avg_btn)
+        for btn in (self.use_luma_avg_btn, self.use_color_avg_btn, self.use_cast_avg_btn):
+            avg_row.addWidget(btn)
         baseline_col.addLayout(avg_row)
+        self._use_all_averages = RightClickToggleAll([self.use_luma_avg_btn, self.use_color_avg_btn, self.use_cast_avg_btn])
 
         # Render exposure for a merged bracket, continuous rather than snapped to the frames that
         # happen to have been shot. The menu still offers those and writes a frame name; this
@@ -259,8 +333,9 @@ class ProcessSidebar(BaseSidebar):
         self.analysis_buffer_slider.dragEnded.connect(lambda: self.controller.analysis_buffer_drag_changed.emit(False))
         self.analysis_region_btn.toggled.connect(self._on_analysis_region_toggled)
         self.clear_analysis_region_btn.clicked.connect(self.controller.clear_analysis_region)
-        self.film_base_btn.toggled.connect(lambda on: self.controller.set_active_tool(ToolMode.FILM_BASE if on else ToolMode.NONE))
-        self.clear_film_base_btn.clicked.connect(self.controller.clear_roll_film_base)
+        for btn, mode, field in ((self.dmin_btn, ToolMode.DMIN_PICK, "manual_dmin"), (self.dmax_btn, ToolMode.DMAX_PICK, "manual_dmax")):
+            btn.toggled.connect(lambda on, mode=mode: self.controller.set_active_tool(mode if on else ToolMode.NONE))
+            btn.clear_btn.clicked.connect(lambda _=False, field=field: self.controller.clear_bounds_pick(field))
 
         self.luma_range_clip_slider.valueChanged.connect(lambda v: self._on_luma_range_clip_changed(v, persist=False))
         self.luma_range_clip_slider.valueCommitted.connect(lambda v: self._on_luma_range_clip_changed(v, persist=True))
@@ -269,9 +344,12 @@ class ProcessSidebar(BaseSidebar):
         self.color_range_clip_slider.valueCommitted.connect(lambda v: self._on_color_range_clip_changed(v, persist=True))
 
         self.positive_source_btn.toggled.connect(self._on_positive_source_toggled)
+        self.slide_bw_btn.toggled.connect(self.controller.set_slide_bw)
+        self.source_encoding_btn.currentIndexChanged.connect(self._on_source_encoding_changed)
         self.use_luma_avg_btn.toggled.connect(self._on_use_luma_average_toggled)
         self.use_color_avg_btn.toggled.connect(self._on_use_color_average_toggled)
         self.use_cast_avg_btn.toggled.connect(self._on_use_cast_average_toggled)
+        self._use_all_averages.toggledAll.connect(self._on_use_all_averages)
 
         self.white_point_slider.valueChanged.connect(lambda v: self._on_white_point_changed(v, persist=False))
         self.white_point_slider.valueCommitted.connect(lambda v: self._on_white_point_changed(v, persist=True))
@@ -282,6 +360,16 @@ class ProcessSidebar(BaseSidebar):
 
     def _channel_index(self) -> int:
         return self.ch_btn.currentIndex()
+
+    def slider_pages(self) -> tuple[SliderPage, ...]:
+        return channel_pages(
+            self.ch_btn,
+            self.state.config.process,
+            (
+                (tr("White Point"), self.white_point_slider, self.white_point_slider, "white_point_offset", "white_point_trim"),
+                (tr("Black Point"), self.black_point_slider, self.black_point_slider, "black_point_offset", "black_point_trim"),
+            ),
+        )
 
     def _wp_field(self) -> str:
         idx = self._channel_index()
@@ -308,6 +396,9 @@ class ProcessSidebar(BaseSidebar):
     def _on_positive_source_toggled(self, checked: bool) -> None:
         self.controller.set_positive_source(checked)
 
+    def _on_source_encoding_changed(self, _index: int) -> None:
+        self.controller.set_source_encoding(str(self.source_encoding_btn.currentData()))
+
     def _on_use_luma_average_toggled(self, checked: bool) -> None:
         self._toggle_roll_axis(use_luma_average=checked)
 
@@ -315,17 +406,18 @@ class ProcessSidebar(BaseSidebar):
         self._toggle_roll_axis(use_color_average=checked)
 
     def _on_use_cast_average_toggled(self, checked: bool) -> None:
-        self.controller.set_roll_default("baseline", use_cast_average=checked)
+        self.controller.set_roll_average(use_cast_average=checked)
+
+    def _on_use_all_averages(self, checked: bool) -> None:
+        fields = {
+            self.use_luma_avg_btn: "use_luma_average",
+            self.use_color_avg_btn: "use_color_average",
+            self.use_cast_avg_btn: "use_cast_average",
+        }
+        self.controller.set_roll_average(**{f: checked for a, f in fields.items() if not a.isHidden() and a.isEnabled()})
 
     def _toggle_roll_axis(self, **axis: bool) -> None:
-        # The other axis re-derives per frame, so a fresh analysis is forced; roll_name
-        # drops since the picked baseline no longer applies as a whole.
-        self.controller.set_roll_default(
-            "baseline",
-            roll_name=None,
-            **axis,
-            **invalidate_local_bounds(self.state.config.process),
-        )
+        self.controller.set_roll_average(**axis)
 
     def _on_analysis_region_toggled(self, checked: bool) -> None:
         self.controller.set_active_tool(ToolMode.ANALYSIS_DRAW if checked else ToolMode.NONE)
@@ -340,6 +432,16 @@ class ProcessSidebar(BaseSidebar):
         )
         self.controller.analysis_buffer_preview_requested.emit(val)
 
+    def _cast_baseline_ready(self, conf) -> bool:
+        """A neutral axis on this frame, or on the baseline its Cast toggle would take."""
+        if conf.locked_neutral_axis is not None:
+            return True
+        state = self.controller.state
+        found = rolls.frame_saved_baseline(
+            self.controller.session.repo, state.active_roll_id, state.current_file_hash or "", rolls.average_scope(conf)
+        )
+        return found is not None and found[0]["axis"] is not None
+
     def _update_baseline_source_hint(self, conf, transfer: bool) -> None:
         """Names the baseline the average axes read; hidden while neither axis rides one."""
         riding = (conf.use_luma_average or conf.use_color_average) and not transfer
@@ -349,18 +451,37 @@ class ProcessSidebar(BaseSidebar):
         if conf.is_locked_initialized:
             repo = self.controller.session.repo
             stale = rolls.frame_baseline_stale(repo, conf)
-            set_hint_kind(self.baseline_source_hint, "warning" if stale else "muted")
+            outlier = rolls.frame_is_outlier(repo, conf, self.controller.state.current_file_hash or "")
+            set_hint_kind(self.baseline_source_hint, "warning" if stale or outlier else "muted")
             baseline = rolls.baseline_label(repo, conf)
-            self.baseline_source_hint.setText(
-                tr("Baseline: {value}, from an older analysis", value=baseline) if stale else tr("Baseline: {value}", value=baseline)
-            )
+            if stale:
+                text = tr("Baseline: {value}, from an older analysis", value=baseline)
+            elif outlier:
+                text = tr(
+                    "Baseline: {value}. This frame's color is far from the average, so the average can shift its color", value=baseline
+                )
+            else:
+                text = tr("Baseline: {value}", value=baseline)
+            self.baseline_source_hint.setText(text)
+        elif self.controller.measuring_baseline() is True:
+            set_hint_kind(self.baseline_source_hint, "muted")
+            self.baseline_source_hint.setText(tr("Measuring the average…"))
         else:
             set_hint_kind(self.baseline_source_hint, "warning")
             self.baseline_source_hint.setText(tr("No baseline yet: this frame uses its own analysis until Roll Analysis runs"))
 
+    def _sync_reanalyze_btn(self, locked: bool) -> None:
+        on_selection = not self.controller.session.selection_is_open_frame()
+        self.reanalyze_frame_btn.setEnabled(on_selection or not locked)
+        if on_selection:
+            n = count_of(len(self.state.selected_indices), "frame").title()
+            tip = tr("Measure {value} Alone: take each selected frame off the roll average and measure it on its own.", value=n)
+        else:
+            tip = tr("Measure Alone: take this frame off the roll average and measure it on its own, from its current crop.")
+        self.reanalyze_frame_btn.setToolTip(wrap_tooltip(tip))
+
     def _on_reanalyze_frame(self) -> None:
-        conf = self.state.config
-        self.controller.apply_config(replace(conf, process=replace(conf.process, **invalidate_local_bounds(conf.process))), persist=True)
+        self.controller.reanalyze_selection()
 
     def _on_luma_range_clip_changed(self, val: float, persist: bool = True) -> None:
         self.controller.set_roll_default(
@@ -405,6 +526,12 @@ class ProcessSidebar(BaseSidebar):
 
             self.positive_source_btn.setVisible(is_e6)
             self.positive_source_btn.setChecked(conf.positive_source)
+            self.slide_bw_btn.setVisible(is_e6)
+            self.slide_bw_btn.setChecked(conf.slide_bw)
+            path = self.state.current_file_path or ""
+            encodes = os.path.splitext(path)[1].lower() in _ENCODED_EXTENSIONS
+            self.source_encoding_row.setVisible(is_e6 and conf.positive_source and encodes)
+            self.source_encoding_btn.setCurrentIndex(self.source_encoding_btn.findData(SourceEncoding(conf.source_encoding).value))
 
             # Only a merge has a render exposure to choose, and only the transfer path uses a fixed
             # window for it to mean anything against.
@@ -427,14 +554,23 @@ class ProcessSidebar(BaseSidebar):
             has_region = conf.analysis_rect is not None
             self.analysis_region_btn.setChecked(self.state.active_tool == ToolMode.ANALYSIS_DRAW)
             self.clear_analysis_region_btn.setVisible(has_region)
-            has_base = self.controller.roll_film_base() is not None
-            self.film_base_btn.setChecked(self.state.active_tool == ToolMode.FILM_BASE)
-            self.clear_film_base_btn.setVisible(has_base)
+            # Both axes on the roll average leave nothing for a hand pick to move.
+            rides = conf.use_luma_average and conf.use_color_average
+            for btn, hint, mode, picked in (
+                (self.dmin_btn, self.dmin_hint, ToolMode.DMIN_PICK, conf.manual_dmin),
+                (self.dmax_btn, self.dmax_hint, ToolMode.DMAX_PICK, conf.manual_dmax),
+            ):
+                btn.setChecked(self.state.active_tool == mode)
+                btn.setEnabled(not rides)
+                btn.clear_btn.setVisible(picked is not None)
+                hint.setText(_picked_densities(picked))
+            if rides:
+                self.dmin_hint.setText(tr("Off while this frame prints on the roll average: turn off Luma and Color to pick by hand."))
 
+            # Draw Region stays: the slide meters, Estimate and Remove Stain read it too.
             for w in (
                 self.analysis_buffer_slider,
-                self.analysis_region_btn,
-                self.film_base_btn,
+                self.pick_fold.content,
                 self.avg_header,
                 self.use_luma_avg_btn,
                 self.use_color_avg_btn,
@@ -444,7 +580,12 @@ class ProcessSidebar(BaseSidebar):
             ):
                 w.setVisible(not transfer)
             self.use_cast_avg_btn.setVisible(conf.process_mode == ProcessMode.C41)
-            self.use_cast_avg_btn.setEnabled(conf.locked_neutral_axis is not None)
+            # A roll baseline is what the averages read, so without a roll they only turn off;
+            # the Roll Analysis hint above says why.
+            has_roll = bool(self.controller.state.active_roll_id)
+            self.use_luma_avg_btn.setEnabled(has_roll or conf.use_luma_average)
+            self.use_color_avg_btn.setEnabled(has_roll or conf.use_color_average)
+            self.use_cast_avg_btn.setEnabled((has_roll and self._cast_baseline_ready(conf)) or conf.use_cast_average)
             self._update_baseline_source_hint(conf, transfer)
 
             idx = self._channel_index()
@@ -471,10 +612,10 @@ class ProcessSidebar(BaseSidebar):
             # matters only when at least one axis still analyzes locally, and a freehand analysis
             # region overrides it entirely.
             self.analysis_buffer_slider.setEnabled(not locked and not has_region and not (conf.use_luma_average and conf.use_color_average))
-            # A frame riding the roll on both axes never reads its own bounds, so there is nothing to re-measure.
-            self.reanalyze_frame_btn.setEnabled(not locked and not (conf.use_luma_average and conf.use_color_average))
-            self.luma_range_clip_slider.setEnabled(not locked and not conf.use_luma_average)
-            self.color_range_clip_slider.setEnabled(not locked and not conf.use_color_average)
+            self._sync_reanalyze_btn(locked)
+            both_picked = conf.manual_dmin is not None and conf.manual_dmax is not None
+            self.luma_range_clip_slider.setEnabled(not locked and not conf.use_luma_average and not both_picked)
+            self.color_range_clip_slider.setEnabled(not locked and not conf.use_color_average and not both_picked)
         finally:
             self.block_signals(False)
 
@@ -493,6 +634,8 @@ class ProcessSidebar(BaseSidebar):
             self.luma_range_clip_slider,
             self.color_range_clip_slider,
             self.positive_source_btn,
+            self.slide_bw_btn,
+            self.source_encoding_btn,
             self.ch_btn,
             self.white_point_slider,
             self.black_point_slider,

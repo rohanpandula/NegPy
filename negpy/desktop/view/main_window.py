@@ -1,5 +1,6 @@
 from negpy.kernel.system.i18n import tr
 import os
+from dataclasses import replace
 from typing import Optional
 
 import numpy as np
@@ -23,7 +24,7 @@ from negpy.desktop.controller import AppController
 from negpy.desktop.session import ToolMode
 from negpy.infrastructure.loaders.constants import SUPPORTED_RAW_EXTENSIONS
 from negpy.desktop.converters import ImageConverter
-from negpy.desktop.view.canvas.hud import INFO_FULL, MODE_LABELS, frame_info
+from negpy.desktop.view.canvas.hud import INFO_BASIC, INFO_FULL, frame_info
 from negpy.desktop.view.canvas.reference_pane import ReferencePane
 from negpy.desktop.view.canvas.toolbar import ActionToolbar, frame_position
 from negpy.desktop.view.canvas.widget import ImageCanvas
@@ -36,13 +37,12 @@ from negpy.desktop.view.sidebar.pick_better_window import PickBetterWindow
 from negpy.desktop.view.sidebar.right_panel import RightPanel
 from negpy.desktop.view.sidebar.files import FileBrowser, table_color
 from negpy.desktop.view.update_notice import UpdateNotice
-from negpy.desktop.view.styles.templates import hint_label, labeled_action
+from negpy.desktop.view.styles.templates import choice_label, hint_label, labeled_action
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.collapsible import fit_pane
 from negpy.desktop.view.widgets.command_palette import CommandPalette, FindField
 from negpy.desktop.view.widgets.loading_overlay import LoadingOverlay
 from negpy.desktop.view.widgets.pinnable_dock import PinnableDockWidget
-from negpy.desktop.view.widgets.progress_dialog import ProgressDialog
 from negpy.domain.models import AspectRatio
 from negpy.infrastructure.gpu.resources import GPUTexture
 from negpy.kernel.image.logic import float_to_uint8
@@ -129,6 +129,11 @@ class _EmptyStateOverlay(QWidget):
         menu.addAction(tr("Scan…")).triggered.connect(self.scan_requested)
         menu.exec(self.load_btn.mapToGlobal(self.load_btn.rect().bottomLeft()))
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        # Each render raises the canvas's own layers, which would otherwise cover these buttons.
+        self.raise_()
+
     def eventFilter(self, obj, event) -> bool:
         if obj is self.parent() and event.type() == QEvent.Type.Resize:
             self.setGeometry(self.parent().rect())
@@ -143,6 +148,7 @@ class _EmptyStateOverlay(QWidget):
 # (canvas, Film Strip) heights until the splitter is first dragged; Qt scales them to the window.
 _STRIP_DEFAULT_SPLIT = (700, 300)
 _CANVAS_MIN_HEIGHT = 120
+_LOADING_MESSAGE = tr("Processing…")
 # The Film Strip section's key, so a strip folded before keeps its fold.
 _STRIP_EXPANDED_KEY = "section_expanded_frames"
 
@@ -156,6 +162,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.controller = controller
         self.state = controller.state
+        self._export_size_shape: Optional[tuple[int, ...]] = None
+        self._launch_request = None
+        controller.launch_export_done.connect(self._on_launch_export_done)
 
         self._restore_window_geometry()
         self.setAcceptDrops(True)
@@ -230,9 +239,34 @@ class MainWindow(QMainWindow):
             self._session_restore_checked = True
             QTimer.singleShot(0, self._maybe_restore_session)
 
+    def open_launch_request(self, request) -> None:
+        """Open the files of a command-line launch. Before the first show they replace the restore
+        question; later, from a second launch, the window comes to the front."""
+        if not getattr(self, "_session_restore_checked", False):
+            self._launch_request = replace(request, recipe=replace(request.recipe, started_app=True))
+            return
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.controller.open_launch_request(list(request.paths), request.recipe)
+
+    def _on_launch_export_done(self, started_app: bool) -> None:
+        """``--quit-after-export``: NegPy closes when that launch started it, else steps back."""
+        if started_app:
+            self.close()
+        else:
+            self.showMinimized()
+
     def _maybe_restore_session(self) -> None:
         """Offers to reopen the previous session's files on first show, and otherwise
         opens the library — with nothing loaded, a list of rolls beats a blank panel."""
+        if self._launch_request is not None:
+            request, self._launch_request = self._launch_request, None
+            self.file_browser.restore_hot_folder(False)
+            self.controller.open_launch_request(list(request.paths), request.recipe)
+            self._schedule_onboarding()
+            return
         paths = self.controller.saved_session_paths()
         if paths:
             reply = QMessageBox.question(
@@ -242,8 +276,10 @@ class MainWindow(QMainWindow):
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self.controller.restore_session()
+                self.file_browser.restore_hot_folder(True)
                 self._schedule_onboarding()
                 return
+        self.file_browser.restore_hot_folder(False)
         self.show_library(ask_if_unset=False)
         self._schedule_onboarding()
 
@@ -310,9 +346,16 @@ class MainWindow(QMainWindow):
         self.reference_pane = ReferencePane(self.canvas.background_color)
         self.reference_pane.closed.connect(self.close_reference)
         self.reference_pane.hide()
+        # The strip spans both pages, so a job started on the Light Table reports there too.
+        self.central_column = QWidget()
+        column = QVBoxLayout(self.central_column)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.canvas.hud)
+        column.addWidget(self.central_stack, 1)
         self.central_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.central_splitter.addWidget(self.reference_pane)
-        self.central_splitter.addWidget(self.central_stack)
+        self.central_splitter.addWidget(self.central_column)
         self.central_splitter.setCollapsible(1, False)
         # The Film Strip under the canvas, the toolbar at the window's bottom: the splitter sets the
         # strip's height, the toolbar's chevron collapses it.
@@ -358,6 +401,8 @@ class MainWindow(QMainWindow):
         geo.rot_r_btn.clicked.connect(lambda: self.toolbar.rotate(-1))
         geo.flip_h_btn.clicked.connect(lambda: self.toolbar.flip("horizontal"))
         geo.flip_v_btn.clicked.connect(lambda: self.toolbar.flip("vertical"))
+        export = self.right_panel.export_sidebar
+        self.toolbar.mirror_export(export.export_main_btn, export._export_menu)
 
         # Object names are required for saveState/restoreState to identify the docks.
         self.drawer.setObjectName("controls_dock")
@@ -422,11 +467,12 @@ class MainWindow(QMainWindow):
 
     def show_library(self, ask_if_unset: bool = True) -> None:
         """Open the Library tab, offering an import when there is no roll yet."""
-        if ask_if_unset and not self.controller.has_rolls():
-            self.right_panel.library_tree.prompt_import_folder()
         if not self.drawer.isVisible():
             self.toggle_controls_dock()
         self.right_panel.show_tab_by_key("library")
+        # After the tab: a first import shows the Roll tab.
+        if ask_if_unset and not self.controller.has_rolls():
+            self.right_panel.library_tree.prompt_import_folder()
 
     def show_tutorial(self) -> None:
         from negpy.desktop.view.widgets.tutorial_steps import build
@@ -461,7 +507,10 @@ class MainWindow(QMainWindow):
         box.exec()
 
     def show_command_palette(self) -> None:
-        CommandPalette(self).exec()
+        # Not exec(): on macOS a modal session drops the clicks outside that close a popup.
+        palette = CommandPalette(self)
+        palette.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        palette.show()
 
     def _restore_default_dock_state(self) -> None:
         """Restore the controls dock to the snapshot taken at startup (home edge + width)."""
@@ -585,6 +634,8 @@ class MainWindow(QMainWindow):
         self.toolbar.set_light_table(on)
         view = self.file_browser.light_table_view
         if on:
+            self.controller.cancel_active_tool()
+            self.controller.reset_all_peeks()
             self._strip_open_before_light_table = self.film_strip_expanded()
             self.set_film_strip_expanded(False, persist=False)
             self.central_stack.setCurrentIndex(1)
@@ -595,6 +646,10 @@ class MainWindow(QMainWindow):
         else:
             self.central_stack.setCurrentIndex(0)
             self.set_film_strip_expanded(self._strip_open_before_light_table, persist=False)
+
+    def _leave_light_table_for_canvas(self) -> None:
+        if self.light_table_active() and self.state.active_tool != ToolMode.NONE:
+            self.set_light_table(False)
 
     def _sync_frames_per_row(self) -> None:
         table = self.file_browser.light_table_view
@@ -608,11 +663,33 @@ class MainWindow(QMainWindow):
         self.controller.session.repo.save_global_setting("panel_right_visible", True)
         self.canvas.hud.showMessage(tr("Panel layout reset"), timeout=1500)
 
+    def _sync_analysis_plate(self) -> None:
+        """One chart stack serves the Analysis card and the canvas plate: it moves to the one in view."""
+        plate = self.canvas.analysis_plate
+        wanted = self.right_panel.analysis_overlay_wanted()
+        if wanted == plate.holds_charts():
+            return
+        if wanted:
+            plate.hold(self.right_panel.chart_stack)
+        else:
+            plate.release()
+            self.right_panel.chart_well.take_back()
+
     def _connect_signals(self) -> None:
         """Wire controller and view."""
         browser = self.file_browser
         self.controller.session.canvas_bg_changed.connect(self._sync_strip_handle)
         browser.light_table_opened.connect(lambda: self.set_light_table(False))
+        # A canvas tool or peek acts on the photo, so turning one on shows the canvas.
+        self.controller.tool_sync_requested.connect(self._leave_light_table_for_canvas)
+        for peek in (
+            self.controller.flat_peek_changed,
+            self.controller.negative_peek_changed,
+            self.controller.average_peek_changed,
+            self.controller.embedded_peek_changed,
+            self.controller.flatfield_peek_changed,
+        ):
+            peek.connect(lambda on: on and self.set_light_table(False))
         table = browser.light_table_view
         self.toolbar.frames_per_row.valueChanged.connect(lambda columns: table.set_columns(round(columns)))
         table.columns_changed.connect(self._sync_frames_per_row)
@@ -622,8 +699,12 @@ class MainWindow(QMainWindow):
         # An imported, renamed or deleted roll leaves the cached search walk describing a library
         # that no longer exists.
         library.rolls_changed.connect(self.controller.invalidate_library_walk)
+        # A new roll starts at Setup, which is on the Roll tab.
+        library.folder_roll_created.connect(lambda _path: self.right_panel.show_tab_by_key("roll"))
         self.controller.library_cleared.connect(library.reload)
         self.controller.library_cleared.connect(self.controller.invalidate_library_walk)
+        # Found scenes are reviewed on the Light Table, where Scene sort shows each as one block.
+        self.controller.scenes_detected.connect(lambda: self.set_light_table(True))
         self.update_notice.update_found.connect(self.toolbar.set_update_available)
         self.controller.session.state_changed.connect(self._update_title)
 
@@ -635,7 +716,9 @@ class MainWindow(QMainWindow):
         self.controller.preview_loaded.connect(self._refresh_image_info)
         self.controller.loading_started.connect(self._on_loading_started)
         self.controller.gpu_textures_released.connect(self.canvas.release_gpu_texture)
-        self.controller.image_updated.connect(self.loading_overlay.stop)
+        self.controller.image_updated.connect(self._stop_loading)
+        # The recipe shows the metered values, which settle with each render.
+        self.controller.image_updated.connect(lambda *_: self._refresh_image_info())
         self.controller.load_failed.connect(self._on_load_failed)
         self.controller.zoom_changed.connect(self._on_zoom_info_changed)
 
@@ -665,7 +748,6 @@ class MainWindow(QMainWindow):
         self.canvas.local_mask_edited.connect(self.controller.handle_local_mask_edited)
         self.canvas.local_vertex_deleted.connect(self.controller.delete_local_vertex)
 
-        self.controller.export_progress.connect(self._on_export_progress)
         self.controller.export_finished.connect(self._on_export_finished)
         self.controller.session.settings_copied.connect(lambda: self.canvas.hud.showMessage(tr("Settings copied"), timeout=1500))
         self.controller.session.settings_pasted.connect(lambda: self.canvas.hud.showMessage(tr("Settings pasted"), timeout=1500))
@@ -687,8 +769,13 @@ class MainWindow(QMainWindow):
         self.canvas.overlay.zone_shares_changed.connect(self.toolbar.set_zone_shares)
         self.canvas.overlay.zone_pointer_changed.connect(self.toolbar.set_zone_pointer)
         self.controller.clipping_overlay_changed.connect(lambda _on: self.canvas.overlay.update())
+        self.right_panel.analysis_overlay_changed.connect(self._sync_analysis_plate)
+        self.canvas.analysis_plate.cycle_requested.connect(self.right_panel.cycle_analysis_view)
+        self._sync_analysis_plate()
         self.controller.zone_highlight_changed.connect(self.canvas.overlay.update)
         self.controller.grain_focuser_changed.connect(lambda _on: self.canvas.overlay.update())
+        self.controller.export_view_ready.connect(self.canvas.overlay.update)
+        self.controller.export_size_view_changed.connect(self._on_export_size_view_changed)
         self.controller.printing_notes_changed.connect(lambda _on: self.canvas.overlay.update())
         self.controller.cursor_probe_changed.connect(lambda _on: self.canvas.overlay.update())
         self.controller.densitometer_readout.connect(self.canvas.overlay.set_probe_reading)
@@ -715,6 +802,8 @@ class MainWindow(QMainWindow):
         self.controller.zone_arm_changed.connect(self._on_zone_armed)
 
         self.controller.status_message_requested.connect(self.canvas.hud.showMessage)
+        self.controller.session.batch_recorded.connect(self.canvas.hud.offer_undo)
+        self.canvas.hud.undo_requested.connect(self.controller.undo_last_batch)
         self.controller.status_progress_requested.connect(self.canvas.hud.set_progress)
         # Parented to the window, so Qt drops the app-wide filter when the window goes.
         self.shortcut_hints = ShortcutHints(
@@ -722,11 +811,13 @@ class MainWindow(QMainWindow):
         )
         QApplication.instance().installEventFilter(self.shortcut_hints)
 
-        self.progress_dialog = ProgressDialog(self)
+        self._batch_title = ""
+        self._batch_message = ""
+        self._batch_quiet = False
         self.controller.batch_started.connect(self._on_batch_started)
-        self.controller.batch_progress.connect(self.progress_dialog.set_progress)
-        self.controller.batch_finished.connect(self.progress_dialog.finish)
-        self.progress_dialog.abort_requested.connect(self.controller.abort_active_batch)
+        self.controller.batch_progress.connect(self._on_batch_progress)
+        self.controller.batch_finished.connect(self._on_batch_finished)
+        self.canvas.hud.abort_requested.connect(self.controller.abort_active_batch)
 
     def _on_pick_better_changed(self, up: bool) -> None:
         """Show the separate Pick Better window while the mode is active; hide it when it ends."""
@@ -760,18 +851,32 @@ class MainWindow(QMainWindow):
 
     def _on_batch_started(self, title: str, abortable: bool) -> None:
         """Hot Folder polls every 2 s, so its per-frame import batches (the only
-        non-abortable ones) would pop the dialog on every capture. The HUD status
-        line still reports those; abortable batches always show the popup.
-
-        Suppression keys off which sequence actually owns this batch
-        (`hot_folder_sequence_active`), not whether the toggle happens to be
-        checked — a manual Add Files/Add Folder/drop while Hot Folder is on must
-        still show progress."""
-        lab = getattr(self, "_lab_scan_view", None)
+        non-abortable ones) keep their bar but post no message on every capture.
+        Suppression keys off which sequence owns this batch (`hot_folder_sequence_active`),
+        not the toggle: a manual Add Files while Hot Folder is on still reports."""
+        self._batch_title = title
+        lab = self._lab_scan_view
         correcting = lab is not None and lab.active and lab.stage == 1
-        if not abortable and (self.controller.hot_folder_sequence_active or correcting):
-            return
-        self.progress_dialog.start(title, abortable)
+        self._batch_quiet = not abortable and (self.controller.hot_folder_sequence_active or correcting)
+        self.canvas.hud.set_abortable(abortable)
+        if not self._batch_quiet:
+            self._show_batch_message(tr("{title}…", title=title))
+
+    def _on_batch_progress(self, current: int, total: int, name: str) -> None:
+        self.canvas.hud.set_progress(current, total)
+        if not self._batch_quiet:
+            self._show_batch_message(
+                tr("{title}: {name} ({current}/{total})", title=self._batch_title, name=name, current=current, total=total)
+            )
+
+    def _show_batch_message(self, text: str) -> None:
+        self._batch_message = text
+        self.canvas.hud.showMessage(text, -1)
+
+    def _on_batch_finished(self) -> None:
+        self.canvas.hud.set_abortable(False)
+        self.canvas.hud.hide_progress()
+        self.canvas.hud.clear_message(self._batch_message)
 
     def _save_printing_notes(self) -> None:
         """Write the marked-up work print. The annotated pixels are the canvas's own
@@ -789,12 +894,19 @@ class MainWindow(QMainWindow):
             self.controller.set_status(tr("Could not write {path}", path=path), 4000, kind="error")
 
     def _on_loading_started(self) -> None:
-        """Keep the previous frame visible (dimmed) under a spinner instead of blanking."""
+        """Keep the previous frame visible (dimmed) instead of blanking. The note goes in the strip
+        only while it is up: popping the strip for each load would resize the canvas every frame."""
         self.empty_state.setVisible(False)
         self.loading_overlay.start()
+        if not self.canvas.hud.isHidden():
+            self.canvas.hud.showMessage(_LOADING_MESSAGE, LoadingOverlay.MAX_VISIBLE_MS)
+
+    def _stop_loading(self, *_args) -> None:
+        self.loading_overlay.stop()
+        self.canvas.hud.clear_message(_LOADING_MESSAGE)
 
     def _on_load_failed(self) -> None:
-        self.loading_overlay.stop()
+        self._stop_loading()
         self.canvas.clear()
         # With nothing else open, a black canvas after the toast expires is a dead end.
         self.empty_state.setVisible(not self.state.uploaded_files)
@@ -802,10 +914,13 @@ class MainWindow(QMainWindow):
     def _on_session_emptied(self) -> None:
         """Last file was unloaded/cleared: blank the viewer (the removed image must
         not linger with no way to dismiss it) and bring the empty-state hint back."""
-        self.loading_overlay.stop()
+        self._stop_loading()
         self.canvas.clear()
         self.empty_state.setVisible(True)
         self._refresh_image_info()
+
+    def _on_export_size_view_changed(self, on: bool) -> None:
+        self._export_size_shape = None
 
     def _on_image_updated(self) -> None:
         """Refreshes canvas when a new render pass completes."""
@@ -823,7 +938,8 @@ class MainWindow(QMainWindow):
             return
         content_rect = shown("content_rect")
 
-        if isinstance(buffer, np.ndarray) and not self.state.gpu_enabled:
+        # The export render carries its own mat.
+        if isinstance(buffer, np.ndarray) and not self.state.gpu_enabled and not shown("export_view"):
             finish_conf = self.state.config.finish
             export_conf = self.state.config.export
             # No padding for a crop_preview_full buffer (the uncropped frame), as on the GPU: it would misalign
@@ -857,31 +973,47 @@ class MainWindow(QMainWindow):
             splash=bool(shown("splash")), proofed=bool(shown("proof", True))
         )
         self.canvas.update_buffer(buffer, display_cs, content_rect=content_rect, monitor_icc_bytes=monitor_bytes, proof=proof)
+        # An export frame of a new size opens at 100%: Export Size is for judging pixels. An edit
+        # that keeps the size keeps the zoom and pan.
+        if shown("export_view") and buffer.shape[:2] != self._export_size_shape:
+            self._export_size_shape = buffer.shape[:2]
+            self.canvas.zoom_to_percent(100.0)
 
     def _refresh_image_info(self) -> None:
-        """Updates the canvas HUD corner pills."""
+        """Updates the frame info in the canvas strip."""
         st = self.state
         if not st.current_file_path:
             self.canvas.hud.set_zoom_note("")
-            self.canvas.hud.update_info("", "", "")
+            self.canvas.hud.set_advisory("")
+            self.canvas.hud.update_info("", "")
             return
+        self.canvas.hud.set_advisory(self._canvas_advisory())
         w, h = st.original_res
-        proof = os.path.splitext(os.path.basename(st.proof_icc_path))[0] if st.soft_proof_enabled and st.proof_icc_path else ""
+        proof = ""
+        if st.soft_proof_enabled:
+            proof = os.path.splitext(os.path.basename(st.proof_icc_path))[0] if st.proof_icc_path else tr("Export profile")
         self.canvas.hud.update_info(
             *frame_info(
                 st.canvas_info_level,
                 st.config,
                 os.path.basename(st.current_file_path),
                 f"{w} x {h} px",
-                MODE_LABELS[st.config.process.process_mode],
+                self.canvas.overlay.recipe(brief=st.canvas_info_level == INFO_BASIC, with_frame=False),
                 frame_position(self.controller.session.asset_model, st.selected_file_idx),
                 proof,
             )
         )
         self._on_zoom_info_changed(self.canvas.zoom_level)
 
+    def _canvas_advisory(self) -> str:
+        """A standing warning about a state that makes the whole preview misleading."""
+        gray = self.controller.gray_proof_profile()
+        if not gray:
+            return ""
+        return tr("Gray preview from the {value} profile. Choose another profile or turn off Proof on Screen.", value=choice_label(gray))
+
     def _on_zoom_info_changed(self, zoom: float) -> None:
-        """The zoom readout: under the navigator while it is up, else the bottom-right pill."""
+        """The zoom readout: under the navigator while it is up, else at the strip's right end."""
         if not self.state.current_file_path:
             return
         note = self.canvas.zoom_note()
@@ -893,18 +1025,15 @@ class MainWindow(QMainWindow):
         full = self.state.canvas_info_level == INFO_FULL
         self.canvas.hud.set_zoom_note(" · ".join(s for s in (percent if full else "", note) if s))
 
-    def _on_export_progress(self, current: int, total: int, filename: str) -> None:
-        self.canvas.hud.set_progress(current, total)
-        self.canvas.hud.showMessage(tr("Exporting {filename} ({current}/{total})…", filename=filename, current=current, total=total))
-
-    def _on_export_finished(self, elapsed: float, errors: list) -> None:
+    def _on_export_finished(self, elapsed: float, errors: list, folder: str = "") -> None:
         self.canvas.hud.hide_progress()
-        msg = (
-            tr("Export complete in {value:.2f}s, {failed} failed", value=elapsed, failed=count_of(len(errors), "file"))
-            if errors
-            else tr("Export complete in {value:.2f}s", value=elapsed)
-        )
-        self.canvas.hud.showMessage(msg, timeout=6000 if errors else 3000, kind="warning" if errors else "info")
+        if errors:
+            msg = tr("Export complete in {value:.2f}s, {failed} failed", value=elapsed, failed=count_of(len(errors), "file"))
+        elif folder:
+            msg = tr("Exported to {folder} in {value:.2f}s", folder=folder, value=elapsed)
+        else:
+            msg = tr("Export complete in {value:.2f}s", value=elapsed)
+        self.canvas.hud.showMessage(msg, timeout=6000 if errors or folder else 3000, kind="warning" if errors else "info")
         if errors:
             # A toast holds one line and the next one replaces it; the box keeps every file.
             box = QMessageBox(
@@ -960,5 +1089,5 @@ class MainWindow(QMainWindow):
             # them rather than reporting that it found nothing.
             self.file_browser.open_or_browse(paths[0])
         elif paths:
-            self.controller.request_asset_discovery(paths, auto_open=True)
+            self.controller.request_asset_discovery(paths, auto_open=True, user_add=True)
         event.acceptProposedAction()

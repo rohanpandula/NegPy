@@ -174,7 +174,7 @@ def _fake_decode_recorder(calls, record=None):
         fast=False,
         wb_override=None,
         demosaic="Auto",
-        positive_source=False,
+        positive_decode="",
         highlight_mode=0,
         bake_camera_wb=False,
         load_ir=True,
@@ -280,10 +280,9 @@ def test_detect_luma_reruns_the_gate_on_hair_threshold(monkeypatch) -> None:
     assert seen == [0.66, 0.9]
 
 
-def test_ir_ratio_gain_downsamples_once_per_source(monkeypatch) -> None:
-    """_ir_bake and _detect_luma each call _ir_ratio_gain every render. The cache key is
-    the source shape, not the downsampled one, so the second call resolves it without
-    repaying the full-res erode+resize (~130ms on a 34MP scan)."""
+def test_ir_ratio_terms_downsamples_once_per_source(monkeypatch) -> None:
+    """_ir_bake and _detect_luma each call _ir_ratio_terms every render. The cache key is the
+    source shape, so the second call does not downsample again."""
     import negpy.services.rendering.image_processor as ip
 
     ir = np.full((200, 200), 0.9, dtype=np.float32)
@@ -296,18 +295,18 @@ def test_ir_ratio_gain_downsamples_once_per_source(monkeypatch) -> None:
     monkeypatch.setattr(ip, "downsample_ir", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
 
     service = ImageProcessor()
-    first = service._ir_ratio_gain(ir, img, "s")
+    first = service._ir_ratio_terms(ir, img, "s")
     assert len(calls) == 1
-    second = service._ir_ratio_gain(ir, img, "s")
+    second = service._ir_ratio_terms(ir, img, "s")
     assert len(calls) == 1, "a cache hit must not repay the downsample"
     assert np.array_equal(first[0], second[0]) and np.array_equal(first[1], second[1])
     assert first[2] == second[2] and first[3] == second[3]
 
-    service._ir_ratio_gain(ir, img, "other-source")
+    service._ir_ratio_terms(ir, img, "other-source")
     assert len(calls) == 2, "a new source must still recompute"
 
 
-def test_ir_ratio_gain_recomputes_when_the_repaired_buffer_grows(monkeypatch) -> None:
+def test_ir_ratio_terms_recomputes_when_the_repaired_buffer_grows(monkeypatch) -> None:
     """Detection follows the buffer, so a preview hit must not be served to an export of the
     same source: same IR plane, larger buffer, different detection scale."""
     import negpy.services.rendering.image_processor as ip
@@ -322,8 +321,8 @@ def test_ir_ratio_gain_recomputes_when_the_repaired_buffer_grows(monkeypatch) ->
     monkeypatch.setattr(ip, "downsample_ir", lambda p, t, **k: (targets.append(t), real(p, t, **k))[1])
 
     service = ImageProcessor()
-    service._ir_ratio_gain(ir, small, "s")
-    service._ir_ratio_gain(ir, big, "s")
+    service._ir_ratio_terms(ir, small, "s")
+    service._ir_ratio_terms(ir, big, "s")
     assert len(targets) == 2 and targets[0] != targets[1]
 
 
@@ -490,16 +489,16 @@ def test_detect_luma_reads_the_prepared_plane(monkeypatch) -> None:
 
 def test_an_8bit_export_to_a_profile_lcms_refuses_stays_tagged_with_the_working_space(tmp_path):
     """A CMYK, Gray or Lab Export ICC cannot take RGB pixels; untagged, they read as sRGB."""
-    from PIL import Image, ImageCms
+    from PIL import ImageCms
 
     from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
 
     path = tmp_path / "lab.icc"
     path.write_bytes(ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB")).tobytes())
-    img = Image.fromarray((np.random.default_rng(0).random((8, 8, 3)) * 255).astype(np.uint8))
+    img = (np.random.default_rng(0).random((8, 8, 3)) * 255).astype(np.uint8)
     proc = ImageProcessor()
 
     out, icc = proc.apply_color_management(img, WORKING_COLOR_SPACE, WORKING_COLOR_SPACE, str(path))
 
-    assert out.mode == "RGB"
+    assert out.shape == (8, 8, 3) and out.dtype == np.uint8
     assert icc == proc._get_target_icc_bytes(WORKING_COLOR_SPACE, None)

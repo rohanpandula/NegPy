@@ -9,6 +9,7 @@ aligns + merges + inverts them.
 """
 
 from negpy.kernel.system.i18n import mark, tr
+from negpy.kernel.system.logging import get_logger
 from negpy.kernel.system.text import count_of
 
 import json
@@ -19,7 +20,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from functools import partial
 from typing import Optional
 
-import cv2
+import negpy_core
 import numpy as np
 import qtawesome as qta
 from PyQt6.QtCore import QRectF, QTimer, Qt, pyqtSignal, pyqtSlot
@@ -37,20 +38,30 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from negpy.desktop.view.sidebar.calibration_window import CAPTURE_MODE_TOOLTIP, CAPTURE_MODES, CalibrationWindow
+from negpy.desktop.view.confirm import confirm_unmetered_scan
+from negpy.desktop.view.sidebar.calibration_window import (
+    BLEND_MODE,
+    CAPTURE_MODE_TOOLTIP,
+    CAPTURE_MODES,
+    SINGLE_MODE,
+    TRICHROME_MODE,
+    CalibrationWindow,
+)
 from negpy.desktop.view.sidebar.live_view_window import LiveViewWindow, SettingStepper
 from negpy.desktop.view.sidebar.roi_image import peaking_image, zebra_image
 from negpy.desktop.view.sidebar.scan_output import ScanOutputPanel
 from negpy.desktop.view.styles.color_vision import palette_for
 from negpy.desktop.view.styles.templates import (
+    ICON_BUTTON_WIDTH,
+    SCAN_BUTTON_HEIGHT,
     field_row,
+    header_actions,
     header_row,
     hint_label,
-    ICON_BUTTON_WIDTH,
     icon_button,
     icon_text,
+    labeled_action,
     labeled_toggle,
-    SCAN_BUTTON_HEIGHT,
     section_subheader,
     set_hint_kind,
     StatusStrip,
@@ -58,21 +69,24 @@ from negpy.desktop.view.styles.templates import (
     wrap_tooltip,
 )
 from negpy.desktop.view.styles.theme import THEME
+from negpy.desktop.view.widgets.segmented_choice import SegmentedChoice
 from negpy.desktop.view.widgets.sliders import CompactSlider, LogSlider, SliderGroup
 from negpy.desktop.view.widgets.step_combo import StepCombo
 from negpy.infrastructure import simulated
+from negpy.infrastructure.capture.base import BulbRelease
 from negpy.infrastructure.capture.gphoto import default_settings_path
 from negpy.infrastructure.capture.settings import KeepMode, ScanlightSettings, WhiteCaptureMode
 from negpy.features.exposure.analysis import output_histogram
 from negpy.services.capture.focus_meter import FocusMeter, focus_peaking
 from negpy.services.capture.live_stats import clip_masks
 from negpy.features.geometry.logic import get_autocrop_coords
-from negpy.services.capture.meter import framing_mismatch, ranked_thumb, raw_clip_mask
+from negpy.services.capture.meter import framing_mismatch, gray_of, ranked_thumb, raw_clip_mask
 from negpy.services.capture.calibration import (
     CLIP_CEILING,
     REFERENCE_LEVELS,
     normalize_start_point,
     scan_ladder,
+    shutter_display,
     usable_ladder,
 )
 from negpy.services.assets.sensor import SensorProfiles
@@ -83,6 +97,8 @@ logger = logging.getLogger(__name__)
 _CAPTURE_BAR = tr("Capturing… %p%")  # the status strip's bar while a scan runs
 _STRIPS_KEY = "scan_strips"  # global setting: roll folder -> StripLog, for the last few rolls
 _STRIPS_KEPT = 12
+_BULB_RELEASE_TOOLTIP = tr("What holds the shutter open in Bulb: the camera's USB cable, or a release cable on the Scanlight.")
+_BLEND_SENSOR_TOOLTIP = tr("Sensor crosstalk profile for Blend scans: removes the color leak between the camera's channels.")
 _CHANNEL_COLORS = {"R": THEME.channel_red_text, "G": THEME.channel_green_text, "B": THEME.channel_blue_text, "W": THEME.text_secondary}
 # Each exposure's colour name: capitalized to open the clipping note, plain inside it.
 _CLIP_NAMES = {"R": (mark("Red"), mark("red")), "G": (mark("Green"), mark("green")), "B": (mark("Blue"), mark("blue"))}
@@ -128,6 +144,8 @@ _BUILTIN_PRESETS = {
 }
 # The white-light built-ins and the process each imports as.
 _BUILTIN_WHITE_PRESETS = {name: b.process for name, b in _BUILTIN_PRESETS.items() if b.white}
+
+logger = get_logger(__name__)
 
 
 def _builtin_tip(b: _Builtin) -> str:
@@ -178,7 +196,7 @@ class _RawClip:
     def at(self, shape: tuple) -> np.ndarray:
         if self.resized is None or self.resized[0] != shape:
             h, w = shape
-            self.resized = (shape, cv2.resize(self.mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool))
+            self.resized = (shape, negpy_core.resize_nearest(self.mask.astype(np.uint8), (w, h)).astype(bool))
         return self.resized[1]
 
 
@@ -189,6 +207,19 @@ def _rgb_array(pixmap: QPixmap) -> np.ndarray:
     bits.setsize(image.sizeInBytes())
     rows = np.frombuffer(bits, dtype=np.uint8).reshape(image.height(), image.bytesPerLine())
     return rows[:, : 3 * image.width()].reshape(image.height(), image.width(), 3).copy()
+
+
+def _preset_label(name: str, preset: Optional[ScanlightPreset]) -> str:
+    """A user preset's row: its name and the capture mode it was calibrated for."""
+    if preset is None:
+        return name
+    if preset.blend_capture:
+        mode = CAPTURE_MODES[BLEND_MODE]
+    elif preset.single_capture or preset.w_level:
+        mode = CAPTURE_MODES[SINGLE_MODE]
+    else:
+        mode = CAPTURE_MODES[TRICHROME_MODE]
+    return f"{name} · {mode}"
 
 
 class ScanlightSidebar(QWidget):
@@ -226,6 +257,8 @@ class ScanlightSidebar(QWidget):
         self._magnifier_seen = False  # the state the stream last published, or a click's own
         self._metering = False  # a Meter probe is on the worker; Scan, Retake and Meter wait for it
         self._resume_live_after_meter = False
+        # Meter placed the exposure, or a Live View stepper set it, since the camera connected.
+        self._exposure_chosen = False
         self._meter_raw: dict[str, int] = {}  # the body's shutter labels → raw indexes, read once per probe
         self._meter_fastest = ""  # the probe's ladder's fastest label, for the too-bright report
         # The last probe's predicted RAW clipping, the exposure it holds for, and the preview it
@@ -244,6 +277,8 @@ class ScanlightSidebar(QWidget):
         self._settings_loaded = False  # have the live camera-setting dropdowns been populated yet?
         self._light_has_white = True  # does the connected Scanlight have a white LED? (False = v1-v3, RGB-only)
         self._light_has_ir = False  # infrared LEDs: the Big Scanlight
+        self._light_moves_film = False  # the light has a film transport: the Lento Dock
+        self._strip_running = False  # a Whole Strip scan: frames finish one by one, the strip at the end
         self._capturing: tuple[str, ...] = ()  # the exposures of the capture in flight, for its status line
         self._free_exposure = False  # a built-in Trichrome preset: ISO, shutter and aperture are the operator's
         self._meter_pending = False  # the card's meter pressed with Live View closed: meter once it streams
@@ -393,6 +428,30 @@ class ScanlightSidebar(QWidget):
         self.capture_delay_slider.setValue(self._settings.capture_delay_s)
         self.capture_delay_slider.setToolTip(tr("Wait this long after Scan or Retake before the shot, so a shaky table can settle."))
         cam.addWidget(self.capture_delay_slider)
+        # A light with a film transport (the Lento Dock): shown by the light poll.
+        self.dock_body = QWidget()
+        self.dock_body.setObjectName("collapsible_content_body")
+        dock = QVBoxLayout(self.dock_body)
+        dock.setContentsMargins(0, 0, 0, 0)
+        dock.setSpacing(THEME.space_md)
+        self.film_choice = SegmentedChoice(
+            (("fa5s.pause", tr("Off")), ("fa5s.step-forward", tr("Next Frame")), ("fa5s.fast-forward", tr("Whole Strip"))),
+            tr("What the Lento Dock does with the film when you click Scan."),
+            data=("off", "next", "strip"),
+        )
+        self.film_choice.setCurrentIndex(max(0, self.film_choice.findData(self._settings.film_transport)))
+        self.eject_btn = icon_button("fa5s.eject", tr("Eject: move the strip out of the dock."))
+        dock.addLayout(field_row(tr("Film"), self.film_choice, self.eject_btn))
+        self.strip_flat_btn = labeled_toggle(
+            "fa5s.vector-square",
+            tr("Shoot Flat Field"),
+            self._settings.strip_flat,
+            tr("After the strip ejects, shoot the empty dock and use it as the roll's Flat Field profile."),
+        )
+        self.strip_flat_btn.setVisible(self._settings.film_transport == "strip")
+        dock.addWidget(self.strip_flat_btn)
+        self.dock_body.setVisible(False)
+        cam.addWidget(self.dock_body)
         layout.addWidget(self.camera_body)
 
         # Scanlight only: _set_rgb_mode hides it for white-light scanning.
@@ -468,19 +527,41 @@ class ScanlightSidebar(QWidget):
         _exp = QVBoxLayout(self._exposure_widget)
         _exp.setContentsMargins(0, 0, 0, 0)
         _exp.setSpacing(THEME.space_md)
-        self.meter_btn = icon_button(
+        self.meter_btn = labeled_action(
             "fa5s.tachometer-alt",
+            tr("Meter"),
             tr("Meter: set the shutter so the film base lands just under clipping, at this ISO and aperture."),
         )
-        _exp.addLayout(header_row(section_subheader(tr("CAMERA EXPOSURE")), self.meter_btn))
+        _exp.addLayout(header_actions(section_subheader(tr("CAMERA EXPOSURE")), self.meter_btn))
         self.capture_btn = StepCombo.of(CAPTURE_MODES, CAPTURE_MODE_TOOLTIP)
-        self.capture_btn.setEnabled(False)  # the preset's mode, editable only while building a manual preset
+        # The preset's mode. A hand-set recipe picks any; a Trichrome or Blend preset switches between the two.
+        self.capture_btn.setEnabled(False)
         self.capture_mode_row = QWidget()  # a white-light preset has one exposure, so the row hides there
         self.capture_mode_row.setObjectName("collapsible_content_body")
-        self.capture_mode_row.setLayout(field_row(tr("Capture mode"), self.capture_btn))
+        _mode = QVBoxLayout(self.capture_mode_row)
+        _mode.setContentsMargins(0, 0, 0, 0)
+        _mode.setSpacing(THEME.space_xs)
+        _mode.addLayout(field_row(tr("Capture mode"), self.capture_btn))
+        self.bulb_release_btn = SegmentedChoice(
+            (("fa5b.usb", tr("USB")), ("fa5s.plug", tr("Cable"))),
+            _BULB_RELEASE_TOOLTIP,
+            data=(BulbRelease.USB.value, BulbRelease.CABLE.value),
+        )
+        self.bulb_release_btn.setCurrentIndex(self.bulb_release_btn.findData(self._settings.bulb_release.value))
+        # A Blend frame is one exposure under all three LEDs, so the sensor leak needs a profile. A
+        # calibrated Blend preset brings its own; this row asks for one when the preset has none.
+        self.blend_sensor_combo = StepCombo.of((), _BLEND_SENSOR_TOOLTIP)
+        self.blend_sensor_btn = icon_button("fa5s.vials", tr("Make a profile from three shots of the bare light: red, green and blue."))
+        self._reload_blend_sensor_profiles()
+        self.blend_sensor_row = QWidget()
+        self.blend_sensor_row.setObjectName("collapsible_content_body")
+        self.blend_sensor_row.setLayout(field_row(tr("Sensor profile"), self.blend_sensor_combo, self.blend_sensor_btn))
+        self.bulb_release_rail = SliderGroup(field_row(tr("Shutter release"), self.bulb_release_btn), self.blend_sensor_row)
+        self.bulb_release_rail.setVisible(False)  # shown while Blend is the capture mode
+        _mode.addWidget(self.bulb_release_rail)
         _exp.addWidget(self.capture_mode_row)
         self.iso_stepper = SettingStepper()
-        self.shutter_stepper = SettingStepper()
+        self.shutter_stepper = SettingStepper(shutter=True)
         self.aperture_stepper = SettingStepper()
         for _tag_text, _which, _stepper in (
             ("ISO", "iso", self.iso_stepper),
@@ -499,7 +580,7 @@ class ScanlightSidebar(QWidget):
         self._ir_exposure_widget.setObjectName("collapsible_content_body")
         _ir = QVBoxLayout(self._ir_exposure_widget)
         _ir.setContentsMargins(0, 0, 0, 0)
-        self.ir_shutter_stepper = SettingStepper()
+        self.ir_shutter_stepper = SettingStepper(shutter=True)
         self.ir_shutter_stepper.setToolTip(
             tr("Shutter for the infrared exposure, set by hand and usually much slower than the visible exposure.")
         )
@@ -709,12 +790,12 @@ class ScanlightSidebar(QWidget):
         transport.addWidget(self.format_combo)
         self.insert_btn = icon_button("fa5s.arrow-right", tr("Insert film (clear the sensors first)"))
         self.stop_btn = icon_button("fa5s.hand-paper", tr("Stop the film transport"))
-        self.eject_btn = icon_button("fa5s.arrow-left", tr("Eject the film"))
+        self.dock_eject_btn = icon_button("fa5s.arrow-left", tr("Eject the film"))
         transport.addWidget(self.insert_btn)
         transport.addWidget(self.stop_btn)
-        transport.addWidget(self.eject_btn)
+        transport.addWidget(self.dock_eject_btn)
         dock_layout.insertLayout(2, transport)
-        for button, label in ((self.insert_btn, tr("Insert")), (self.stop_btn, tr("Stop")), (self.eject_btn, tr("Eject"))):
+        for button, label in ((self.insert_btn, tr("Insert")), (self.stop_btn, tr("Stop")), (self.dock_eject_btn, tr("Eject"))):
             button.setMinimumWidth(0)
             button.setMaximumWidth(16777215)
             button.setText(label)
@@ -743,12 +824,17 @@ class ScanlightSidebar(QWidget):
         self.light_btn.clicked.connect(self._on_light_clicked)
         self.lv_btn.toggled.connect(self._on_live_view_toggled)
         self.keep_light_btn.toggled.connect(self._on_keep_light_toggled)
+        self.film_choice.currentChanged.connect(self._on_film_transport_changed)
+        self.strip_flat_btn.toggled.connect(self._on_strip_flat_toggled)
+        self.eject_btn.clicked.connect(lambda _checked=False: self.controller.eject_film(self._settings.port))
+        self.controller.capture_strip_finished.connect(self._on_strip_finished)
+        self.controller.capture_scan_button_pressed.connect(self._on_light_scan_button)
         self.scan_btn.clicked.connect(self._on_scan)
         self.retake_btn.clicked.connect(self._on_retake)
         self.rescan_btn.clicked.connect(self._on_rescan)
         self.insert_btn.clicked.connect(lambda: self._on_transport("insert"))
         self.stop_btn.clicked.connect(lambda: self._on_transport("stop"))
-        self.eject_btn.clicked.connect(lambda: self._on_transport("eject"))
+        self.dock_eject_btn.clicked.connect(lambda: self._on_transport("eject"))
         self.prev_btn.clicked.connect(lambda: self._on_transport("prev"))
         self.next_btn.clicked.connect(lambda: self._on_transport("next"))
         self.goto_btn.clicked.connect(lambda: self._on_transport(f"goto {self.goto_spin.value()}"))
@@ -758,7 +844,10 @@ class ScanlightSidebar(QWidget):
         self.size_combo.activated.connect(self._on_size_picked)
         self.controller.keep_pending_changed.connect(self._on_keep_pending)
         self.controller.keep_source_measured.connect(self._on_keep_source)
-        self.capture_btn.currentIndexChanged.connect(lambda _i: self._push_light())
+        self.capture_btn.currentIndexChanged.connect(lambda _i: self._on_capture_mode_picked())
+        self.bulb_release_btn.currentChanged.connect(lambda _i: self._on_bulb_release_picked())
+        self.blend_sensor_combo.activated.connect(lambda _i: self._on_blend_sensor_picked())
+        self.blend_sensor_btn.clicked.connect(self._open_sensor_calibration)
         self.preset_save_btn.clicked.connect(self._on_preset_save)
         self.preset_del_btn.clicked.connect(self._on_preset_delete)
         # Typing an invalid path greys Scan immediately (with the reason), not on the next click.
@@ -782,6 +871,7 @@ class ScanlightSidebar(QWidget):
         self.controller.capture_rescan_requested.connect(self._on_rescan_path)
         self.controller.session.file_selected.connect(lambda _path: self._apply_gating())
         self.controller.capture_clipping.connect(self._on_clipping)
+        self.controller.capture_clipped.connect(self._on_clipped)
         self.controller.capture_cancelled.connect(self._on_cancelled)
         self.controller.capture_frame_status.connect(self._on_frame_status)
         self.controller.capture_dock_event.connect(self._on_dock_event)
@@ -957,7 +1047,7 @@ class ScanlightSidebar(QWidget):
         self.format_combo.setCurrentIndex(self.format_combo.findText(self._dock_settings.get("format", "")))
         self.format_combo.blockSignals(False)
         # Lazy: the Dock driver is fork-only, and this panel also serves a Scanlight.
-        from negpy.infrastructure.capture.lento_dock import film_waiting_at_entrance
+        from negpy.infrastructure.capture.lento_transport import film_waiting_at_entrance
 
         waiting = film_waiting_at_entrance(self._dock_state)
         if self._dock_needs_sync:
@@ -1020,7 +1110,7 @@ class ScanlightSidebar(QWidget):
         if adopted and names:
             self.preset_combo.add_header(tr("Your presets"))
         for name in names:
-            self.preset_combo.addItem(name, name)
+            self.preset_combo.addItem(_preset_label(name, self._presets.get(name)), name)
         idx = self.preset_combo.findData(select) if select else -1
         # A placeholder keeps Qt from selecting the first item by itself: -1 shows it, for a
         # hand-set recipe; otherwise the first item, “Select preset”.
@@ -1039,13 +1129,80 @@ class ScanlightSidebar(QWidget):
         sliders itself, and the sliders reflect the *preset*, not the live LED level."""
         slider.setValue(value)
 
-    def _set_capture_mode(self, single: bool) -> None:
+    def _set_capture_mode(self, single: bool, blend: bool = False) -> None:
         """Point the Capture mode button and the settings at a preset's mode, without the push
         a user's own pick triggers."""
+        blend = blend and not single
         self.capture_btn.blockSignals(True)
-        self.capture_btn.setCurrentIndex(int(single))
+        self.capture_btn.setCurrentIndex(SINGLE_MODE if single else (BLEND_MODE if blend else 0))
         self.capture_btn.blockSignals(False)
-        self._settings = replace(self._settings, single_capture=single)
+        self._settings = replace(self._settings, single_capture=single, blend_capture=blend)
+
+    def _blend_active(self) -> bool:
+        """The scan shoots one Bulb exposure with the LEDs lit in turn."""
+        s = self._settings
+        return self._rgb_mode and not s.white_mode and not s.single_capture and s.blend_capture
+
+    def _triplet_active(self) -> bool:
+        """The scan shoots one exposure per LED."""
+        s = self._settings
+        return self._rgb_mode and not s.white_mode and not s.single_capture and not s.blend_capture
+
+    def _on_capture_mode_picked(self) -> None:
+        self._reload_blend_sensor_profiles()  # the Sensor panel saves profiles too
+        self._update_settings_from_ui()
+        self._push_light()
+        self._refresh_preset_hint()
+        self._apply_gating()
+
+    def _on_bulb_release_picked(self) -> None:
+        self._settings = replace(self._settings, bulb_release=BulbRelease(self.bulb_release_btn.currentData()))
+        self._save_settings()
+
+    def _reload_blend_sensor_profiles(self) -> None:
+        """List the saved profiles under a placeholder, and select the Blend one if it still exists."""
+        names = SensorProfiles.list_profiles()[1:]  # "None" leaves the leak in, which Blend refuses
+        self.blend_sensor_combo.blockSignals(True)
+        self.blend_sensor_combo.set_choices([tr("Select a profile"), *names], ["", *names])
+        self.blend_sensor_combo.setCurrentIndex(max(0, self.blend_sensor_combo.findData(self._settings.blend_sensor_profile)))
+        self.blend_sensor_combo.blockSignals(False)
+
+    def _on_blend_sensor_picked(self) -> None:
+        self._settings = replace(self._settings, blend_sensor_profile=self.blend_sensor_combo.currentData() or "")
+        self._save_settings()
+        self._apply_gating()
+
+    def _open_sensor_calibration(self) -> None:
+        from negpy.desktop.view.widgets.file_dialogs import last_open_folder
+        from negpy.desktop.view.widgets.sensor_calibration_dialog import SensorCalibrationDialog
+
+        repo = self.controller.session.repo
+        dlg = SensorCalibrationDialog(parent=self, start_dir=last_open_folder(repo), repo=repo, controller=self.controller)
+        dlg.profile_saved.connect(self._on_blend_sensor_saved)
+        dlg.exec()
+
+    def _on_blend_sensor_saved(self, name: str) -> None:
+        self._settings = replace(self._settings, blend_sensor_profile=name)
+        self._save_settings()
+        self._reload_blend_sensor_profiles()
+        self._apply_gating()
+
+    def _profile_on_disk(self, name: str) -> bool:
+        """Whether `name` is a saved sensor profile, as the Blend list last read the folder."""
+        combo = getattr(self, "blend_sensor_combo", None)  # gating first runs before the RGB section exists
+        return bool(name) and combo is not None and combo.findData(name) > 0
+
+    def _preset_sensor_profile(self) -> str:
+        """The selected preset's own sensor profile, "" when it has none or the file is gone."""
+        preset = self._presets.get(self.preset_combo.currentData()) if self._preset_selected() and not self._manual_mode else None
+        name = getattr(preset, "sensor_profile", "") or ""
+        return name if self._profile_on_disk(name) else ""
+
+    def _blend_profile(self) -> str:
+        """The profile a Blend frame's roll takes: the preset's own, else the one picked in the Blend row."""
+        return self._preset_sensor_profile() or (
+            self._settings.blend_sensor_profile if self._profile_on_disk(self._settings.blend_sensor_profile) else ""
+        )
 
     def _show_lone(self, stepper, label: str) -> None:
         """Make a stepper display one fixed value (a preset's baked setting): no options to step
@@ -1059,7 +1216,7 @@ class ScanlightSidebar(QWidget):
     @staticmethod
     def _stepper_label(stepper) -> str:
         """The stepper's current label as a clean value ('' for the empty “—” placeholder)."""
-        text = stepper.currentText().strip()
+        text = stepper.current_label().strip()
         return "" if text == tr("—") else text
 
     def _apply_preset_exposure(self, iso: str, aperture: str) -> None:
@@ -1080,7 +1237,8 @@ class ScanlightSidebar(QWidget):
         ):
             self._set_slider(slider, value)
         self._show_lone(self.shutter_stepper, preset.shutter_r)  # one shared shutter (r/g/b are equal)
-        self._set_capture_mode(preset.single_capture)
+        self._set_capture_mode(preset.single_capture, preset.blend_capture)
+        self._reload_blend_sensor_profiles()  # the preset's profile may be newer than the list
         self._settings = replace(
             self._settings,
             white_mode=False,
@@ -1104,7 +1262,7 @@ class ScanlightSidebar(QWidget):
             (self.iso_stepper, preset.iso),
             (self.aperture_stepper, preset.aperture),
         ):
-            idx = stepper.findText(label) if label else -1
+            idx = stepper.find_label(label) if label else -1
             if idx >= 0:
                 stepper.setCurrentIndex(idx)
             elif label:
@@ -1129,15 +1287,23 @@ class ScanlightSidebar(QWidget):
         if on:
             self._settings = replace(self._settings, white_mode=False)
             self._set_slider(self.w_slider, 0)  # RGB preset → white LED off (the Scanlight can't combine them)
-            self._settings_loaded = False  # force a fresh repopulate of the sidebar exposure steppers
-            self._manual_populate_pending = True  # fill them from the body once (below), then the user owns them
+            self._reset_hand_set_exposure()
             self._refresh_camera_settings()
             self._update_settings_from_ui()  # seed settings from the freshly populated steppers + sliders
         self._apply_gating()
 
+    def _reset_hand_set_exposure(self) -> None:
+        """Blank the hand-set exposure until the body fills it: a previous preset's values, or a
+        camera that went away, must not reach Save. The body keeps each step, so a refill reads it back."""
+        for stepper in (self.iso_stepper, self.shutter_stepper, self.aperture_stepper):
+            self._show_lone(stepper, "")
+        self._settings_loaded = False  # force a fresh repopulate of the sidebar exposure steppers
+        self._manual_populate_pending = True  # fill them from the body once, then the user owns them
+
     def _on_live_view_exposure(self, which: str, stepper) -> None:
         """A Live View stepper moved. With the exposure editable it is the card's, so the step
         lands in the settings a scan forces; otherwise it only drives the body."""
+        self._exposure_chosen = True
         if self._manual_mode or self._free_exposure:
             self._on_sidebar_exposure_changed(which, stepper)
         else:
@@ -1198,11 +1364,6 @@ class ScanlightSidebar(QWidget):
         """Set by Hand: a recipe typed in. The dropdown shows no preset while it is unsaved."""
         if self._manual_mode:
             return
-        if not self._camera_verified:
-            # Defensive: the menu entry is greyed without a camera, but refuse here too. A hand-set recipe
-            # steps through the body's own ISO/shutter/aperture choices.
-            self._set_status(tr("Connect the camera first. A hand-set preset steps through its ISO, shutter and aperture choices."))
-            return
         self.preset_combo.blockSignals(True)
         self.preset_combo.setCurrentIndex(-1)
         self.preset_combo.blockSignals(False)
@@ -1212,10 +1373,12 @@ class ScanlightSidebar(QWidget):
 
     def _refresh_preset_hint(self) -> None:
         """One-line note under the preset row for the current selection — white-light presets
-        do a single exposure. Empty/hidden for RGB film-stock presets or no selection."""
+        do a single exposure. Empty/hidden for narrowband film-stock presets or no selection."""
         name = self.preset_combo.currentData()
         builtin = _BUILTIN_PRESETS.get(name)
-        if self._manual_mode:
+        if self._manual_mode and not self._camera_verified:
+            text = tr("Set the light levels. The save button keeps them as a preset. Connect the camera to set the exposure as well.")
+        elif self._manual_mode:
             text = tr("Set the levels and the exposure. Scan uses them as they stand; the save button keeps them as a preset.")
         elif builtin is not None and builtin.white:
             text = tr("Single white-light exposure.")
@@ -1225,6 +1388,8 @@ class ScanlightSidebar(QWidget):
             )
         elif self._preset_selected() and getattr(self._presets.get(name), "single_capture", False):
             text = tr("Single exposure with red, green and blue lit together.")
+        elif self._blend_active():
+            text = tr("Blend lights red, green and blue in turn inside one Bulb exposure.")
         else:
             text = ""
         if self._settings.infrared and (text or self._preset_selected()):
@@ -1267,6 +1432,7 @@ class ScanlightSidebar(QWidget):
                 iso=s.iso,
                 aperture=s.aperture,
                 single_capture=s.single_capture,
+                blend_capture=s.blend_capture,
                 sensor_profile=sensor_profile,
             ),
         )
@@ -1458,7 +1624,8 @@ class ScanlightSidebar(QWidget):
                 shutter_candidates=candidates,
                 start_levels=start_levels,
                 start_shutter=start_shutter,
-                single_capture=self.calib_window.capture_btn.currentIndex() == 1,
+                single_capture=self.calib_window.capture_btn.currentIndex() == SINGLE_MODE,
+                measure_sensor=self.calib_window.capture_btn.currentIndex() == BLEND_MODE and self.calib_window.wants_sensor_profile(),
             )
         )
 
@@ -1681,7 +1848,13 @@ class ScanlightSidebar(QWidget):
             self._set_status(tr("Meter: this body publishes no writable shutter"))
             return
         if shutter not in candidates:  # Bulb, a bad label, or past the ladder's span
-            self._set_status(tr("Meter: set the shutter between {value} and {value1} first", value=candidates[0], value1=candidates[-1]))
+            self._set_status(
+                tr(
+                    "Meter: set the shutter between {value} and {value1} first",
+                    value=self._shutter_text(candidates[0]),
+                    value1=self._shutter_text(candidates[-1]),
+                )
+            )
             return
         from negpy.desktop.workers.capture_worker import ExposureProbeRequest
 
@@ -1741,9 +1914,9 @@ class ScanlightSidebar(QWidget):
         if label is None:
             self._apply_gating()
             limit = (
-                tr("{fastest}, the fastest the Scanlight meters cleanly", fastest=self._meter_fastest)
+                tr("{fastest}, the fastest the Scanlight meters cleanly", fastest=self._shutter_text(self._meter_fastest))
                 if self._rgb_mode
-                else self._meter_fastest
+                else self._shutter_text(self._meter_fastest)
             )
             self._set_status(
                 tr(
@@ -1758,7 +1931,12 @@ class ScanlightSidebar(QWidget):
         if raw is None:
             self._apply_gating()
             self._set_status(
-                tr("Meter: {where} at {level}; {label} is not a step this body offers", where=where, level=level, label=label),
+                tr(
+                    "Meter: {where} at {level}; {label} is not a step this body offers",
+                    where=where,
+                    level=level,
+                    label=self._shutter_text(label),
+                ),
                 pinned=pinned,
             )
             return
@@ -1770,7 +1948,12 @@ class ScanlightSidebar(QWidget):
         index = self.lv_window.shutter_stepper.findData(raw)
         if index >= 0:
             self.lv_window.shutter_stepper.setCurrentIndex(index)
-        note = tr("; the preset scans at {label} until you pick it again", label=label) if self._adopt_metered_shutter(label, raw) else ""
+        note = (
+            tr("; the preset scans at {label} until you pick it again", label=self._shutter_text(label))
+            if self._adopt_metered_shutter(label, raw)
+            else ""
+        )
+        self._exposure_chosen = not reading.clipped  # a clipped probe steps down and meters again
         self._apply_gating()
         if reading.clipped:
             self._set_status(
@@ -1778,8 +1961,8 @@ class ScanlightSidebar(QWidget):
                     "Meter: {where} clipped on {clipped_fraction:.1%} of the picture at {shutter}; set {label} ({stops:+.1f} st), meter again{note}",
                     where=where,
                     clipped_fraction=reading.clipped_fraction,
-                    shutter=reading.shutter,
-                    label=label,
+                    shutter=self._shutter_text(reading.shutter),
+                    label=self._shutter_text(label),
                     stops=reading.stops,
                     note=note,
                 ),
@@ -1791,7 +1974,7 @@ class ScanlightSidebar(QWidget):
                     "Meter: {where} at {level} → {label} ({stops:+.1f} st){note}",
                     where=where,
                     level=level,
-                    label=label,
+                    label=self._shutter_text(label),
                     stops=reading.stops,
                     note=note,
                 ),
@@ -1879,7 +2062,7 @@ class ScanlightSidebar(QWidget):
             return clip  # the metered shutter is on its way; the stepper may still lag
         if self._exposure_key() != clip.exposure:
             return None
-        thumb = ranked_thumb(rgb.mean(axis=2))
+        thumb = ranked_thumb(gray_of(rgb))
         if clip.reference is None:
             # The first preview at the metered exposure must frame the RAW the probe read, or
             # the map would land on the wrong pixels: drop it and say why.
@@ -2004,6 +2187,15 @@ class ScanlightSidebar(QWidget):
             tr("Dock-timed RGB on: each channel is clocked by the Dock.") if on else tr("Dock-timed RGB off: the host spaces the channels.")
         )
 
+    def _on_film_transport_changed(self, _index: int) -> None:
+        self._settings = replace(self._settings, film_transport=self.film_choice.currentData())
+        self.strip_flat_btn.setVisible(self._settings.film_transport == "strip")
+        self._save_settings()
+
+    def _on_strip_flat_toggled(self, on: bool) -> None:
+        self._settings = replace(self._settings, strip_flat=on)
+        self._save_settings()
+
     @pyqtSlot(str)
     def _on_live_view_unsupported(self, reason: str) -> None:
         """No stream was started because the body advertises none (issue #621). Not an error:
@@ -2121,7 +2313,7 @@ class ScanlightSidebar(QWidget):
         if raw is not None:
             # Buffer the latest value and write once the user pauses, so rapid stepping does not
             # queue a slow verified write per intermediate step.
-            self._cam_pending[which] = (int(raw), combo.currentText())
+            self._cam_pending[which] = (int(raw), combo.current_label())
             self._cam_setting_debounce.start()
 
     def _flush_camera_settings(self) -> None:
@@ -2134,7 +2326,8 @@ class ScanlightSidebar(QWidget):
         """Poll the stream's settings JSON → refresh the ISO/Shutter/aperture steppers in both the
         live-view and the calibration pop-up (the calibration one carries no shutter — the
         calibration solves that; it does carry ISO + aperture, which the base is metered at)."""
-        data = self._settings_json()
+        # A file this process wrote for an earlier camera must not fill the steppers after an unplug.
+        data = self._settings_json() if self._camera_verified else {}
         if not data:
             return
         magnifier = data.get("magnifier")
@@ -2219,7 +2412,7 @@ class ScanlightSidebar(QWidget):
 
     def _select_ir_shutter(self) -> bool:
         """Point the IR stepper at the saved IR shutter; False when none is saved or offered."""
-        idx = self.ir_shutter_stepper.findText(self._settings.shutter_ir) if self._settings.shutter_ir else -1
+        idx = self.ir_shutter_stepper.find_label(self._settings.shutter_ir) if self._settings.shutter_ir else -1
         if idx >= 0:
             self.ir_shutter_stepper.setCurrentIndex(idx)
         return idx >= 0
@@ -2251,7 +2444,7 @@ class ScanlightSidebar(QWidget):
         for slider, value in ((self.r_slider, 255), (self.g_slider, 255), (self.b_slider, 255), (self.w_slider, 0)):
             self._set_slider(slider, value)
         self._show_lone(self.shutter_stepper, "")
-        self._set_capture_mode(False)
+        self._set_capture_mode(False, self._settings.blend_capture)  # Blend or not stays the operator's pick
         self._settings = replace(self._settings, white_mode=False, shutter_r="", shutter_g="", shutter_b="", shutter_w="")
         self._apply_preset_exposure("", "")
         # The exposure is the operator's: the steppers fill from the body once, then drive it.
@@ -2287,7 +2480,7 @@ class ScanlightSidebar(QWidget):
         self._set_slider(self.w_slider, 0)
         shutter = shutters[0]  # one shared shutter (all three are equal)
         self._show_lone(self.shutter_stepper, shutter)
-        self._set_capture_mode(result.single_capture)
+        self._set_capture_mode(result.single_capture, self.calib_window.capture_btn.currentIndex() == BLEND_MODE)
         self._settings = replace(
             self._settings, white_mode=False, shutter_r=shutter, shutter_g=shutter, shutter_b=shutter, shutter_w=shutter
         )
@@ -2309,9 +2502,13 @@ class ScanlightSidebar(QWidget):
                 if result.sensor_matrix is not None:
                     SensorProfiles.save(name, list(result.sensor_matrix))
                     sensor_profile = name
-                    status = tr("Saved preset “{name}” and its sensor profile", name=name)
+                    self._reload_blend_sensor_profiles()  # the gate reads the new profile from this list
+                    status = tr("Saved preset “{name}” and its sensor crosstalk profile", name=name)
                 else:
-                    status = tr("Saved preset “{name}”, with no sensor profile: the probe exposures were too dim to measure one", name=name)
+                    status = tr(
+                        "Saved preset “{name}”, with no sensor crosstalk profile: the probe exposures were too dim to measure one",
+                        name=name,
+                    )
             self._save_current_as_preset(name, sensor_profile)
             self._lv_target = self.lv_image
             self.calib_window.hide()
@@ -2360,6 +2557,13 @@ class ScanlightSidebar(QWidget):
             self.controller.cancel_capture()
             return
         self._start_capture(retake=False)
+
+    def _on_light_scan_button(self) -> None:
+        """The Lento Dock's S button works as Scan: it starts a scan, or stops one."""
+        if self.scan_btn.isEnabled():
+            self._on_scan()
+        else:
+            logger.info("S button ignored: Scan is not ready (%s)", self.scan_btn.toolTip())
 
     def _on_retake(self) -> None:
         if not self._scanning:
@@ -2421,10 +2625,21 @@ class ScanlightSidebar(QWidget):
             return 0
         return hi
 
+    def _shutter_text(self, label: str) -> str:
+        """A shutter label for a message, as the steppers show it."""
+        return shutter_display(label, self._shutter_labels())
+
     def _shutter_labels(self) -> tuple[str, ...]:
         """Every shutter label the body publishes, the slow end included."""
         info = self._settings_json().get("shutter") or {}
         return tuple(str(o.get("label", "")) for o in info.get("options", []))
+
+    def _scan_uses_camera_exposure(self) -> bool:
+        """The scan shoots at the body's shutter: no preset or Meter reading supplies one."""
+        s = self._settings
+        if not self._rgb_mode:
+            return True
+        return not (s.shutter_w if s.white_mode else s.shutter_r)
 
     def _start_capture(self, retake: bool, rescan: Optional[tuple[int, int]] = None) -> None:
         """Shoot a frame. A `rescan` of (frame, place on the strip) shoots that frame again after winding the strip to it."""
@@ -2464,6 +2679,10 @@ class ScanlightSidebar(QWidget):
         # The preview pauses for the shot and resumes, with no teardown and no reconnect.
         self._update_settings_from_ui()
         self._save_settings()
+        if self._scan_uses_camera_exposure() and not self._exposure_chosen:
+            if not confirm_unmetered_scan(self, self.controller.session.repo):
+                return
+            self._exposure_chosen = True  # asked once per camera connection
 
         from negpy.desktop.workers.capture_worker import CaptureRequest
 
@@ -2484,7 +2703,8 @@ class ScanlightSidebar(QWidget):
         preset = (
             self._presets.get(self.preset_combo.currentData()) if single and self._preset_selected() and not self._manual_mode else None
         )
-        triplet = rgb and not s.white_mode and not single
+        blend = self._blend_active()
+        triplet = self._triplet_active()
         # Scan and Rescan shoot the whole triplet; Retake shoots the exposures checked in Live View.
         channels = self.lv_window.selected_rgb() if triplet and retake and not rescan else ("R", "G", "B")
         if triplet and retake and not channels and not (s.infrared and self._light_has_ir):
@@ -2496,10 +2716,11 @@ class ScanlightSidebar(QWidget):
             self._set_status(
                 tr(
                     "IR Shutter {shutter} is not a step this camera offers; the infrared frame shoots at the camera's shutter",
-                    shutter=shutter_ir,
+                    shutter=self._shutter_text(shutter_ir),
                 )
             )
             shutter_ir = ""
+        dock = rgb and self._light_moves_film
         req = CaptureRequest(
             roll_name=roll,
             frame_number=frame_number,
@@ -2527,7 +2748,9 @@ class ScanlightSidebar(QWidget):
             autoroll=self.autoroll_btn.isChecked(),
             expected_frames=s.expected_frames,
             single_capture=single,
-            sensor_profile=preset.sensor_profile if preset is not None else "",
+            blend_capture=blend,
+            bulb_release=s.bulb_release,
+            sensor_profile=self._blend_profile() if blend else (preset.sensor_profile if preset is not None else ""),
             channels=channels,
             shutter_ir=shutter_ir,
             infrared=s.infrared and rgb and self._light_has_ir,
@@ -2536,8 +2759,13 @@ class ScanlightSidebar(QWidget):
             clear_on_roll_end=s.clear_on_roll_end,
             end_light=(self._framing_light() or (0, 0, 0, 0)) if self.lv_btn.isChecked() or s.keep_light_on else (0, 0, 0, 0),
             wind_to=rescan[1] if rescan else 0,
+            advance_film=dock and s.film_transport == "next",
+            whole_strip=dock and s.film_transport == "strip" and not retake,
+            strip_flat=dock and s.film_transport == "strip" and s.strip_flat and not retake,
+            shutter_ladder=self._shutter_labels(),
         )
         self._capturing = tuple(channels) + (("IR",) if req.infrared else ()) if triplet else ()
+        self._strip_running = req.whole_strip
         self.set_scanning(True)
         if triplet and channels == ("R", "G", "B"):
             # Triplet progress arrives only after each channel, so the bar shows at 0% at once.
@@ -2669,17 +2897,21 @@ class ScanlightSidebar(QWidget):
     @pyqtSlot(list)
     def _on_finished(self, paths: list) -> None:
         shot = self._capturing
-        self.set_scanning(False)
         if paths and (number := re.search(r"_Frame(\d+)", os.path.basename(paths[0]))):
             folder = os.path.dirname(paths[0])
             self._last_shot[folder] = max(self._last_shot.get(folder, 0), int(number.group(1)))  # a Rescan shoots an earlier frame
+        frame = paths[0].split("_Frame")[-1][:3] if paths else ""
+        if self._strip_running and paths:  # the strip goes on: Scan stays Stop until the strip ends
+            self.lv_window.flash_captured(frame)
+            self._set_status(tr("Captured frame {frame}. Inverting in NegPy…", frame=frame))
+            return
+        self.set_scanning(False)
         if self._at_roll_end or not paths:
             self.lv_window.clear_progress()
             return
         if self._autoroll_pending and self.autoroll_btn.isChecked():
             self._autoroll_pending = False
             self._autoroll_timer.start(450)
-        frame = paths[0].split("_Frame")[-1][:3] if paths else ""
         self.lv_window.flash_captured(frame)
         whole = not shot or shot[:3] == ("R", "G", "B")
         self._set_status(
@@ -2703,8 +2935,28 @@ class ScanlightSidebar(QWidget):
             return
         self._set_status(note)
 
+    @pyqtSlot(int, bool)
+    def _on_strip_finished(self, scanned: int, at_end: bool) -> None:
+        self._strip_running = False
+        self.set_scanning(False)
+        self.lv_window.clear_progress()
+        self._set_status(
+            tr("Scanned the strip: {frames}. Insert the next strip.", frames=count_of(scanned, "frame"))
+            if at_end
+            else tr("The strip stopped after {frames}. Move the film, then click Scan.", frames=count_of(scanned, "frame"))
+        )
+        self._relight_after_capture()
+
+    def _on_clipped(self, path: str, share: float) -> None:
+        frame = path.split("_Frame")[-1][:3]
+        self._set_status(
+            tr("Frame {frame} clipped on {share:.0%} of the picture. Lower the exposure, then click Retake.", frame=frame, share=share),
+            pinned=True,
+        )
+
     @pyqtSlot()
     def _on_cancelled(self) -> None:
+        self._strip_running = False
         self._stop_dock_queue()
         self.set_scanning(False)
         self.lv_window.clear_progress()
@@ -2733,6 +2985,7 @@ class ScanlightSidebar(QWidget):
         was_scanning = self._scanning
         self._stop_dock_queue()
         self._dock_busy = False
+        self._strip_running = False
         self.set_scanning(False)
         self.lv_window.clear_progress()
         if self._calibrating_preset:
@@ -2809,6 +3062,8 @@ class ScanlightSidebar(QWidget):
             self._on_transport("rollarm on")
         self._light_has_white = status.get("light_has_white", True)  # RGB-only Scanlights (v1-v3) have no white LED
         self._light_has_ir = bool(status.get("light_has_ir", False))
+        self._light_moves_film = bool(status.get("light_moves_film", False))
+        self.dock_body.setVisible(self._rgb_mode and self._light_moves_film)
         self._camera_has_preview = bool(status.get("camera_preview", True))
         self._camera_has_config = bool(status.get("camera_config", True))
         # An RGB triplet must write shutter/ISO/aperture onto the body. A camera whose driver
@@ -2821,6 +3076,12 @@ class ScanlightSidebar(QWidget):
         # Calibrate as if it were absent, and let the dot say why instead of showing green.
         self._camera_verified = bool(status["usb_ok"]) and not claimed
         self._set_cam_status(bool(status["usb_ok"]), status["usb_model"], claimed_elsewhere=claimed)
+        if self._camera_verified != was_verified:
+            self._exposure_chosen = False
+            if self._manual_mode and not self._camera_verified:
+                self._reset_hand_set_exposure()
+                self._update_settings_from_ui()
+            self._refresh_preset_hint()  # a hand-set recipe's note names the exposure only with a camera
         if self._camera_verified and not was_verified:
             self._set_status("")  # just connected → drop any stale failure line
         elif was_verified and not self._camera_verified and self.lv_btn.isChecked():
@@ -2909,6 +3170,8 @@ class ScanlightSidebar(QWidget):
                 m.append(tr("connect the Scanlight"))
             if not (self._preset_selected() or self._manual_mode):
                 m.append(tr("select or create a preset"))
+            if self._blend_active() and not self._blend_profile():
+                m.append(tr("pick or make a sensor profile for Blend"))
         folder = self.output.folder()
         if not folder:
             m.append(tr("choose an output folder"))
@@ -2921,16 +3184,17 @@ class ScanlightSidebar(QWidget):
 
     def _apply_gating(self) -> None:
         """“Live View & Scan” needs camera+light+folder+preset. Under +, Calibrate needs camera+light,
-        Set by Hand the camera, a built-in nothing. When scanning is blocked, say why."""
+        Set by Hand and a built-in nothing more. When scanning is blocked, say why."""
         missing = self._missing_requirements()
         can_scan = not missing
         # Live view needs only the camera; it stays enabled while open so it can be toggled off.
         self.lv_btn.setEnabled((self._camera_verified and not self._calibrating_preset) or self.lv_btn.isChecked())
         self.scan_btn.setEnabled(can_scan or self._scanning)
         # Which exposures Retake shoots: R, G and B for a triplet preset, IR with infrared LEDs.
-        triplet = self._rgb_mode and not self._settings.white_mode and not self._settings.single_capture
+        triplet = self._triplet_active()
         can_retake = can_scan and (not triplet or bool(self.lv_window.selected_rgb()) or (self._settings.infrared and self._light_has_ir))
         self.retake_btn.setEnabled(can_retake and not self._scanning)
+        self.eject_btn.setEnabled(not self._scanning)
         self.retake_btn.setToolTip(
             tr("Retake: capture the last frame again, without advancing the frame number")
             if can_retake or not can_scan
@@ -2946,9 +3210,9 @@ class ScanlightSidebar(QWidget):
             and not self._scanning
             and not self._calibrating_preset
         )
-        # A hand-set recipe steps through the *camera's* own ISO/shutter/aperture choices, so it
-        # waits for a camera: the values differ per model.
-        can_manual = self._camera_verified and not self._scanning and not self._calibrating_preset
+        # The light levels need only the light, which the preset area already needs. The exposure
+        # waits for a camera (see _set_manual_mode).
+        can_manual = not self._scanning and not self._calibrating_preset
         can_align = (
             self._camera_verified
             and self._light_verified
@@ -2970,7 +3234,7 @@ class ScanlightSidebar(QWidget):
             self.restore_ref_btn,
             self.dock_admin_btn,
             self.insert_btn,
-            self.eject_btn,
+            self.dock_eject_btn,
             self.prev_btn,
             self.next_btn,
             self.goto_btn,
@@ -3037,19 +3301,27 @@ class ScanlightSidebar(QWidget):
         if not hasattr(self, "inter_exposure_delay_slider"):
             return  # first call lands during __init__, before the RGB section is built
         editable = self._manual_mode
-        exposure_editable = editable or self._free_exposure
-        self.capture_btn.setEnabled(editable)
+        exposure_editable = (editable or self._free_exposure) and self._camera_verified
+        # Trichrome and Blend shoot one calibration, so either preset switches between them.
+        trichrome_preset = (
+            self._preset_selected() and self._rgb_mode and not self._settings.white_mode and not self._settings.single_capture
+        )
+        self.capture_btn.setEnabled(editable or trichrome_preset)
+        self.capture_btn.set_item_enabled(SINGLE_MODE, editable)
         self.capture_mode_row.setVisible(not self._settings.white_mode)
-        self.inter_exposure_delay_slider.setEnabled(not self._settings.single_capture)
+        self.bulb_release_rail.setVisible(self._blend_active())
+        self.blend_sensor_row.setVisible(self._blend_active() and not self._preset_sensor_profile())
+        self.inter_exposure_delay_slider.setEnabled(not self._settings.single_capture and not self._blend_active())
         self._refresh_keep_ui()
         for slider in (self.r_slider, self.g_slider, self.b_slider):
             slider.setEnabled(editable)
         self.w_slider.setEnabled(False)  # the Scanlight can't light white with RGB → a manual RGB preset keeps W off
-        tip = (
-            tr("Set it for this preset, in the camera's own steps.")
-            if exposure_editable
-            else tr("Locked to the preset: pick Set by Hand under + to set it by hand.")
-        )
+        if exposure_editable:
+            tip = tr("Set it for this preset, in the camera's own steps.")
+        elif editable or self._free_exposure:
+            tip = tr("Connect the camera to set the exposure.")
+        else:
+            tip = tr("Locked to the preset: pick Set by Hand under + to set it by hand.")
         for stepper in (self.iso_stepper, self.shutter_stepper, self.aperture_stepper):
             stepper.setEnabled(exposure_editable)
             stepper.setToolTip(tip)
@@ -3177,6 +3449,7 @@ class ScanlightSidebar(QWidget):
         self._rgb_mode = on
         self.light_body.setVisible(on)
         self.keep_light_btn.setVisible(on)
+        self.dock_body.setVisible(on and self._light_moves_film)
         self._rgb_hint.setVisible(not on)
         self.cards_changed.emit()
         if not on:
@@ -3221,7 +3494,8 @@ class ScanlightSidebar(QWidget):
             inter_exposure_delay_ms=int(self.inter_exposure_delay_slider.value()),
             capture_delay_s=float(self.capture_delay_slider.value()),
             expected_frames=int(self.expected_frames_spin.value()),
-            single_capture=self.capture_btn.currentIndex() == 1,
+            single_capture=self.capture_btn.currentIndex() == SINGLE_MODE,
+            blend_capture=self.capture_btn.currentIndex() == BLEND_MODE,
             shutter_r=shutter,
             shutter_g=shutter,
             shutter_b=shutter,

@@ -47,7 +47,7 @@ def _band_frame(fill: list[tuple[float, float, float]]) -> tuple[np.ndarray, np.
 
 def test_the_largest_flat_group_is_the_base():
     """A flat sliver of bare light, brighter than the rebate, is the smaller group."""
-    from negpy.features.exposure.normalization import _base_blocks
+    from negpy_core import base_blocks as _base_blocks
 
     det, band = _band_frame([(0.84, 0.002, 0.30), (0.47, 0.004, 0.70)])
 
@@ -58,7 +58,7 @@ def test_the_largest_flat_group_is_the_base():
 
 
 def test_clipped_light_is_never_the_base():
-    from negpy.features.exposure.normalization import _base_blocks
+    from negpy_core import base_blocks as _base_blocks
 
     det, band = _band_frame([(0.995, 0.001, 0.70), (0.60, 0.004, 0.30)])  # holes at sensor white
 
@@ -69,7 +69,7 @@ def test_clipped_light_is_never_the_base():
 
 
 def test_a_band_with_no_flat_film_reads_nothing():
-    from negpy.features.exposure.normalization import _base_blocks
+    from negpy_core import base_blocks as _base_blocks
 
     det, band = _band_frame([(0.5, 0.2, 1.0)])  # texture everywhere, no flat block
 
@@ -169,14 +169,14 @@ def test_the_negative_row_carries_the_densities_on_hover():
 def test_a_picked_base_is_named_as_such_without_the_reader_caveat():
     rows = negative_statistics(1.26, 0.5, 0.0, 0.0, density_above_base=(0.22, 0.71, 1.42), base_source="picked")
 
-    assert "Above the film base set on the roll: Dmax 1.42" in rows[0].detail
+    assert "Above the film base set with the Film Base tool: Dmax 1.42" in rows[0].detail
     assert "Film Base tool pins it" not in rows[0].detail
 
 
 def test_a_scan_with_no_base_says_so():
     rows = negative_statistics(1.26, 0.5, 0.0, 0.0, density_above_base=None)
 
-    assert "Dmax, Dmed and Dmin need the roll's film base." in rows[0].detail
+    assert "Dmax, Dmed and Dmin need a film base." in rows[0].detail
 
 
 def test_the_hover_shows_the_detail_under_the_fixed_text(qapp):

@@ -18,6 +18,22 @@ class RenderIntent(StrEnum):
     FLAT = "flat"
 
 
+class BwFilter(StrEnum):
+    """A contrast filter on the camera lens, for a B&W print from a color negative (Wratten numbers)."""
+
+    NONE = "none"
+    YELLOW_8 = "yellow_8"
+    DEEP_YELLOW_15 = "deep_yellow_15"
+    ORANGE_21 = "orange_21"
+    RED_25 = "red_25"
+    YELLOW_GREEN_11 = "yellow_green_11"
+    GREEN_58 = "green_58"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "BwFilter":
+        return cls.NONE
+
+
 @dataclass(frozen=True)
 class ExposureConfig:
     """
@@ -46,13 +62,11 @@ class ExposureConfig:
     highlight_density: float = 0.0
     # A shadow lift fades to nothing at paper black, so the black point barely moves.
     hold_black: bool = False
-    # Unsharp mask gamma: positive sandwiches a blurred positive and reduces contrast,
-    # negative a blurred negative and increases it. [-0.5, 0.5]; 0 = no mask.
-    contrast_mask: float = 0.0
-    # The mask's spacer: the scale above which tones are masked. [2.0, 6.0] %.
-    mask_spacer: float = 4.0
+    # Tone mask: lifts large dark areas and holds back large bright ones, more the farther they sit
+    # from mid-gray (contrast_mask_coeffs). [0, 1]; 0 = off.
+    contrast_mask_strength: float = 0.0
     # A diffuser under the enlarger lens: the paper sees the light mixed with a blurred copy,
-    # so shadows bleed into highlights. [0, 1]; 0 = off; fixed spread (DIFFUSION_SPREAD).
+    # so shadows bleed into highlights. [0, 1]; 0 = off; fixed spread (DIFFUSION_PSF).
     diffusion: float = 0.0
     # Split grade: zone contrast in ISO-R points (negative = harder), global
     # value + per-layer trims like Grade.
@@ -65,9 +79,7 @@ class ExposureConfig:
     highlight_grade_trim_green: float = 0.0
     highlight_grade_trim_blue: float = 0.0
     toe: float = 0.0
-    toe_width: float = 2.5
     shoulder: float = 0.0
-    shoulder_width: float = 2.5
     # Per-layer knee trims on top of the global toe/shoulder (endpoint crossover).
     toe_trim_red: float = 0.0
     toe_trim_green: float = 0.0
@@ -75,13 +87,6 @@ class ExposureConfig:
     shoulder_trim_red: float = 0.0
     shoulder_trim_green: float = 0.0
     shoulder_trim_blue: float = 0.0
-    # Per-layer knee width trims (roll-off extent, sharpness crossover).
-    toe_width_trim_red: float = 0.0
-    toe_width_trim_green: float = 0.0
-    toe_width_trim_blue: float = 0.0
-    shoulder_width_trim_red: float = 0.0
-    shoulder_width_trim_green: float = 0.0
-    shoulder_width_trim_blue: float = 0.0
     paper_dmin: bool = False
     # On shows the paper's natural Dmax as a lifted black. Consumed inverted as
     # bpc (= not paper_black), so the default keeps black point compensation on.
@@ -94,7 +99,7 @@ class ExposureConfig:
     midtone_gamma_trim_blue: float = 0.0
     # Uniform paper pre-exposure as a fraction of the threshold exposure. [0, 1]; 0 = off.
     preflash: float = 0.0
-    cast_removal_strength: float = 1.0
+    cast_removal_strength: float = 0.5
     auto_exposure: bool = True
     auto_normalize_contrast: bool = True
     render_intent: str = RenderIntent.PRINT
@@ -109,6 +114,7 @@ class ExposureConfig:
     # logic.separation_damping_gain). Inert at dye_separation 1.0: it only
     # redistributes that slider's push.
     separation_damping: float = 0.0
+    bw_filter: BwFilter = BwFilter.NONE
 
     def __post_init__(self) -> None:
         """
@@ -120,6 +126,7 @@ class ExposureConfig:
         # Legacy: cast_removal was a bool toggle; MIGRATIONS renames the key, coerce its value.
         if isinstance(self.cast_removal_strength, bool):
             object.__setattr__(self, "cast_removal_strength", 1.0 if self.cast_removal_strength else 0.0)
+        object.__setattr__(self, "bw_filter", BwFilter(self.bw_filter))
 
 
 EXPOSURE_CONSTANTS: Dict[str, Any] = {
@@ -127,10 +134,13 @@ EXPOSURE_CONSTANTS: Dict[str, Any] = {
     "cmy_max_density": 0.2,
     # Scales the density slider's effect on the exposure pivot.
     "density_multiplier": 0.2,
-    # Density the reference tone (assumed_anchor) prints at.
+    # Density the reference tone (assumed_anchor) prints at. The paper S-curve, the zone
+    # weights and the regional CMY split centre on it.
+    "reference_print_density": 0.75,
+    # Auto Density: density the metered anchor prints at (Print Density Target).
     "anchor_target_density": 0.75,
     # Zone Density (ΔD) weights: mid-sparing sigmoids centred in the three-quarter/
-    # quarter tones (offsets from anchor_target_density), so midtones get neither
+    # quarter tones (offsets from reference_print_density), so midtones get neither
     # offset. Mirrored as literals in exposure.wgsl: change both together.
     "zone_density_sharpness": 4.0,
     "zone_density_shadow_offset": 0.75,
@@ -152,13 +162,9 @@ EXPOSURE_CONSTANTS: Dict[str, Any] = {
     "toe_shoulder_strength": 0.85,
     # Asymmetric H&D print curve: a straight midtone of slope k between a toe
     # (shadow roll-off to d_max) and a shoulder (highlight roll-off to d_min),
-    # each a smooth softplus bound. The sliders set roll-off *height*; the
-    # *_sharpness_base / width set sharpness.
-    # a_sh = toe_sharpness_base * width_ref / toe_width (shoulder is the same).
+    # each a smooth softplus bound of sharpness *_sharpness_base.
     "toe_sharpness_base": 6.0,
     "shoulder_sharpness_base": 3.0,
-    # Reference width that normalises both sharpness coefficients.
-    "toeshoulder_width_ref": 2.5,
     # Density moved per slider unit: d_max_eff = d_max - toe*this,
     # d_min_eff = d_min + shoulder*this. toe_height is larger because density is
     # log10, so a ΔD near d_max reads smaller in L* than the same ΔD near d_min.

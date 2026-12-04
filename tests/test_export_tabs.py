@@ -26,7 +26,7 @@ def test_each_card_sits_on_its_tab(qapp) -> None:
     assert _page(sidebar, "file").isAncestorOf(sidebar.form)
     assert _page(sidebar, "proof").isAncestorOf(sidebar._soft_proof_section)
     assert _page(sidebar, "presets").isAncestorOf(sidebar._presets_section)
-    assert _page(sidebar, "alongside").isAncestorOf(sidebar.contact_sheet_section)
+    assert _page(sidebar, "file").isAncestorOf(sidebar.contact_sheet_btn)
     assert _page(sidebar, "alongside").isAncestorOf(sidebar.alongside_section)
 
 
@@ -37,13 +37,10 @@ def test_the_export_button_is_pinned_outside_the_tabs(qapp) -> None:
     assert not sidebar.tabs.isAncestorOf(sidebar.export_main_btn)
 
 
-def test_the_proof_tab_is_marked_while_the_proof_is_on(qapp) -> None:
+def test_the_proof_tab_takes_no_edited_dot_while_the_proof_is_on(qapp) -> None:
+    """The tab dot means an edit; the frame info strip says the proof is on."""
     sidebar = _sidebar()
     sidebar.state.soft_proof_enabled = True
-    sidebar.sync_ui()
-    assert sidebar.tabs.button("proof").is_marked()
-
-    sidebar.state.soft_proof_enabled = False
     sidebar.sync_ui()
     assert not sidebar.tabs.button("proof").is_marked()
 

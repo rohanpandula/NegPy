@@ -1,17 +1,21 @@
+from negpy.kernel.system.i18n import tr
+import functools
 import os
 import io
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Sequence, Tuple
 
+import negpy_core
 import numpy as np
 import rawpy
 from PIL import Image, ImageCms
 
 from negpy.domain.models import ColorSpace
+from negpy.features.process.capture_color import is_source_profile
 from negpy.features.process.models import DemosaicMode
 from negpy.infrastructure.loaders.constants import SUPPORTED_RAW_EXTENSIONS
-from negpy.kernel.image.logic import apply_exif_orientation, ensure_rgb
+from negpy.kernel.image.logic import apply_exif_orientation, ensure_rgb, uint16_to_float32
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.kernel.system.logging import get_logger
 
@@ -251,6 +255,7 @@ _linear_u16_low = _linear_u16_levels < 0.018
 _linear_u16_levels[_linear_u16_low] *= 4.5
 _linear_u16_levels[~_linear_u16_low] = 1.099 * np.power(_linear_u16_levels[~_linear_u16_low], 1.0 / 2.222) - 0.099
 _LINEAR_U16_DISPLAY_LUT = np.clip(_linear_u16_levels * 255.0, 0, 255).astype(np.uint8)
+_LINEAR_U16_DISPLAY_ROWS = np.ascontiguousarray(_LINEAR_U16_DISPLAY_LUT[None, :])
 del _linear_u16_levels, _linear_u16_low
 
 
@@ -362,6 +367,26 @@ def dng_quick_preview(file_path: str) -> Optional[Image.Image]:
     return Image.fromarray(np.ascontiguousarray(arr))
 
 
+def _dng_display_lut(dtype: Any, linearization: Optional[np.ndarray], black: np.ndarray, white: np.ndarray, wb: np.ndarray) -> np.ndarray:
+    """The LinearRaw preview's display value of every code, per channel (3 x 65536 uint8):
+    linearization, black/white normalize, as-shot white balance, the BT.709 curve."""
+    codes = np.arange(int(np.iinfo(dtype).max) + 1, dtype=dtype)
+    source = np.repeat(codes[:, None, None], 3, axis=2)
+    if linearization is not None:
+        indices = np.clip(source, 0, linearization.size - 1).astype(np.int32)
+        data = linearization[indices]
+    else:
+        data = source.astype(np.float32)
+    data = np.clip((data - black) / np.maximum(white - black, 1e-6), 0.0, 1.0)
+    data = np.clip(data * wb, 0.0, 1.0)
+    low = data < 0.018
+    data[low] *= 4.5
+    data[~low] = 1.099 * np.power(data[~low], 1.0 / 2.222) - 0.099
+    table = np.zeros((3, 65536), dtype=np.uint8)
+    table[:, : codes.size] = np.clip(data * 255.0, 0, 255).astype(np.uint8)[:, 0, :].T
+    return table
+
+
 def dng_bounded_preview(
     file_path: str,
     max_edge: int,
@@ -416,7 +441,7 @@ def dng_bounded_preview(
             white = _dng_rgb_values(_dng_tag_floats(tag("WhiteLevel")), dtype_max)
             neutral = _dng_tag_floats(pages[0].tags.get("AsShotNeutral"))
             wb = np.ones((1, 1, 3), dtype=np.float32)
-            if neutral.size >= 3 and np.all(neutral[:3] > 0):
+            if neutral.size >= 3 and np.all(neutral[:3] > 0) and not is_scanned_dng(file_path):
                 wb[0, 0] = (neutral[1] / neutral[0], 1.0, neutral[1] / neutral[2])
             linearization_tag = tag("LinearizationTable")
             linearization = np.asarray(linearization_tag.value, dtype=np.float32) if linearization_tag is not None else None
@@ -424,6 +449,7 @@ def dng_bounded_preview(
             crop_size = _dng_tag_floats(tag("DefaultCropSize"))
             orientation_tag = tag("Orientation")
             orientation = int(orientation_tag.value) if orientation_tag is not None else 1
+            lut = _dng_display_lut(page.dtype, linearization, black, white, wb)
             for decoded, position, _shape in page.segments(maxworkers=1):
                 if should_cancel is not None and should_cancel():
                     raise InterruptedError("thumbnail cancelled")
@@ -437,27 +463,14 @@ def dng_bounded_preview(
                 valid_width = min(tile.shape[1], width - x)
                 if valid_height <= 0 or valid_width <= 0:
                     continue
-                source = tile[:valid_height, :valid_width, :3]
-                if linearization is not None:
-                    indices = np.clip(source, 0, linearization.size - 1).astype(np.int32)
-                    data = linearization[indices]
-                else:
-                    data = source.astype(np.float32)
-                data = np.clip((data - black) / np.maximum(white - black, 1e-6), 0.0, 1.0)
-                data = np.clip(data * wb, 0.0, 1.0)
-                low = data < 0.018
-                data[low] *= 4.5
-                data[~low] = 1.099 * np.power(data[~low], 1.0 / 2.222) - 0.099
-                tile_u8 = np.clip(data * 255.0, 0, 255).astype(np.uint8)
-
                 left = int(round(x * out_width / width))
                 top = int(round(y * out_height / height))
                 right = int(round((x + valid_width) * out_width / width))
                 bottom = int(round((y + valid_height) * out_height / height))
                 if right <= left or bottom <= top:
                     continue
-                small = Image.fromarray(tile_u8).resize((right - left, bottom - top), Image.Resampling.BOX)
-                output[top:bottom, left:right] = np.asarray(small)
+                source = np.ascontiguousarray(tile[:valid_height, :valid_width, :3], dtype=np.uint16)
+                negpy_core.box_into_u8(source, output[top:bottom, left:right], lut)
 
             image = Image.fromarray(output)
             if crop_origin.size >= 2 and crop_size.size >= 2:
@@ -521,20 +534,14 @@ def bounded_tiff_page_preview(
     output = np.zeros((out_height, out_width, 3), dtype=np.uint8)
 
     def place(source: np.ndarray, y: int, x: int) -> None:
-        if source.dtype == np.uint16:
-            source = linear_uint16_to_display_uint8(source)
-        if source.shape[2] == 1:
-            source = np.repeat(source, 3, axis=2)
-        elif source.shape[2] == 4:
-            source = source[:, :, :3]
         left = int(round(x * out_width / width))
         top = int(round(y * out_height / height))
         right = int(round((x + source.shape[1]) * out_width / width))
         bottom = int(round((y + source.shape[0]) * out_height / height))
         if right <= left or bottom <= top:
             return
-        small = Image.fromarray(np.ascontiguousarray(source)).resize((right - left, bottom - top), Image.Resampling.BOX)
-        output[top:bottom, left:right] = np.asarray(small)
+        lut = _LINEAR_U16_DISPLAY_ROWS if source.dtype == np.uint16 else None
+        negpy_core.box_into_u8(np.ascontiguousarray(source), output[top:bottom, left:right], lut)
 
     if banded:
         # An uncompressed page is one run of rows at its first offset, so it reads in
@@ -645,24 +652,62 @@ class NonStandardFileWrapper:
 
     def __init__(
         self,
-        data: np.ndarray,
+        data: Optional[np.ndarray] = None,
         full_output_hw: Optional[Tuple[int, int]] = None,
         wb_gains: Optional[Tuple[float, float, float]] = None,
+        *,
+        source_u16: Optional[np.ndarray] = None,
     ) -> None:
-        self.data = data
+        self._data = data
+        # A linear 16-bit source: float32 is made only on demand, and a linear 16-bit
+        # postprocess() hands it back as it is. uint16 -> float32 -> uint16 restores every code.
+        self._source_u16 = source_u16
         # If set, `sizes` reports this (h, w) for full image; else derived from `data` shape.
         self._full_output_hw: Optional[Tuple[int, int]] = full_output_hw
         # As-shot (R, G, B) white balance gains, applied by postprocess() when the caller asks
-        # for camera WB. None means the source has no WB to offer, as with NegPy's own scanner
-        # DNGs, which are always neutral. postprocess() then leaves the data untouched.
+        # for camera WB and read through camera_whitebalance like a camera's. None means the source
+        # has no WB to offer, as with NegPy's own scanner DNGs, which are always neutral.
         self.wb_gains: Optional[Tuple[float, float, float]] = wb_gains
+        # XYZ->camera, read by camera_xyz_matrix like a camera's: a Positive source's own primaries
+        # (source_cam_xyz), or the ColorMatrix of a LinearRaw camera DNG libraw cannot unpack.
+        self.rgb_xyz_matrix: Optional[Sequence] = None
+
+    @property
+    def camera_whitebalance(self) -> list:
+        """`wb_gains` in libraw's [R, G, B, G2] form, libraw's [0, 1, 0, 0] when there are none."""
+        if self.wb_gains is None:
+            return [0.0, 1.0, 0.0, 0.0]
+        r, g, b = self.wb_gains
+        return [r, g, b, 0.0]
+
+    def _decode_gains(self, kwargs: dict) -> Optional[Tuple[float, float, float]]:
+        """The gains a postprocess call asks for, as libraw resolves them: `user_wb` wins over
+        `use_camera_wb`. None when the decode stays neutral."""
+        user_wb = kwargs.get("user_wb")
+        if user_wb is not None:
+            r, g, b = (float(v) for v in user_wb[:3])
+            gains = (r / g, 1.0, b / g) if g > 0 else (1.0, 1.0, 1.0)
+        elif kwargs.get("use_camera_wb") and self.wb_gains is not None:
+            gains = self.wb_gains
+        else:
+            return None
+        return None if gains == (1.0, 1.0, 1.0) else gains
+
+    @property
+    def data(self) -> np.ndarray:
+        if self._data is None:
+            assert self._source_u16 is not None
+            self._data = uint16_to_float32(self._source_u16)
+        return self._data
 
     @property
     def sizes(self) -> Any:
         if self._full_output_hw is not None:
             h, w = self._full_output_hw
         else:
-            h, w = self.data.shape[0], self.data.shape[1]
+            source = self._data if self._data is not None else self._source_u16
+            assert source is not None
+            h, w = source.shape[0], source.shape[1]
         return SimpleNamespace(raw_height=int(h), raw_width=int(w))
 
     def __enter__(self) -> "NonStandardFileWrapper":
@@ -675,24 +720,22 @@ class NonStandardFileWrapper:
         bps = kwargs.get("output_bps", 8)
         half_size = kwargs.get("half_size", False)
         gamma = kwargs.get("gamma")
+        gains = self._decode_gains(kwargs)
+        linear16 = bps == 16 and gamma is not None and tuple(gamma) == (1, 1)
+        if self._source_u16 is not None and linear16 and gains is None:
+            return np.ascontiguousarray(self._source_u16[::2, ::2] if half_size else self._source_u16)
         data = self.data
         if half_size:
             data = data[::2, ::2]
+        if linear16:
+            # Float32 in [0, 1], LibRaw's u16 ceiling, so float sources keep their precision. Always a new array.
+            # A clamp keeps NaN, and NaN in the source poisons the bounds percentiles.
+            data = negpy_core.nan_to_num(np.ascontiguousarray(data), 0.0, 1.0, 0.0)
+            return negpy_core.scale_clip_unit(data, [gains[0], 1.0, gains[2]]) if gains is not None else negpy_core.clip01(data)
 
-        if kwargs.get("use_camera_wb") and self.wb_gains is not None:
-            r, g, b = self.wb_gains
-            data = data.astype(np.float32, copy=True)
-            data[..., 0] *= r
-            data[..., 2] *= b
-            data = np.clip(data, 0.0, 1.0)
-
-        if gamma is None or tuple(gamma) != (1, 1):
-            # LibRaw's default BT.709 display gamma, or linear thumbnails go near-black.
-            data = np.where(data < 0.018, data * 4.5, 1.099 * np.power(np.maximum(data, 0.0), 1.0 / 2.222) - 0.099)
-
-        if bps == 16:
-            return (data * 65535.0).astype(np.uint16)
-        return (data * 255.0).astype(np.uint8)
+        # LibRaw's default BT.709 display gamma, or linear thumbnails go near-black.
+        display_gamma = gamma is None or tuple(gamma) != (1, 1)
+        return negpy_core.display_decode(np.ascontiguousarray(data, dtype=np.float32), gains, display_gamma, 16 if bps == 16 else 8)
 
 
 _DEMOSAIC_ALGORITHMS: dict[str, Any] = {
@@ -756,7 +799,7 @@ def is_xtrans(raw: Any) -> bool:
         return False
 
 
-def camera_xyz_matrix(raw: Any) -> Optional[list]:
+def camera_xyz_matrix(raw: Any) -> Optional[Sequence]:
     """The decoder's XYZ->camera matrix as plain nested lists, or None if it carries none.
 
     Serialized out of the rawpy object deliberately: the metadata dict outlives the `with`
@@ -764,6 +807,8 @@ def camera_xyz_matrix(raw: Any) -> Optional[list]:
     memory once it closes.
     """
     try:
+        if is_source_profile(raw.rgb_xyz_matrix):
+            return raw.rgb_xyz_matrix
         m = np.asarray(raw.rgb_xyz_matrix, dtype=np.float64)
     except Exception:
         return None
@@ -775,15 +820,50 @@ def camera_xyz_matrix(raw: Any) -> Optional[list]:
     return [[float(v) for v in row] for row in m[:3]]
 
 
-def camera_wb_multipliers(raw: Any) -> Optional[list]:
-    """The as-shot white balance as [R, G, B] multipliers, or None if absent.
+_CAMERA_EXPOSURE_TAGS = ("ExposureTime", "FNumber")
 
-    Needed only when a buffer is decoded WITHOUT white balance (Linear RAW): the camera
-    matrix is row-normalized, so it assumes a neutral camera signal, and an unbalanced
-    one renders with a heavy cast. Folding these back in reconstructs the balanced
-    signal the matrix expects. Serialized out of the rawpy object for the same
-    lifetime reason as camera_xyz_matrix.
-    """
+
+@functools.lru_cache(maxsize=4096)
+def _scanned_dng(file_path: str, mtime_ns: int, size: int) -> bool:
+    import tifffile
+
+    try:
+        with tifffile.TiffFile(file_path) as tif:
+            page0 = tif.pages[0]
+            main = next((p for p in (page0, *(page0.pages or [])) if int(getattr(p, "subfiletype", 0)) == 0), None)
+            if main is None or int(main.photometric) != _DNG_LINEAR_RAW:
+                return False
+            for page in (page0, main):
+                # TIFF/EP lets a camera write the exposure tags in the IFD itself, beside the EXIF IFD.
+                exif = page.tags.get("ExifTag")
+                exif_tags = exif.value if exif is not None and isinstance(exif.value, dict) else {}
+                if any(t in exif_tags or page.tags.get(t) is not None for t in _CAMERA_EXPOSURE_TAGS):
+                    return False
+            return True
+    except Exception:
+        return False
+
+
+def is_scanned_dng(file_path: str) -> bool:
+    """A DNG whose main image is LinearRaw and whose EXIF holds no exposure: a film scanner's
+    file, or an editor's rebuild of one. A camera's DNG keeps ExposureTime or FNumber, and so does
+    a LinearRaw one from DxO or Lightroom Enhance, because its pixels still need the as-shot decode."""
+    if not file_path or os.path.splitext(file_path)[1].lower() != ".dng":
+        return False
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return False
+    return _scanned_dng(file_path, st.st_mtime_ns, st.st_size)
+
+
+def camera_wb_multipliers(raw: Any, file_path: str = "") -> Optional[list]:
+    """The as-shot white balance as [R, G, B] multipliers, or None if absent. A scanner DNG has
+    none: the scanner balances its gains to its lamp. A decode without white balance (Linear RAW)
+    folds these back in, because the row-normalized camera matrix assumes a neutral camera signal.
+    Serialized out of the rawpy object for the same lifetime reason as camera_xyz_matrix."""
+    if is_scanned_dng(file_path):
+        return None
     try:
         wb = [float(v) for v in raw.camera_whitebalance[:3]]
     except Exception:
@@ -791,6 +871,16 @@ def camera_wb_multipliers(raw: Any) -> Optional[list]:
     if len(wb) != 3 or not all(np.isfinite(wb)) or min(wb) <= 0.0:
         return None
     return wb
+
+
+def decodes_camera_wb(raw: Any, wanted: bool, file_path: str = "") -> bool:
+    """Whether a decode that *wanted* the as-shot white balance gets it. A file with none
+    (`camera_wb_multipliers`) decodes neutral, because libraw answers the request with its auto
+    white balance, a gray world per frame. A NonStandardFileWrapper applies only gains it holds, and a
+    scanner DNG never gets any, so a wrapper of one decodes neutral too."""
+    if is_scanned_dng(file_path):
+        return False
+    return wanted and (not isinstance(raw, rawpy.RawPy) or camera_wb_multipliers(raw, file_path) is not None)
 
 
 #: Nikon's High Efficiency (HE / HE*) raw on the Z 8 and Z 9 is intoPIX TicoRAW carrying a
@@ -827,7 +917,7 @@ def unsupported_raw_reason(file_path: str) -> Optional[str]:
                 with open(file_path, "rb") as f:
                     f.seek(int(offset))
                     if _TICORAW_MARKER in f.read(64):
-                        return (
+                        return tr(
                             "Nikon High Efficiency (HE) raw — NegPy cannot decode this format. "
                             "Re-shoot as Lossless Compressed, or convert to DNG."
                         )

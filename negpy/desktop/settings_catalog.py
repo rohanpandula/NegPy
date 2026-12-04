@@ -12,16 +12,28 @@ from __future__ import annotations
 
 from negpy.kernel.system.i18n import mark, tr
 
+import hashlib
 from dataclasses import fields as dataclass_fields, replace
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from negpy.domain.models import WorkspaceConfig
-from negpy.features.exposure.papers import PAPER_PROFILES
+from negpy.features.exposure.papers import PAPER_PROFILES, effective_paper_profile
 from negpy.features.geometry.models import with_auto_crop_field
 from negpy.features.metadata.capture import place_summary
 from negpy.features.metadata.models import GEAR_FIELDS, PROCESS_FIELDS, PUSH_PULL_LABELS, SCANNING_FIELDS
-from negpy.features.process.models import invalidate_local_bounds, with_film_fields
+from negpy.features.process.logic import VALID_HIGHLIGHT_LEVELS
+from negpy.features.process.path import is_mono
+from negpy.features.process.models import (
+    FADE_CARD_FIELDS,
+    FADE_METER_FIELDS,
+    SOURCE_ENCODING_LABELS,
+    SourceEncoding,
+    invalidate_local_bounds,
+    with_film_fields,
+)
+from negpy.services.assets.flatfield import FlatFieldProfiles
 from negpy.services.assets.presets import preset_fields
+from negpy.services.assets.rolls import DECODE_WHITE_FIELDS, card_fields
 
 
 class SettingRow:
@@ -79,9 +91,13 @@ def _row(label, section, *fields, channels="", fmt=None, sticky=False) -> Settin
     return SettingRow(label, section, tuple(fields), channels, fmt, sticky)
 
 
+def _fmt_source_encoding(values: tuple) -> str:
+    return tr(SOURCE_ENCODING_LABELS[SourceEncoding(values[0])])
+
+
 def _fmt_print_stock(values: tuple) -> str:
     profile = PAPER_PROFILES.get(values[0])
-    return profile.label if profile else str(values[0])
+    return tr(profile.label) if profile else str(values[0])
 
 
 def _fmt_process(values: tuple) -> str:
@@ -105,11 +121,46 @@ def _fmt_gear(values: tuple) -> str:
     return " · ".join(p for p in parts if p) or "—"
 
 
+def _fmt_flatfield(values: tuple) -> str:
+    apply, profile_id = values
+    if not apply:
+        return _fmt_scalar(False)
+    profile = FlatFieldProfiles.get(profile_id) if profile_id else None
+    return profile.name if profile else _fmt_scalar(True)
+
+
+def _fmt_white_balance(values: tuple) -> str:
+    return tr("Linear RAW") if values[0] else tr("Camera WB")
+
+
+# Highlight Recovery's choices: rawpy's HighlightMode collapsed to three, Reconstruct pinned
+# to libraw's own default level.
+HIGHLIGHT_LEVELS = (
+    (0, tr("Off")),
+    (2, tr("Blend")),
+    (5, tr("Reconstruct")),
+)
+
+
+def highlight_bucket(level: int) -> int:
+    """The HIGHLIGHT_LEVELS entry a stored level shows under. Any other valid level (3-9) is a
+    Reconstruct level. An invalid one is Off, as effective_highlight_reconstruction decodes it."""
+    if level not in VALID_HIGHLIGHT_LEVELS or level == 0:
+        return 0
+    return 1 if level == 2 else 2
+
+
+def _fmt_highlights(values: tuple) -> str:
+    return HIGHLIGHT_LEVELS[highlight_bucket(values[0])][1]
+
+
 # fmt: off
 CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
     (mark("Setup"), (
         _row(mark("Film Mode"), "process", "process_mode", sticky=True),
         _row(mark("Positive"), "process", "positive_source", sticky=True),
+        _row(mark("B&W Slide"), "process", "slide_bw", sticky=True),
+        _row(mark("Encoding"), "process", "source_encoding", sticky=True, fmt=_fmt_source_encoding),
     )),
     (mark("Metering"), (
         _row(mark("Analysis Buffer"), "process", "analysis_buffer", sticky=True),
@@ -127,12 +178,22 @@ CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
         _row(mark("Use Average Cast"), "process", "use_cast_average", "locked_neutral_axis", fmt=lambda v: _fmt_scalar(v[0])),
     )),
     (mark("Calibration"), (
-        # Strength, profile and the baked matrix copy atomically: strength alone would leave the
-        # target on a stale or None matrix.
-        _row(mark("Crosstalk"), "process", "crosstalk_strength", "crosstalk_profile", "crosstalk_matrix", fmt=lambda v: _fmt_scalar(v[0]), sticky=True),
-        _row(mark("Single-Shot Narrowband Calibration"), "process", "sensor_profile", "sensor_matrix", "sensor_unmix", fmt=lambda v: _fmt_scalar(v[0]), sticky=True),
+        # Strength, profile, the baked matrix and the process it was baked for copy atomically:
+        # strength alone would leave the target on a stale or None matrix.
+        _row(mark("Crosstalk"), "process", "crosstalk_strength", "crosstalk_profile", "crosstalk_matrix", "crosstalk_process", fmt=lambda v: _fmt_scalar(v[0]), sticky=True),
+        _row(mark("Sensor Crosstalk Profile"), "process", "sensor_profile", "sensor_matrix", "sensor_unmix", fmt=lambda v: _fmt_scalar(v[0]), sticky=True),
         # Absent from BOUNDS_INPUT_FIELDS: it acts after inversion, so it never feeds the meters.
         _row(mark("Hue Trim"), "process", "hue_trim", sticky=True),
+    )),
+    (mark("Fade Restoration"), (
+        # The crossover table and its tag travel with the strength, as on a Roll push.
+        _row(mark("Fade Restoration"), "process", *FADE_CARD_FIELDS, fmt=lambda v: _fmt_scalar(v[0])),
+    )),
+    (mark("Raw Decode"), (
+        _row(mark("White Balance"), "process", "linear_raw", fmt=_fmt_white_balance),
+        _row(mark("Demosaic Preview"), "process", "demosaic_preview"),
+        _row(mark("Demosaic Export"), "process", "demosaic_export"),
+        _row(mark("Highlight Recovery"), "process", "highlight_reconstruction", fmt=_fmt_highlights),
     )),
     (mark("Crop"), (
         _row(mark("Auto Crop"), "geometry", "crop_from_auto", sticky=True),
@@ -156,6 +217,7 @@ CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
     (mark("Optics"), (
         _row(mark("Distortion Correction"), "geometry", "distortion_k1", "lens_distortion_from_metadata", sticky=True),
         _row(mark("Embedded CA"), "geometry", "lens_ca_from_metadata", sticky=True),
+        _row(mark("Flat Field"), "flatfield", "apply", "profile_id", fmt=_fmt_flatfield),
     )),
     (mark("Tone"), (
         _row(mark("Print Density"), "exposure", "density"),
@@ -168,8 +230,7 @@ CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
         _row(mark("Highlights Grade"), "exposure", "highlight_grade"),
         _row(mark("Shadows Grade Trim"), "exposure", "shadow_grade_trim_red", "shadow_grade_trim_green", "shadow_grade_trim_blue", channels="RGB"),
         _row(mark("Highlights Grade Trim"), "exposure", "highlight_grade_trim_red", "highlight_grade_trim_green", "highlight_grade_trim_blue", channels="RGB"),
-        _row(mark("Contrast Mask"), "exposure", "contrast_mask"),
-        _row(mark("Mask Spacer"), "exposure", "mask_spacer"),
+        _row(mark("Contrast Mask"), "exposure", "contrast_mask_strength"),
         _row(mark("Diffusion"), "exposure", "diffusion"),
         _row(mark("Preflash"), "exposure", "preflash"),
         _row(mark("Auto Density"), "exposure", "auto_exposure", sticky=True),
@@ -182,13 +243,9 @@ CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
         _row(mark("Snap"), "exposure", "midtone_gamma"),
         _row(mark("Snap Trim"), "exposure", "midtone_gamma_trim_red", "midtone_gamma_trim_green", "midtone_gamma_trim_blue", channels="RGB"),
         _row(mark("Toe"), "exposure", "toe"),
-        _row(mark("Toe Width"), "exposure", "toe_width"),
         _row(mark("Toe Trim"), "exposure", "toe_trim_red", "toe_trim_green", "toe_trim_blue", channels="RGB"),
-        _row(mark("Toe Width Trim"), "exposure", "toe_width_trim_red", "toe_width_trim_green", "toe_width_trim_blue", channels="RGB"),
         _row(mark("Shoulder"), "exposure", "shoulder"),
-        _row(mark("Shoulder Width"), "exposure", "shoulder_width"),
         _row(mark("Shoulder Trim"), "exposure", "shoulder_trim_red", "shoulder_trim_green", "shoulder_trim_blue", channels="RGB"),
-        _row(mark("Shoulder Width Trim"), "exposure", "shoulder_width_trim_red", "shoulder_width_trim_green", "shoulder_width_trim_blue", channels="RGB"),
         _row(mark("Dye Separation"), "exposure", "dye_separation"),
         _row(mark("Dye Separation Trim"), "exposure", "dye_separation_trim_red", "dye_separation_trim_green", "dye_separation_trim_blue", channels="RGB"),
         _row(mark("Separation Damping"), "exposure", "separation_damping"),
@@ -200,6 +257,7 @@ CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
         _row(mark("Shadows CMY"), "exposure", "shadow_cyan", "shadow_magenta", "shadow_yellow", channels="CMY"),
         _row(mark("Highlights CMY"), "exposure", "highlight_cyan", "highlight_magenta", "highlight_yellow", channels="CMY"),
         _row(mark("Cast Removal"), "exposure", "cast_removal_strength", sticky=True),
+        _row(mark("Filter"), "exposure", "bw_filter"),
     )),
     (mark("Lab"), (
         _row(mark("Chroma"), "lab", "saturation", sticky=True),
@@ -209,6 +267,7 @@ CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
         _row(mark("Sharpen Method"), "lab", "sharpen_method", sticky=True),
         _row(mark("Sharpen Radius"), "lab", "sharpen_radius", sticky=True),
         _row(mark("Sharpen Masking"), "lab", "sharpen_masking", sticky=True),
+        _row(mark("Auto Masking"), "lab", "sharpen_auto_masking", sticky=True),
         _row(mark("Chroma Denoise"), "lab", "chroma_denoise", sticky=True),
         _row(mark("Glow"), "lab", "glow_amount", sticky=True),
         _row(mark("Halation"), "lab", "halation_strength", sticky=True),
@@ -306,7 +365,6 @@ CATALOG: list[tuple[str, tuple[SettingRow, ...]]] = [
         _row(mark("Print Size"), "export", "export_print_size", sticky=True),
         _row(mark("DPI"), "export", "export_dpi", sticky=True),
         _row(mark("Long Edge"), "export", "export_target_long_edge_px", sticky=True),
-        _row(mark("Output Sharpening"), "export", "output_sharpen", sticky=True),
         _row(mark("Export Profile"), "export", "export_color_space", sticky=True),
         _row(mark("Filename Pattern"), "export", "filename_pattern", sticky=True),
         _row(mark("Overwrite Existing Files"), "export", "overwrite", sticky=True),
@@ -334,9 +392,15 @@ BOUNDS_INPUT_FIELDS = frozenset(
         "crosstalk_strength",
         "crosstalk_profile",
         "crosstalk_matrix",
+        *FADE_METER_FIELDS,
         "sensor_profile",
         "sensor_matrix",
         "sensor_unmix",
+        # Each changes the decoded preview the meters read.
+        "linear_raw",
+        "source_encoding",
+        "highlight_reconstruction",
+        "demosaic_preview",
         "crop_from_auto",
         "autocrop_offset",
         "autocrop_rebate_trim",
@@ -345,6 +409,40 @@ BOUNDS_INPUT_FIELDS = frozenset(
         "crop_detect_key",
     }
 )
+
+
+# The Roll-tab card names a frame's locks are listed by.
+ROLL_CARD_LABELS = {
+    "film": tr("Setup"),
+    "sensor": tr("Calibration"),
+    "fade": tr("Fade Restoration"),
+    "demosaic": tr("Raw Decode"),
+    "baseline": tr("Roll Analysis"),
+    "process": tr("Metering"),
+    "lens": tr("Optics"),
+    "flatfield": tr("Optics"),
+    "metadata_gear": tr("Analog Gear"),
+    "metadata_capture": tr("Capture"),
+    "metadata_process": tr("Process"),
+    "metadata_scanning": tr("Scanning"),
+    "metadata_exposure": tr("Exposure"),
+}
+
+
+# Fields a frame's own measurement reads: the average flags pick a measurement, they feed none.
+_METER_INPUTS = tuple(sorted(BOUNDS_INPUT_FIELDS - {"use_luma_average", "use_color_average"} | {"analysis_rect"}))
+
+
+def meter_inputs_key(config: WorkspaceConfig) -> str:
+    """A fingerprint of what metering a frame reads. A roll average records one per frame, so
+    a change to a crop or a Metering setting shows which frames it must measure again."""
+    values = [
+        (name, getattr(getattr(config, section), name))
+        for name in _METER_INPUTS
+        for section in ("process", "geometry")
+        if hasattr(getattr(config, section), name)
+    ]
+    return hashlib.sha1(repr(values).encode()).hexdigest()[:16]
 
 
 def all_rows() -> list[SettingRow]:
@@ -375,7 +473,7 @@ def rows_for_section(section: str) -> list[SettingRow]:
 
 _LISTED = frozenset((r.section, f) for r in all_rows() for f in r.fields)
 # Written by a render, not by the user, so never a change of its own.
-_MEASURED = frozenset({("process", "local_floors"), ("process", "local_ceils"), ("process", "meter_key")})
+_MEASURED = frozenset({("process", "local_floors"), ("process", "local_ceils"), ("process", "meter_key"), ("process", "source_color")})
 
 # The card a change lives on when no catalog row lists its field (a crop rectangle, a heal, a mask).
 _UNLISTED_CARD = {
@@ -390,13 +488,6 @@ _UNLISTED_CARD = {
     "retouch": mark("Retouch"),
     "metadata": mark("Metadata"),
     "export": mark("Export"),
-}
-_UNLISTED_FIELD_CARD = {
-    "linear_raw": mark("Raw Decode"),
-    "demosaic_preview": mark("Raw Decode"),
-    "demosaic_export": mark("Raw Decode"),
-    "highlight_reconstruction": mark("Raw Decode"),
-    "crosstalk_process": mark("Calibration"),
 }
 
 
@@ -416,7 +507,7 @@ def changed_settings(prev: WorkspaceConfig, config: WorkspaceConfig) -> list[tup
         for f in dataclass_fields(after):
             key = (section, f.name)
             if key not in _LISTED and key not in _MEASURED and getattr(before, f.name) != getattr(after, f.name):
-                changed.append((_UNLISTED_FIELD_CARD.get(f.name) or _UNLISTED_CARD.get(section, section), ""))
+                changed.append((_UNLISTED_CARD.get(section, section), ""))
     return changed
 
 
@@ -433,6 +524,7 @@ COLOR_FIELDS = (
     "highlight_magenta",
     "highlight_yellow",
     "cast_removal_strength",
+    "bw_filter",
 )
 
 GEOMETRY_FIELDS = (
@@ -476,8 +568,7 @@ TONE_FIELDS = (
     "highlight_grade_trim_blue",
     "auto_exposure",
     "auto_normalize_contrast",
-    "contrast_mask",
-    "mask_spacer",
+    "contrast_mask_strength",
     "diffusion",
     "preflash",
 )
@@ -491,21 +582,13 @@ PAPER_FIELDS = (
     "midtone_gamma_trim_green",
     "midtone_gamma_trim_blue",
     "toe",
-    "toe_width",
     "toe_trim_red",
     "toe_trim_green",
     "toe_trim_blue",
-    "toe_width_trim_red",
-    "toe_width_trim_green",
-    "toe_width_trim_blue",
     "shoulder",
-    "shoulder_width",
     "shoulder_trim_red",
     "shoulder_trim_green",
     "shoulder_trim_blue",
-    "shoulder_width_trim_red",
-    "shoulder_width_trim_green",
-    "shoulder_width_trim_blue",
     "dye_separation",
     "dye_separation_trim_red",
     "dye_separation_trim_green",
@@ -530,6 +613,11 @@ FRAME_CARD_FIELDS: dict[str, tuple | None] = {
 }
 
 
+def roll_card_rows(*card_keys: str) -> list[SettingRow]:
+    """The catalog rows of one or more Roll-tab cards (ROLL_DEFAULT_FIELDS keys)."""
+    return rows_for_fields(f for card in card_keys for f in card_fields(card))
+
+
 def frame_card_rows(card_key: str) -> list[SettingRow]:
     """A frame card's catalog rows: its own field tuple, or its whole config section."""
     fields = FRAME_CARD_FIELDS.get(card_key, ())
@@ -549,10 +637,23 @@ DEFAULT_STICKY_IDS: frozenset[str] = frozenset(r.id for r in all_rows() if r.sti
 GLOBAL_TIER_SECTIONS: frozenset[str] = frozenset({"export", "metadata"})
 
 
+# Color controls a B&W frame hides; the render has no color for them to act on.
+BW_UNUSED_LAB_FIELDS = frozenset({"saturation", "skin_protection", "chroma_denoise"})
+
+
+def unused_in_mode(section: str, field: str, cfg: WorkspaceConfig) -> bool:
+    """Whether the frame's Film Mode ignores *field*, so its stored value is no edit. A sticky
+    value from a color roll keeps its stored value on a B&W frame."""
+    mode = cfg.process.process_mode
+    if section == "exposure" and field == "paper_profile":
+        return effective_paper_profile(cfg.exposure.paper_profile, mode).kind == "default"
+    return section == "lab" and field in BW_UNUSED_LAB_FIELDS and is_mono(cfg.process)
+
+
 def _row_edited(row: SettingRow, cfg: WorkspaceConfig) -> bool:
     src = getattr(cfg, row.section)
     dfl = getattr(_DEFAULT, row.section)
-    return any(getattr(src, f) != getattr(dfl, f) for f in row.fields)
+    return any(getattr(src, f) != getattr(dfl, f) and not unused_in_mode(row.section, f, cfg) for f in row.fields)
 
 
 def catalog_sections(cfg: WorkspaceConfig) -> list[tuple[str, list[tuple[SettingRow, str, bool]]]]:
@@ -573,7 +674,7 @@ def catalog_sections(cfg: WorkspaceConfig) -> list[tuple[str, list[tuple[Setting
 def apply_selected_fields(source: WorkspaceConfig, target: WorkspaceConfig, rows: Iterable[SettingRow]) -> WorkspaceConfig:
     """Overlay only the chosen rows' fields from source onto target (one replace
     per section). Fields not listed — per-frame bounds, dust spots, heal strokes,
-    masks — stay the target's own."""
+    masks — stay the target's own, and so does a camera RAW's fade white."""
     rows = list(rows)
     by_section: dict[str, dict] = {}
     for row in rows:
@@ -581,6 +682,10 @@ def apply_selected_fields(source: WorkspaceConfig, target: WorkspaceConfig, rows
         changes = by_section.setdefault(row.section, {})
         for f in row.fields:
             changes[f] = getattr(src_section, f)
+    process = by_section.get("process", {})
+    if process.get("fade_white_space"):
+        # A camera RAW's white moves with each frame's exposure, as on a roll (rolls._without_decode_white).
+        by_section["process"] = {k: v for k, v in process.items() if k not in DECODE_WHITE_FIELDS}
     out = target
     # Film Mode and Positive carry their own defaults; a field chosen alongside still wins below.
     out = with_film_fields(out, by_section.get("process", {}))

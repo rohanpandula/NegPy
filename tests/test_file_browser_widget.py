@@ -53,6 +53,7 @@ def browser(session):
     controller = MagicMock()
     controller.session = session
     controller.thumbnail_refresh_running = False
+    controller.half_frame_mode_for_roll.return_value = False
     return FileBrowser(controller)
 
 
@@ -320,7 +321,7 @@ def test_apply_dialog_check_all_and_none(qapp):
     assert not any(box.isChecked() for box in dlg._all_boxes())
     assert not dlg.apply_btn.isEnabled()
     dlg._set_all_checked(True)
-    # unchanged rows stay hidden and unchecked until "Show unchanged settings"
+    # unchanged rows stay hidden and unchecked until "Show Defaults"
     assert {r.label for r in dlg.selected()} == {"Print Density", "Crop"}
     assert dlg.apply_btn.isEnabled()
 
@@ -845,7 +846,7 @@ def test_session_menu_mirrors_the_toolbar_tools(browser, session):
     labels = [a.text() for a in browser._build_session_menu().actions() if not a.isSeparator()]
     assert labels == ["Add Files…", "Add Folder…", "Unload All…"]
     session.state.active_roll_id = "r1"
-    assert browser._build_session_menu().actions()[-1].text() == "Close Roll…"
+    assert browser._build_session_menu().actions()[-1].text() == "Unload All…"
 
 
 def _close_item(browser):
@@ -861,8 +862,8 @@ def test_session_menu_close_enabled_with_files(browser):
     assert _close_item(browser).isEnabled()
 
 
-def test_session_menu_close_runs_close_roll(browser):
-    with patch("negpy.desktop.view.sidebar.files._close_roll") as close:
+def test_session_menu_close_runs_unload_all(browser):
+    with patch("negpy.desktop.view.sidebar.files._unload_all") as close:
         _close_item(browser).trigger()
     close.assert_called_once_with(browser, browser.controller)
 
@@ -891,28 +892,9 @@ def test_right_click_on_a_frame_still_opens_the_frame_menu(browser):
     session_menu.assert_not_called()
 
 
-def test_session_menu_clear_all_clears_every_frame(browser, session):
-    session.clear_files = MagicMock()
-    with patch("negpy.desktop.view.sidebar.files.confirm_unload", return_value=True):
-        browser._on_clear_all()
-    session.clear_files.assert_called_once()
-
-
-def test_new_roll_menu_action_clears_the_session_like_clear_all(browser, session):
-    """Distinct from Unload: this is the deliberate "start over" action, for building a
-    roll entirely by drag-drop, so it confirms and clears everything, not the selection."""
-    session.clear_files = MagicMock()
-    menu = browser.roll_menu_btn.menu()
-    action = next(a for a in menu.actions() if a.text() == "New Roll…")
-    with patch("negpy.desktop.view.sidebar.files.confirm_unload", return_value=True) as confirm:
-        action.trigger()
-    confirm.assert_called_once_with(browser, clear_all=True)
-    session.clear_files.assert_called_once()
-
-
 def test_reset_roll_menu_action_resets_every_visible_frame(browser, session):
     menu = browser.roll_menu_btn.menu()
-    action = next(a for a in menu.actions() if a.text() == "Reset Roll to Defaults…")
+    action = next(a for a in menu.actions() if a.text() == "Reset Frames to Defaults…")
     with patch("negpy.desktop.view.sidebar.files.confirm_reset_frames", return_value=True) as confirm:
         action.trigger()
     confirm.assert_called_once_with(browser, 4, roll=True)  # the session fixture's 4 uploaded_files
@@ -1023,11 +1005,26 @@ def test_stitch_of_triplets_reads_as_a_stitch():
 
 def test_composite_summary_counts_every_source_frame():
     assets = _composite_assets()
-    assert composite_summary(assets["stitch"]) == "Stitched composite of 2 frames"
+    assert composite_summary(assets["stitch"]) == "Stitched composite of 2 frames\n  a.cr2\n  b.cr2"
     assert composite_summary(assets["hdr"]) == "HDR merge of 3 exposures"
     assert composite_summary(assets["rgb"]) == "Trichrome triplet"
     assert composite_summary(assets["half"]) == "Half-frame split (2 of 2)"
     assert composite_summary(assets["plain"]) == ""
+
+
+def test_stitch_of_triplets_lists_each_part_by_its_red_file():
+    asset = {**_composite_assets()["stitch"], "stitch_triplets": (("/tmp/ag.cr2", "/tmp/ab.cr2"), ("/tmp/bg.cr2", "/tmp/bb.cr2"))}
+    assert composite_summary(asset) == "Stitched composite of 2 frames (Trichrome)\n  a.cr2\n  b.cr2"
+
+
+def test_a_long_stitch_folds_the_extra_parts():
+    from negpy.desktop.session import STITCH_TOOLTIP_PARTS
+
+    others = tuple(f"/tmp/p{i:02d}.cr2" for i in range(STITCH_TOOLTIP_PARTS + 2))
+    lines = composite_summary({**_composite_assets()["stitch"], "stitch_paths": others}).split("\n")
+    assert lines[0] == f"Stitched composite of {STITCH_TOOLTIP_PARTS + 3} frames"
+    assert len(lines) == STITCH_TOOLTIP_PARTS + 1
+    assert lines[-1] == "  +4 more"
 
 
 def test_tooltip_names_what_the_frame_is_built_from(session):
@@ -1152,9 +1149,14 @@ def _scene_menu(menu):
     return next(a.menu() for a in menu.actions() if a.text() == "Scene")
 
 
-def test_scene_menu_is_absent_without_a_roll(browser, session):
+def test_scene_menu_is_grayed_without_a_roll(browser, session):
     session.state.selected_indices = [0, 1]
-    assert "Scene" not in _action_labels(browser.build_frame_menu())
+    session.state.active_roll_id = None
+    menu = browser.build_frame_menu()
+    scene = next(a for a in menu.actions() if a.text() == "Scene")
+    assert not scene.isEnabled()
+    assert scene.toolTip() == "Open or save a roll to use scenes."
+    assert menu.toolTipsVisible()
 
 
 def test_scene_menu_offers_group_and_add_for_loose_frames(browser, session):
@@ -1179,6 +1181,41 @@ def test_scene_menu_for_members_of_one_scene(browser, session):
     assert _action_labels(menu) == ["Add to Night", "Remove from Scene", "Analyze Scene…", "Rename Scene…", "Delete Scene…"]
     next(a for a in menu.actions() if a.text() == "Analyze Scene…").trigger()
     browser.controller.request_scene_analysis.assert_called_once_with("s1")
+
+
+def _reviewing(session, marks):
+    """Found scenes waiting for review, with each listed frame's found mark set as the session stamps it."""
+    session.state.active_roll_id = "roll-1"
+    session.state.found_scenes = [{"roll": "roll-1", "name": "Scene 2", "hashes": []}, {"roll": "roll-1", "name": "Scene 3", "hashes": []}]
+    for i, k in marks.items():
+        session.state.uploaded_files[i]["found_scene"] = (2 + k, k, session.state.found_scenes[k]["name"])
+        session.state.found_scenes[k]["hashes"].append(session.state.uploaded_files[i]["hash"])
+
+
+def test_scene_menu_adds_to_a_found_scene_while_reviewing(browser, session):
+    from negpy.services.assets import rolls
+
+    _reviewing(session, {2: 0})
+    session.state.selected_indices = [0, 1]
+    with patch.object(rolls, "roll_scenes", return_value=[("s1", {"name": "Beach"})]):
+        menu = _scene_menu(browser.build_frame_menu())
+    assert _action_labels(menu) == ["Group as Scene…", "Add to Beach", "Add to Scene 2", "Add to Scene 3"]
+    next(a for a in menu.actions() if a.text() == "Add to Scene 3").trigger()
+    browser.controller.add_to_found_scene.assert_called_once_with(1)
+
+
+def test_remove_from_scene_takes_frames_out_of_their_found_scene(browser, session):
+    from negpy.services.assets import rolls
+
+    _reviewing(session, {0: 0})
+    session.state.selected_indices = [0]
+    session.state.selected_file_idx = 0
+    with patch.object(rolls, "roll_scenes", return_value=[]):
+        menu = _scene_menu(browser.build_frame_menu())
+    assert _action_labels(menu) == ["Add to Scene 3", "Remove from Scene"]
+    next(a for a in menu.actions() if a.text() == "Remove from Scene").trigger()
+    browser.controller.remove_from_found_scene.assert_called_once_with()
+    browser.controller.request_remove_from_scene.assert_not_called()
 
 
 def test_tooltip_names_the_scene(session):
@@ -1238,18 +1275,97 @@ def test_adding_a_folder_without_images_imports_its_roll_folders(browser, tmp_pa
     browser.controller.request_asset_discovery.assert_not_called()
 
 
-def test_film_strip_menu_offers_close_roll(browser, session):
+@pytest.mark.parametrize("loaded", [False, True])
+def test_a_folder_that_is_a_folder_roll_opens_as_that_roll_on_an_empty_film_strip(browser, session, tmp_path, loaded):
+    (tmp_path / "a1.tif").write_bytes(b"1")
+    if not loaded:
+        session.state.uploaded_files = []
+    with patch("negpy.desktop.view.sidebar.files.rolls.folder_roll_id_for_path", return_value="r1"):
+        browser.open_or_browse(str(tmp_path))
+    if loaded:
+        browser.controller.open_roll.assert_not_called()
+        browser.controller.request_asset_discovery.assert_called_once()
+    else:
+        browser.controller.open_roll.assert_called_once_with("r1")
+        browser.controller.request_asset_discovery.assert_not_called()
+
+
+def test_film_strip_menu_offers_unload_all_with_or_without_a_roll(browser, session):
     menu = browser.roll_menu_btn.menu()
-    session.state.active_roll_id = None
-    browser._sync_close_roll_action()
-    assert browser.close_roll_action.text().startswith("Unload All…")
-    session.state.active_roll_id = "r1"
-    browser._sync_close_roll_action()
-    assert browser.close_roll_action.text().startswith("Close Roll…")
-    assert browser.close_roll_action in menu.actions()
-    with patch("negpy.desktop.view.sidebar.files._close_roll") as close:
-        browser.close_roll_action.trigger()
+    for roll_id in (None, "r1"):
+        session.state.active_roll_id = roll_id
+        browser._sync_unload_all_action()
+        assert browser.unload_all_action.text().startswith("Unload All…")
+    assert browser.unload_all_action in menu.actions()
+    assert not any(a.text() in ("New Roll…", "Close Roll…") for a in menu.actions())
+    with patch("negpy.desktop.view.sidebar.files._unload_all") as close:
+        browser.unload_all_action.trigger()
     close.assert_called_once_with(browser, browser.controller)
+
+
+@pytest.mark.parametrize(
+    ("choice", "label", "folder_visible", "folder_enabled"),
+    [
+        (("ready", ""), "Save to Folder Roll", True, True),
+        (("blocked", "Save to Folder Roll: the frames come from more than one folder."), "Save as Virtual Roll…", True, False),
+        (("hidden", ""), "Save as Virtual Roll…", False, False),
+    ],
+)
+def test_the_save_button_and_menu_follow_what_the_film_strip_holds(browser, session, choice, label, folder_visible, folder_enabled):
+    session.state.active_roll_id = None
+    browser.controller.save_choice.return_value = choice
+    browser._save_choice_cache = ((), ("hidden", ""))
+    browser._update_tally()
+    assert browser.save_roll_btn.text().strip() == label
+    browser._sync_save_actions()
+    assert browser.save_folder_roll_action.isVisible() is folder_visible
+    assert browser.save_folder_roll_action.isEnabled() is folder_enabled
+    if choice[1]:
+        assert browser.save_folder_roll_action.toolTip() == choice[1]
+    with patch.object(browser, "save_to_folder_roll") as to_folder, patch.object(browser, "_on_save_roll_clicked") as virtual:
+        browser._on_save_roll_button()
+    assert (to_folder.called, virtual.called) == (choice[0] == "ready", choice[0] != "ready")
+
+
+def test_the_save_choice_is_read_again_after_a_library_change_and_on_click(browser, session):
+    session.state.active_roll_id = None
+    browser.controller.save_choice.return_value = ("ready", "")
+    browser._forget_save_choice()
+    browser._update_tally()
+    assert browser.save_roll_btn.text().strip() == "Save to Folder Roll"
+
+    # The folder became a roll in the Library: the button and a click both see it.
+    browser.controller.save_choice.return_value = ("blocked", "“A” is already a folder roll, so open it from the Library.")
+    browser.library_tree.rolls_changed.emit()
+    assert browser.save_roll_btn.text().strip() == "Save as Virtual Roll…"
+    browser._save_choice_cache = (browser._save_choice_cache[0], ("ready", ""))
+    with patch.object(browser, "save_to_folder_roll") as to_folder, patch.object(browser, "_on_save_roll_clicked") as virtual:
+        browser._on_save_roll_button()
+    assert virtual.called and not to_folder.called
+
+    session.state.uploaded_files = []
+    browser._sync_save_actions()
+    assert browser.save_roll_action.isEnabled(), "its shortcut works whenever frames load"
+
+
+def test_film_strip_menu_offers_restore_removed_frames_for_an_open_folder_roll(browser, session):
+    kinds = {"folder-roll": "folder", "virtual-roll": "virtual"}
+    for roll_id, removed, visible, enabled in (
+        ("folder-roll", 2, True, True),
+        ("folder-roll", 0, True, False),
+        ("virtual-roll", 0, False, False),
+    ):
+        session.state.active_roll_id = roll_id
+        browser.controller.removed_frame_count.return_value = removed
+        with patch("negpy.desktop.view.sidebar.files.rolls.roll_for_id", lambda repo, rid: {"kind": kinds[rid]}):
+            browser._sync_unload_all_action()
+        assert browser.restore_removed_action.isVisible() is visible
+        assert browser.restore_removed_action.isEnabled() is enabled
+    assert browser.restore_removed_action in browser.roll_menu_btn.menu().actions()
+    browser.restore_removed_action.setEnabled(True)
+    with patch("negpy.desktop.view.sidebar.files.restore_removed_frames") as restore:
+        browser.restore_removed_action.trigger()
+    restore.assert_called_once_with(browser, browser.controller)
 
 
 def test_context_menu_offers_merge_to_tiff_only_for_an_assembled_frame(browser, session):
@@ -1290,7 +1406,7 @@ def test_one_selected_frame_that_is_not_open_is_what_the_frame_menu_acts_on(brow
     assert "Export Selected Frames" in labels and "Export Current Frame" not in labels
     assert "Reset 1 Frame…" in labels and "Reset Settings" not in labels
     assert "Unload Selected…" in labels
-    assert "Edit RGB Triplet…" not in labels and "Stitch Selected Frames" not in labels
+    assert "Edit Trichrome…" not in labels and "Stitch Selected Frames" not in labels
 
     session.remove_current_file = MagicMock()
     session.remove_selected_files = MagicMock()
@@ -1298,3 +1414,34 @@ def test_one_selected_frame_that_is_not_open_is_what_the_frame_menu_acts_on(brow
         browser._on_remove_from_menu()
     session.remove_selected_files.assert_called_once()
     session.remove_current_file.assert_not_called()
+
+
+def test_context_menu_reanalyze_follows_the_selection(browser, session):
+    session.state.selected_indices = [0]
+    session.state.selected_file_idx = 0
+    assert "Measure Alone" in _action_labels(browser.build_frame_menu())
+
+    session.state.selected_indices = [0, 2]
+    assert "Measure 2 Frames Alone" in _action_labels(browser.build_frame_menu())
+
+
+def test_blend_and_single_captures_draw_their_own_glyphs(qapp):
+    assets = _composite_assets()
+    blend = {**assets["plain"], "capture": "blend"}
+    single = {**assets["plain"], "capture": "single"}
+    assert composite_kind(blend) == "" and composite_kind(single) == ""  # a capture mark is not a composite
+    corners = [_badge_corner(_render(a)) for a in (assets["plain"], assets["rgb"], blend, single)]
+    for i, a in enumerate(corners):
+        for b in corners[i + 1 :]:
+            assert a != b
+    assert composite_summary(blend) == "Blend capture"
+    assert composite_summary(single) == "Single Exposure capture"
+
+
+def test_recorded_captures_mark_their_frames(session):
+    session.repo.get_global_setting.side_effect = lambda key, default=None: (
+        {"IMG_0001.cr2": "blend", "IMG_0002.cr2": "single"} if key.startswith("capture_modes:") else default
+    )
+    session.state.uploaded_files[2]["capture"] = "blend"  # a stale mark: nothing records scan.tif
+    session.refresh_capture_marks()
+    assert [f.get("capture") for f in session.state.uploaded_files] == ["blend", "single", None, None]

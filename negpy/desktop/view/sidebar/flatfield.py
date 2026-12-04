@@ -52,8 +52,8 @@ class FlatFieldSidebar(BaseSidebar):
         self.check_btn.setFixedWidth(ICON_BUTTON_WIDTH)
         row.addWidget(self.check_btn)
 
-        self.add_btn = self._icon_action("fa5s.plus", tr("Pick a reference image and save it as a named profile"))
-        self.delete_btn = self._icon_action("fa5s.trash", tr("Remove the selected profile"))
+        self.add_btn = self._labeled_action("fa5s.plus", tr("Add"), tr("Pick a reference image and save it as a named profile"))
+        self.delete_btn = self._labeled_action("fa5s.trash", tr("Remove"), tr("Remove the selected profile"))
         # add_btn and delete_btn go on the card's FLAT FIELD CORRECTION header (ControlsPanel).
         self.layout.addLayout(row)
 
@@ -126,12 +126,14 @@ class FlatFieldSidebar(BaseSidebar):
         self.block_signals(True)
         try:
             self._refresh_profiles()
-            idx = self.profile_combo.findData(conf.profile_id)
-            self.profile_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            # A profile this machine does not have reads as none; nothing renders from it.
+            idx = self.profile_combo.findData(conf.profile_id) if conf.profile_id else -1
+            self.profile_combo.setCurrentIndex(max(idx, 0))
 
-            self.enable_btn.setChecked(conf.apply)
-            self.enable_btn.setEnabled(bool(conf.profile_id))
-            self.hint.setVisible(not conf.profile_id)
+            self.enable_btn.setChecked(conf.apply and idx > 0)
+            self.enable_btn.setEnabled(idx > 0)
+            self.delete_btn.setEnabled(idx > 0)
+            self.hint.setVisible(idx <= 0)
         finally:
             self.block_signals(False)
 

@@ -40,6 +40,18 @@ def chinese() -> Iterator[None]:
         ("ko", ["en-US"], "ko"),
         ("KO_KR", ["en-US"], "ko"),
         ("system", ["ko-KR"], "ko"),
+        ("de", ["en-US"], "de"),
+        ("DE_AT", ["en-US"], "de"),
+        ("system", ["de-DE"], "de"),
+        ("vi", ["en-US"], "vi"),
+        ("VI_VN", ["en-US"], "vi"),
+        ("system", ["vi-VN"], "vi"),
+        ("nb", ["en-US"], "nb"),
+        ("system", ["nb-NO"], "nb"),
+        ("system", ["no"], "nb"),
+        ("system", ["nn-NO"], "nb"),
+        ("it", ["en-US"], "it"),
+        ("system", ["it-IT"], "it"),
         ("system", [], "en"),
         ("invalid", ["zh-CN"], "en"),
     ],
@@ -126,6 +138,8 @@ def test_localized_guides_record_their_current_english_source(locale: str) -> No
     from negpy.desktop.view.widgets.section_help_dialog import _localized_guides
 
     path = CATALOGS[locale].with_name(f"USER_GUIDE.{locale}.md")
+    if not path.exists():
+        pytest.skip(f"{path.name} is not translated yet; its panels fall back to English")
     recorded = dict(re.findall(r"^<!--\s*panel:([a-z_]+)\s+src:([0-9a-f]{8})\s*-->$", path.read_text(encoding="utf-8"), re.M))
     stale = [
         f"<!-- panel:{key} src:{_guide_source(english)} -->"
@@ -158,6 +172,18 @@ def test_japanese_and_korean_templates_keep_user_text_and_count_forms(locale: st
         assert result != f"Export failed for {name}: {{raw error}}"
         assert count_of(1, "frame") == f"1 {noun}"
         assert count_of(2, "frame") == f"2 {noun}"
+    finally:
+        i18n.configure(previous)
+
+
+def test_german_count_forms_use_the_catalog_singular_and_plural() -> None:
+    previous = i18n.language()
+    try:
+        i18n.configure("de")
+        assert count_of(1, "frame") == "1 Bild"
+        assert count_of(2, "frame") == "2 Bilder"
+        assert count_of(2, "strip") == "2 Streifen"
+        assert count_of(0, "file") == "0 Dateien"
     finally:
         i18n.configure(previous)
 
@@ -207,7 +233,9 @@ def test_language_preference_is_saved_and_waits_for_restart(locale: str) -> None
     assert reopened.language_combo.currentData() == locale
 
 
-@pytest.mark.parametrize("locale,word", [("zh_CN", "密度"), ("ja", "濃度"), ("ko", "농도")])
+@pytest.mark.parametrize(
+    "locale,word", [("zh_CN", "密度"), ("ja", "濃度"), ("ko", "농도"), ("de", "Dichte"), ("nb", "tetthet"), ("it", "Densità")]
+)
 def test_localized_guides_cover_every_panel_and_fall_back(locale: str, word: str) -> None:
     from negpy.desktop.view.widgets.section_help_dialog import _localized_guides, _read_guides, guide_markdown
 

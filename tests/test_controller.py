@@ -2,7 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch, call
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -14,9 +14,8 @@ from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
-from negpy.desktop.controller import AppController
+from negpy.desktop.controller import AppController, BackgroundBaseline
 from negpy.desktop.session import DesktopSessionManager, AppState, ToolMode
-from negpy.desktop.settings_catalog import rows_for_fields
 from negpy.desktop.workers.export import ExportTask, resolve_export_target_path
 from negpy.services.rendering.image_processor import ArmedCrop, MeterBox
 from negpy.features.geometry.logic import autocrop_detection_key
@@ -192,7 +191,15 @@ class TestAppController(unittest.TestCase):
         self.assertFalse(save_args.args[1].exposure.auto_exposure)
         self.assertFalse(save_args.args[1].exposure.auto_normalize_contrast)
 
-    def test_bake_for_export_persists_without_touching_live_config(self):
+    def _config_with_autos(self, *, density_on, grade_on, transfer=False):
+        cfg = replace(
+            self.controller.state.config,
+            exposure=replace(self.controller.state.config.exposure, auto_exposure=density_on, auto_normalize_contrast=grade_on),
+        )
+        return _slide_config(cfg) if transfer else cfg
+
+    def test_bake_for_export_reflects_current_frame_and_persists_others(self):
+        # the open frame truth is the live config, so the bake writes it there, not DB-only
         meters = self._bake_meters()
         files = [
             {"hash": "a", "path": "/tmp/a.jpg"},
@@ -200,16 +207,114 @@ class TestAppController(unittest.TestCase):
         ]
         self.controller.state.current_file_hash = "a"
         self.controller.state.auto_meters = {"a": meters, "b": meters}
-        live = self.controller.state.config
+        # update_config sets the live config and writes the current frame DB row (persist=True)
+        self.controller.session.update_config.side_effect = lambda cfg, **_kw: setattr(self.controller.state, "config", cfg)
         with patch("negpy.desktop.controller.load_or_promote", return_value=self.controller.state.config):
             self.controller._bake_auto_density_grade_for_export(files)
-        # both frames persisted, both frozen
-        self.assertEqual(self.controller.session.repo.save_file_settings.call_count, 2)
-        for call in self.controller.session.repo.save_file_settings.call_args_list:
-            self.assertFalse(call.args[1].exposure.auto_exposure)
-            self.assertFalse(call.args[1].exposure.auto_normalize_contrast)
-        # the live config the export renders with is untouched
-        self.assertIs(self.controller.state.config, live)
+        # the current frame is reflected into the live config and its DB row
+        self.controller.session.update_config.assert_called_once()
+        baked_a = self.controller.session.update_config.call_args.args[0]
+        self.assertFalse(baked_a.exposure.auto_exposure)
+        self.assertFalse(baked_a.exposure.auto_normalize_contrast)
+        # the live config a frame move would save now holds the frozen values
+        live = self.controller.state.config
+        self.assertFalse(live.exposure.auto_exposure)
+        self.assertFalse(live.exposure.auto_normalize_contrast)
+        # the other frame is written to the DB only and leaves the live config untouched
+        self.controller.session.repo.save_file_settings.assert_called_once()
+        save_args = self.controller.session.repo.save_file_settings.call_args
+        self.assertEqual(save_args.args[0], "b")
+        self.assertFalse(save_args.args[1].exposure.auto_exposure)
+        self.assertFalse(save_args.args[1].exposure.auto_normalize_contrast)
+
+    def test_baked_exposure_config_print_density_only(self):
+        from negpy.desktop.auto_sliders import shown_values
+
+        meters = self._bake_meters()
+        cfg = self._config_with_autos(density_on=True, grade_on=False)
+        shown = shown_values(cfg, meters)
+        baked = self.controller._baked_exposure_config(cfg, meters)
+        self.assertEqual(baked.exposure.density, shown["density"])
+        self.assertFalse(baked.exposure.auto_exposure)
+        self.assertFalse(baked.exposure.auto_normalize_contrast)
+        self.assertEqual(baked.exposure.grade, cfg.exposure.grade)
+        self.assertEqual(baked.exposure.highlight_density, cfg.exposure.highlight_density)
+        self.assertEqual(baked.exposure.shadow_density, cfg.exposure.shadow_density)
+
+    def test_baked_exposure_config_print_grade_only(self):
+        from negpy.desktop.auto_sliders import shown_values
+
+        meters = self._bake_meters()
+        cfg = self._config_with_autos(density_on=False, grade_on=True)
+        shown = shown_values(cfg, meters)
+        baked = self.controller._baked_exposure_config(cfg, meters)
+        self.assertEqual(baked.exposure.grade, shown["grade"])
+        self.assertEqual(baked.exposure.highlight_density, shown["highlight_density"])
+        self.assertEqual(baked.exposure.shadow_density, shown["shadow_density"])
+        self.assertFalse(baked.exposure.auto_normalize_contrast)
+        self.assertFalse(baked.exposure.auto_exposure)
+        self.assertEqual(baked.exposure.density, cfg.exposure.density)
+
+    def test_baked_exposure_config_transfer_both_autos_on(self):
+        from negpy.desktop.auto_sliders import shown_values
+
+        meters = self._bake_meters()
+        cfg = self._config_with_autos(density_on=True, grade_on=True, transfer=True)
+        shown = shown_values(cfg, meters)
+        baked = self.controller._baked_exposure_config(cfg, meters)
+        self.assertEqual(baked.exposure.density, shown["density"])
+        self.assertEqual(baked.exposure.grade, shown["grade"])
+        self.assertEqual(baked.exposure.highlight_density, shown["highlight_density"])
+        self.assertEqual(baked.exposure.shadow_density, shown["shadow_density"])
+        self.assertFalse(baked.exposure.auto_exposure)
+        self.assertFalse(baked.exposure.auto_normalize_contrast)
+
+    def test_baked_exposure_config_transfer_density_only(self):
+        from negpy.desktop.auto_sliders import shown_values
+
+        meters = self._bake_meters()
+        cfg = self._config_with_autos(density_on=True, grade_on=False, transfer=True)
+        shown = shown_values(cfg, meters)
+        baked = self.controller._baked_exposure_config(cfg, meters)
+        self.assertEqual(baked.exposure.density, shown["density"])
+        self.assertFalse(baked.exposure.auto_exposure)
+        self.assertFalse(baked.exposure.auto_normalize_contrast)
+        self.assertEqual(baked.exposure.grade, cfg.exposure.grade)
+        self.assertEqual(baked.exposure.highlight_density, cfg.exposure.highlight_density)
+        self.assertEqual(baked.exposure.shadow_density, cfg.exposure.shadow_density)
+
+    def test_baked_exposure_config_transfer_grade_only(self):
+        from negpy.desktop.auto_sliders import shown_values
+
+        meters = self._bake_meters()
+        cfg = self._config_with_autos(density_on=False, grade_on=True, transfer=True)
+        shown = shown_values(cfg, meters)
+        baked = self.controller._baked_exposure_config(cfg, meters)
+        self.assertEqual(baked.exposure.grade, shown["grade"])
+        self.assertEqual(baked.exposure.highlight_density, shown["highlight_density"])
+        self.assertEqual(baked.exposure.shadow_density, shown["shadow_density"])
+        self.assertFalse(baked.exposure.auto_normalize_contrast)
+        self.assertFalse(baked.exposure.auto_exposure)
+        self.assertEqual(baked.exposure.density, cfg.exposure.density)
+
+    def test_baked_exposure_config_guard_missing_main_value_keeps_flag(self):
+        # when an auto main value is absent from shown, its flag stays on
+        cfg = self._config_with_autos(density_on=True, grade_on=True)
+        with patch("negpy.desktop.controller.shown_values", return_value={"density": 0.5}):
+            baked = self.controller._baked_exposure_config(cfg, self._bake_meters())
+        self.assertIsNotNone(baked)
+        self.assertEqual(baked.exposure.density, 0.5)
+        self.assertFalse(baked.exposure.auto_exposure)
+        # grade is absent from shown, so Auto Grade stays on with its original values
+        self.assertTrue(baked.exposure.auto_normalize_contrast)
+        self.assertEqual(baked.exposure.grade, cfg.exposure.grade)
+        self.assertEqual(baked.exposure.highlight_density, cfg.exposure.highlight_density)
+        self.assertEqual(baked.exposure.shadow_density, cfg.exposure.shadow_density)
+
+    def test_baked_exposure_config_none_when_no_main_value_in_shown(self):
+        cfg = self._config_with_autos(density_on=True, grade_on=True)
+        with patch("negpy.desktop.controller.shown_values", return_value={}):
+            self.assertIsNone(self.controller._baked_exposure_config(cfg, self._bake_meters()))
 
     def test_set_bake_on_export_persists_and_emits(self):
         self.controller.state.bake_on_export = False
@@ -255,7 +360,8 @@ class TestAppController(unittest.TestCase):
 
         self.assertEqual(cleared, [(8.0, -6.0, {}, ToolMode.KEYSTONE_LINES)])
         self.mock_session_manager.update_config.assert_called_once()
-        self.assertTrue(self.mock_session_manager.update_config.call_args.kwargs["persist"])
+        reverts = [c for c in self.mock_session_manager.update_config.call_args_list if c.kwargs.get("persist")]
+        self.assertEqual(len(reverts), 1)  # one undo step
         self.controller.request_render.assert_called_once_with()
 
     def test_auto_skew_writes_absolute_rotation_and_measured_keystone(self):
@@ -277,7 +383,8 @@ class TestAppController(unittest.TestCase):
         self.assertAlmostEqual(result.fine_rotation, -1.25)
         self.assertAlmostEqual(result.converge_v, 0.8)
         self.assertAlmostEqual(result.converge_h, 2.5)  # unmeasured: kept
-        self.assertTrue(self.mock_session_manager.update_config.call_args.kwargs["persist"])
+        reverts = [c for c in self.mock_session_manager.update_config.call_args_list if c.kwargs.get("persist")]
+        self.assertEqual(len(reverts), 1)  # one undo step
         self.controller.request_render.assert_called_once_with()
 
     def test_auto_skew_status_names_only_what_the_fit_measured(self):
@@ -684,10 +791,12 @@ class TestAppController(unittest.TestCase):
         self._fake_settings_store()
         self.assertFalse(self.controller.half_frame_mode_for_roll("new-roll"))
 
-    def test_half_frame_mode_for_roll_falls_back_to_the_sticky_flag_with_no_roll(self):
+    def test_half_frame_mode_with_no_roll_is_this_sessions_choice_not_an_app_wide_flag(self):
         store = self._fake_settings_store()
         store["half_frame_mode"] = True
-        store["half_frame_mode_by_roll"] = {"r1": False}
+        self.controller.state.half_frame_loose = False
+        self.assertFalse(self.controller.half_frame_mode_for_roll(None))
+        self.controller.state.half_frame_loose = True
         self.assertTrue(self.controller.half_frame_mode_for_roll(None))
 
     def test_set_half_frame_mode_writes_the_active_rolls_own_entry(self):
@@ -698,14 +807,17 @@ class TestAppController(unittest.TestCase):
         self.assertEqual(store["half_frame_mode_by_roll"], {"r1": True})
         self.assertNotIn("half_frame_mode", store)
 
-    def test_set_half_frame_mode_writes_the_sticky_flag_with_no_active_roll(self):
+    def test_set_half_frame_mode_with_no_roll_sets_the_session_choice(self):
         store = self._fake_settings_store()
         self.controller.state.active_roll_id = None
         self.controller.session.state.uploaded_files = []
         self.controller.set_half_frame_mode(True)
-        self.assertEqual(store["half_frame_mode"], True)
+        self.assertTrue(self.controller.state.half_frame_loose)
+        self.controller.session.persist_session.assert_called()
+        self.assertNotIn("half_frame_mode", store)
         self.assertNotIn("half_frame_mode_by_roll", store)
 
+    @patch("negpy.desktop.controller.os.path.isdir", new=lambda _path: True)
     def test_open_roll_emits_that_rolls_own_half_frame_state(self):
         store = self._fake_settings_store()
         store["half_frame_mode_by_roll"] = {"r1": True}
@@ -755,6 +867,7 @@ class TestAppController(unittest.TestCase):
         self.assertTrue(self.controller._rgb_scan_mode_for_discovery(None))
         self.assertNotIn("rgbscan_mode_by_roll", store)
 
+    @patch("negpy.desktop.controller.os.path.isdir", new=lambda _path: True)
     def test_open_roll_emits_that_rolls_own_trichrome_mode(self):
         store = self._fake_settings_store()
         store["rgbscan_mode"] = True
@@ -771,12 +884,15 @@ class TestAppController(unittest.TestCase):
         """Saving the current ad hoc session as a roll must not silently reset its
         toggle to off the next time that roll is opened."""
         store = self._fake_settings_store()
-        store["half_frame_mode"] = True
+        self.controller.state.half_frame_loose = True
         self.controller.state.uploaded_files = [{"path": "/p/a.tif"}]
+        synced = []
+        self.controller.config_updated.connect(lambda: synced.append(self.controller.state.active_roll_id))
         with patch("negpy.desktop.controller.rolls") as mock_rolls:
             mock_rolls.create_virtual_roll.return_value = "new-roll"
             roll_id = self.controller.create_roll_from_session("My Roll")
         self.assertEqual(roll_id, "new-roll")
+        self.assertEqual(synced, ["new-roll"], "the cards resync to show the new roll")
         self.assertEqual(store["half_frame_mode_by_roll"], {"new-roll": True})
         self.assertEqual(store["rgbscan_mode_by_roll"], {"new-roll": False})
 
@@ -829,6 +945,25 @@ class TestAppController(unittest.TestCase):
         self.controller.load_file("dummy.dng")
 
         self.assertEqual(tasks[-1].generation, self.controller._prefetch_gen)
+
+    def test_a_frame_without_the_source_fact_asks_the_decode_to_measure_it(self):
+        tasks = []
+        self.controller.preview_load_requested.connect(tasks.append)
+
+        self.controller.load_file("dummy.dng")
+
+        self.assertTrue(tasks[-1].detect_source)
+
+    def test_a_frame_with_the_source_fact_does_not_measure_it_again(self):
+        tasks = []
+        self.controller.preview_load_requested.connect(tasks.append)
+        state = self.controller.state
+        state.config = replace(state.config, process=replace(state.config.process, source_color=False))
+
+        self.controller.load_file("dummy.dng")
+
+        self.assertEqual(self.controller.state.config.process.source_color, False)
+        self.assertFalse(tasks[-1].detect_source)
 
     def test_lens_toggles_keep_the_displayed_texture_during_reload(self):
         from negpy.infrastructure.gpu.resources import GPUTexture
@@ -1043,18 +1178,18 @@ class TestAppController(unittest.TestCase):
         cfg = WorkspaceConfig()
         self.controller.session.repo.load_file_settings.return_value = None
         self.controller.session.config_for_asset = MagicMock(return_value=cfg)
-        self.controller.roll_film_base = MagicMock(return_value=None)
+        self.controller.film_base_for = MagicMock(return_value=None)
         self.controller._half_slice_for_asset = MagicMock(return_value=None)
         asset = {"path": "/tmp/neighbor.dng", "hash": "neighbor"}
 
         task = self.controller._neighbor_prefetch_task(asset, generation=4, protected_file_hashes=())
         self.assertIs(task.base_settings, cfg)
 
-        self.controller.roll_film_base.return_value = (-0.3, -0.3, -0.3)
+        self.controller.film_base_for.return_value = (-0.3, -0.3, -0.3)
         task = self.controller._neighbor_prefetch_task(asset, generation=4, protected_file_hashes=())
         self.assertIsNone(task.base_settings)
 
-        self.controller.roll_film_base.return_value = None
+        self.controller.film_base_for.return_value = None
         self.controller._half_slice_for_asset.return_value = (1, 0.5, None, 0.0, "x")
         task = self.controller._neighbor_prefetch_task(asset, generation=4, protected_file_hashes=())
         self.assertIsNone(task.base_settings)
@@ -1305,6 +1440,280 @@ class TestAppController(unittest.TestCase):
         self.assertEqual(cfg[0].process.hue_trim, 2.5)
         self.assertTrue(kwargs["persist"])
 
+    def test_a_raw_decode_edited_back_to_the_rolls_decode_unlocks(self):
+        from negpy.services.assets import rolls
+
+        self._wire_repo_store()
+        repo = self.controller.session.repo
+        roll_id = rolls.create_virtual_roll(repo, "Portra", [])
+        rolls.set_roll_defaults(repo, roll_id, linear_raw=False)
+        state = self.mock_session_manager.state
+        state.active_roll_id = roll_id
+        state.uploaded_files = [{"name": "a.dng", "path": "/a.dng", "hash": "h1"}]
+        state.current_file_hash = "h1"
+        state.current_file_path = "/a.dng"
+        state.selected_file_idx = 0
+        state.config = replace(state.config, process=replace(state.config.process, linear_raw=False))
+        with patch.object(self.controller, "load_file"):
+            self.controller.apply_scan_setup("scanner", "white")
+
+        self.controller.set_roll_default("demosaic", linear_raw=False)
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), {"demosaic"})
+        self.controller.set_roll_default("demosaic", linear_raw=True)
+
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), set())
+
+    def _frame_in_empty_roll(self) -> str:
+        from negpy.services.assets import rolls
+
+        self._wire_repo_store()
+        roll_id = rolls.create_virtual_roll(self.controller.session.repo, "Portra", [])
+        state = self.mock_session_manager.state
+        state.active_roll_id = roll_id
+        state.uploaded_files = [{"name": "a.dng", "path": "/a.dng", "hash": "h1"}]
+        state.current_file_hash = "h1"
+        state.selected_file_idx = 0
+        state.config = replace(state.config, process=replace(state.config.process, linear_raw=True))
+        return roll_id
+
+    def test_an_edit_back_on_a_roll_with_no_value_for_the_card_unlocks(self):
+        from negpy.services.assets import rolls
+
+        roll_id = self._frame_in_empty_roll()
+        repo = self.controller.session.repo
+
+        self.controller.set_roll_default("demosaic", linear_raw=False)
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), {"demosaic"})
+        self.controller.set_roll_default("demosaic", highlight_reconstruction=3)
+        self.controller.set_roll_default("demosaic", linear_raw=True)
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), {"demosaic"})
+        self.controller.set_roll_default("demosaic", highlight_reconstruction=0)
+
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), set())
+
+    def test_a_metadata_edit_back_on_a_roll_with_no_value_for_the_card_unlocks(self):
+        from negpy.services.assets import rolls
+
+        roll_id = self._frame_in_empty_roll()
+        repo = self.controller.session.repo
+        state = self.mock_session_manager.state
+
+        def write_city(city: str) -> None:
+            before = state.config
+            state.config = replace(before, metadata=replace(before.metadata, location_city=city))
+            self.controller.sync_metadata_card_locks(before)
+
+        original = state.config.metadata.location_city
+        write_city("Gdansk")
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), {"metadata_capture"})
+        write_city(original)
+
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), set())
+
+    def test_an_undone_push_gives_the_lock_its_baseline_back(self):
+        from negpy.services.assets import rolls
+
+        roll_id = self._frame_in_empty_roll()
+        repo = self.controller.session.repo
+        self.controller.set_roll_default("demosaic", linear_raw=False)
+        baselines = {"demosaic": rolls.frame_baseline(repo, roll_id, "h1", "demosaic")}
+        snapshot = rolls.roll_fields_snapshot(repo, roll_id, rolls.card_fields("demosaic"))
+        rolls.set_roll_defaults(repo, roll_id, **self.controller._card_values(self.mock_session_manager.state.config, "demosaic"))
+        rolls.set_frame_override(repo, roll_id, "h1", "demosaic", False)
+
+        self.controller._restore_roll_push(roll_id, "h1", baselines, snapshot)
+        self.controller.set_roll_default("demosaic", linear_raw=True)
+
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), set())
+
+    def _slide_roll(self, count: int = 4) -> str:
+        """An open roll of *count* slides, h1 open, and one negative."""
+        from negpy.services.assets import rolls
+
+        self._wire_repo_store()
+        session = self.mock_session_manager
+        state = session.state
+        files = [{"name": f"s{i}.tif", "path": f"/r/s{i}.tif", "hash": f"h{i}"} for i in range(1, count + 1)]
+        files.append({"name": "neg.tif", "path": "/r/neg.tif", "hash": "neg"})
+        roll_id = rolls.create_virtual_roll(session.repo, "Slides", [f["path"] for f in files])
+        state.active_roll_id = roll_id
+        state.uploaded_files = files
+        state.current_file_hash = "h1"
+        state.selected_file_idx = 0
+        state.selected_indices = [0]
+        state.config = _slide_config(WorkspaceConfig())
+        session.asset_model.visible_actual_indices_ordered.return_value = list(range(len(files)))
+        session.config_for_asset.side_effect = lambda f: WorkspaceConfig() if f["hash"] == "neg" else state.config
+        session.write_frame_fields.return_value = []
+        return roll_id
+
+    def test_estimate_roll_reads_the_slides_of_the_roll_and_no_negative(self):
+        self._slide_roll()
+        self.controller.fade_roll_requested.disconnect(self.controller.fade_roll_worker.process)
+        tasks = []
+        self.controller.fade_roll_requested.connect(tasks.append)
+
+        self.controller.estimate_fade_roll()
+
+        self.assertEqual([info["hash"] for info, _ in tasks[0].frames], ["h1", "h2", "h3", "h4"])
+        self.assertEqual(self.controller._active_batch, "fade_roll")
+        self.controller._on_batch_cancelled("fade_roll")
+
+    def test_estimate_roll_with_under_three_slides_says_so_and_starts_nothing(self):
+        self._slide_roll(count=2)
+        hints = []
+        self.controller.fade_roll_hint.connect(lambda *args: hints.append(args))
+
+        self.controller.estimate_fade_roll()
+
+        self.assertTrue(hints and hints[0][0])
+        self.assertIsNone(self.controller._active_batch)
+
+    def test_estimate_roll_gives_the_roll_its_values_and_no_crossover(self):
+        from negpy.desktop.workers.fade_roll import FadeRollResult
+        from negpy.features.process.fade_roll import CrossoverPick
+        from negpy.services.assets import rolls
+
+        roll_id = self._slide_roll()
+        repo = self.controller.session.repo
+        changes = dict(
+            fade_ratio_r=0.8, fade_ratio_g=0.9, fade_ratio_b=0.7, fade_density_shift=0.0, fade_auto_red=False, fade_white_anchor=False
+        )
+        hints = []
+        self.controller.fade_roll_hint.connect(lambda *args: hints.append(args))
+        self.controller._active_batch = "fade_roll"
+        self.controller._fade_roll_target = roll_id
+
+        self.controller._on_fade_roll_finished(
+            FadeRollResult(
+                changes=changes,
+                read=4,
+                counted=3,
+                outliers=["s4.tif"],
+                unread=["s5.tif"],
+                crossover=CrossoverPick("s2.tif", True),
+            )
+        )
+
+        defaults = rolls.roll_defaults(repo, roll_id)
+        self.assertEqual({k: defaults[k] for k in changes}, changes)
+        self.assertNotIn("fade_crossover_table", defaults)
+        others, section, written = self.mock_session_manager.write_frame_fields.call_args.args
+        self.assertEqual(([f["hash"] for f in others], section, written), (["h2", "h3", "h4"], "process", changes))
+        text, suggestion, details = hints[0]
+        self.assertIn("3 of 5", text)
+        self.assertIn("s2.tif", suggestion)
+        self.assertIn("s4.tif", details)
+        self.assertIn("s5.tif", details)
+        self.assertEqual(
+            self.controller.roll_survivals(), {k: v for k, v in changes.items() if k.startswith(("fade_ratio", "fade_density"))}
+        )
+
+    def test_estimate_roll_that_ends_on_another_roll_writes_nothing(self):
+        from negpy.desktop.workers.fade_roll import FadeRollResult
+        from negpy.services.assets import rolls
+
+        roll_id = self._slide_roll()
+        repo = self.controller.session.repo
+        other = rolls.create_virtual_roll(repo, "Other", [])
+        self.controller._active_batch = "fade_roll"
+        self.controller._fade_roll_target = roll_id
+        self.mock_session_manager.state.active_roll_id = other
+
+        self.controller._on_fade_roll_finished(FadeRollResult(changes={"fade_ratio_g": 0.9}, read=4, counted=4))
+
+        self.assertNotIn("fade_ratio_g", rolls.roll_defaults(repo, roll_id))
+        self.assertNotIn("fade_ratio_g", rolls.roll_defaults(repo, other))
+        self.assertIsNone(self.controller._active_batch)
+        self.mock_session_manager.write_frame_fields.assert_not_called()
+
+    def test_share_crossover_gives_the_roll_the_table_and_names_its_frame(self):
+        from negpy.services.assets import rolls
+
+        roll_id = self._slide_roll()
+        repo = self.controller.session.repo
+        state = self.mock_session_manager.state
+        state.config = replace(state.config, process=replace(state.config.process, fade_crossover=0.6))
+        table = tuple(0.01 * i for i in range(16))
+
+        self.controller.share_crossover(table, "space")
+
+        defaults = rolls.roll_defaults(repo, roll_id)
+        self.assertEqual(tuple(defaults["fade_crossover_table"]), table)
+        self.assertEqual((defaults["fade_crossover"], defaults["fade_crossover_space"]), (0.6, "space"))
+        self.assertEqual(self.controller.roll_crossover_source(), "s1.tif")
+
+    def test_set_roll_default_matches_a_tuple_the_store_read_back_as_a_list(self):
+        """The roll store is JSON, so crosstalk_matrix comes back as a list. Picking the roll's
+        own crosstalk matrix again must still read as matching the roll."""
+        from dataclasses import replace
+
+        from negpy.services.assets import rolls
+
+        self._wire_repo_store()
+        repo = self.controller.session.repo
+        roll_id = rolls.create_virtual_roll(repo, "Velvia", [])
+        state = self.mock_session_manager.state
+        state.active_roll_id = roll_id
+        state.uploaded_files = [{"name": "a.dng", "path": "/a.dng", "hash": "h1"}]
+        state.current_file_hash = "h1"
+        matrix = (1.0, -0.05, -0.02, -0.04, 1.0, -0.08, -0.01, -0.1, 1.0)
+        state.config = replace(
+            WorkspaceConfig(), process=replace(WorkspaceConfig().process, crosstalk_profile="Portra 400", crosstalk_matrix=matrix)
+        )
+        stored = {name: list(v) if isinstance(v, tuple) else v for name, v in self.controller._card_values(state.config, "sensor").items()}
+        rolls.set_roll_defaults(repo, roll_id, **stored)
+
+        self.controller.set_roll_default("sensor", crosstalk_profile="Portra 400", crosstalk_matrix=matrix)
+
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), set())
+
+    def test_a_camera_raw_fade_card_matches_a_roll_that_holds_no_white(self):
+        """The roll keeps no camera RAW white, so the frame's own white is no divergence."""
+        from dataclasses import replace
+
+        from negpy.services.assets import rolls
+
+        self._wire_repo_store()
+        repo = self.controller.session.repo
+        roll_id = rolls.create_virtual_roll(repo, "Velvia", [])
+        state = self.mock_session_manager.state
+        state.active_roll_id = roll_id
+        state.uploaded_files = [{"name": "a.nef", "path": "/a.nef", "hash": "h1"}]
+        state.current_file_hash = "h1"
+        white = dict(fade_white_r=-0.5, fade_white_g=-0.45, fade_white_b=-0.6, fade_white_space="abc123")
+        state.config = replace(WorkspaceConfig(), process=replace(WorkspaceConfig().process, fade_ratio_g=0.8, **white))
+        rolls.set_roll_defaults(repo, roll_id, **self.controller._card_values(state.config, "fade"))
+        self.assertNotIn("fade_white_r", rolls.roll_defaults(repo, roll_id))
+
+        self.controller.set_roll_default("fade", fade_ratio_g=0.8)
+
+        self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), set())
+
+    def test_a_scanner_frames_own_white_locks_the_fade_card_on_a_roll_with_no_white(self):
+        """A scanner white is the roll's to share, so a frame's own white is a divergence; a camera RAW's is not."""
+        from dataclasses import replace
+
+        from negpy.services.assets import rolls
+
+        self._wire_repo_store()
+        repo = self.controller.session.repo
+        roll_id = rolls.create_virtual_roll(repo, "Velvia", [])
+        state = self.mock_session_manager.state
+        state.active_roll_id = roll_id
+        state.uploaded_files = [{"name": "a.tif", "path": "/a.tif", "hash": "h1"}]
+        state.current_file_hash = "h1"
+        rolls.set_roll_defaults(repo, roll_id, fade_ratio_r=1.0, fade_ratio_g=0.8, fade_ratio_b=1.0, fade_white_anchor=True)
+        white = dict(fade_white_r=-0.05, fade_white_g=-0.1, fade_white_b=-0.3)
+        for space, locked in (("", {"fade"}), ("abc123", set())):
+            rolls.set_frame_override(repo, roll_id, "h1", "fade", False)
+            process = replace(WorkspaceConfig().process, fade_ratio_g=0.8, fade_white_anchor=True, fade_white_space=space)
+            state.config = replace(WorkspaceConfig(), process=process)
+
+            self.controller.set_roll_default("fade", **white)
+
+            self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), locked, space)
+
     def test_set_roll_default_writes_the_cards_own_config_section(self):
         """The Lens Correction card edits GeometryConfig, not ProcessConfig."""
         from negpy.services.assets import rolls
@@ -1418,7 +1827,7 @@ class TestAppController(unittest.TestCase):
     def test_set_roll_default_unlocks_when_edited_back_to_the_rolls_own_value(self):
         """Editing a value away and then back to what the roll already says is not a
         divergence -- the card must not stay marked This Frame Only just because it
-        was touched in between. "film" (2 fields) rather than "sensor" (9): every
+        was touched in between. "film" (3 fields) rather than "sensor" (9): every
         field in the card needs its own roll default before a match is possible, and
         this keeps the fixture to exactly the fields under test."""
         from negpy.features.process.models import ProcessMode
@@ -1426,14 +1835,23 @@ class TestAppController(unittest.TestCase):
 
         self._wire_repo_store()
         roll_id = rolls.create_virtual_roll(self.controller.session.repo, "Portra", [])
-        rolls.set_roll_defaults(self.controller.session.repo, roll_id, process_mode=ProcessMode.C41, positive_source=False)
+        rolls.set_roll_defaults(
+            self.controller.session.repo,
+            roll_id,
+            process_mode=ProcessMode.C41,
+            positive_source=False,
+            slide_bw=False,
+            source_encoding="auto",
+        )
         rolls.set_frame_override(self.controller.session.repo, roll_id, "h1", "film", locked=True)
         state = self.mock_session_manager.state
         state.active_roll_id = roll_id
         state.uploaded_files = [{"name": "a.dng", "path": "/a.dng", "hash": "h1"}]
         state.current_file_hash = "h1"
 
-        self.controller.set_roll_default("film", process_mode=ProcessMode.C41, positive_source=False)
+        self.controller.set_roll_default(
+            "film", process_mode=ProcessMode.C41, positive_source=False, slide_bw=False, source_encoding="auto"
+        )
 
         self.assertEqual(rolls.frame_override_cards(self.controller.session.repo, roll_id, "h1"), set())
 
@@ -1458,7 +1876,14 @@ class TestAppController(unittest.TestCase):
 
         self._wire_repo_store()
         roll_id = rolls.create_virtual_roll(self.controller.session.repo, "Portra", [])
-        rolls.set_roll_defaults(self.controller.session.repo, roll_id, process_mode=ProcessMode.C41, positive_source=False)
+        rolls.set_roll_defaults(
+            self.controller.session.repo,
+            roll_id,
+            process_mode=ProcessMode.C41,
+            positive_source=False,
+            slide_bw=False,
+            source_encoding="auto",
+        )
         rolls.set_frame_override(self.controller.session.repo, roll_id, "h2", "film", locked=True)
         state = self.mock_session_manager.state
         state.active_roll_id = roll_id
@@ -1474,7 +1899,9 @@ class TestAppController(unittest.TestCase):
 
         self._wire_repo_store()
         roll_id = rolls.create_virtual_roll(self.controller.session.repo, "Portra", [])
-        rolls.set_roll_defaults(self.controller.session.repo, roll_id, process_mode=ProcessMode.E6, positive_source=True)
+        rolls.set_roll_defaults(
+            self.controller.session.repo, roll_id, process_mode=ProcessMode.E6, positive_source=True, slide_bw=False, source_encoding="auto"
+        )
         rolls.set_frame_override(self.controller.session.repo, roll_id, "h2", "film", locked=True)
         state = self.mock_session_manager.state
         state.active_roll_id = roll_id
@@ -1540,16 +1967,17 @@ class TestAppController(unittest.TestCase):
         state.config = replace(state.config, process=replace(state.config.process, hue_trim=2.5))
         before = rolls.roll_defaults(repo, roll_id)
 
+        self._record_batches()
         self.controller.apply_roll_card("sensor")
-        self.assertTrue(self.controller.can_undo_roll_push())
+        batch = self.mock_session_manager.last_batch
+        self.assertEqual(batch.label, "Apply to Roll")
         state.stale_thumbnails.clear()
         rolls.set_roll_defaults(repo, roll_id, analysis_buffer=0.2)  # another card, written after the push
-        self.controller.undo_roll_push()
+        batch.roll_undo()
 
         self.assertEqual(rolls.roll_defaults(repo, roll_id), {**before, "analysis_buffer": 0.2})
         self.assertEqual(rolls.frame_override_cards(repo, roll_id, "h1"), {"sensor"})
         self.assertEqual(state.stale_thumbnails, {asset_thumbnail_key(state.uploaded_files[1])})
-        self.assertFalse(self.controller.can_undo_roll_push(), "one step only")
 
     def test_undo_apply_to_roll_drops_a_field_the_roll_never_had(self):
         from negpy.services.assets import rolls
@@ -1563,32 +1991,54 @@ class TestAppController(unittest.TestCase):
         state.uploaded_files = [{"name": "a.dng", "path": "/a.dng", "hash": "h1"}]
         state.current_file_hash = "h1"
 
+        self._record_batches()
         self.controller.apply_roll_card("lens")
-        self.assertTrue(self.controller.can_undo_roll_push(("lens",)))
-        self.assertFalse(self.controller.can_undo_roll_push(("sensor",)), "another card's push is not this card's undo")
-        self.controller.undo_roll_push()
+        self.mock_session_manager.last_batch.roll_undo()
 
         self.assertEqual(rolls.roll_defaults(repo, roll_id), {})
 
-    def test_undo_apply_to_roll_is_offered_only_on_the_pushing_frame(self):
+    def _record_batches(self) -> None:
+        """The real batch recorder on the mocked session."""
+        import types
+
+        from negpy.desktop.session import DesktopSessionManager
+
+        session = self.mock_session_manager
+        session._batch = None
+        session.last_batch = None
+        session.recording_batch = types.MethodType(DesktopSessionManager.recording_batch, session)
+
+    def test_a_film_push_out_of_bw_restores_chroma_on_the_roll(self):
+        from negpy.features.process.models import ProcessMode, with_process_mode
         from negpy.services.assets import rolls
 
         self._wire_repo_store()
         repo = self.controller.session.repo
         roll_id = rolls.create_virtual_roll(repo, "Portra", [])
-        rolls.set_frame_override(repo, roll_id, "h1", "sensor", locked=True)
+        gray = replace(WorkspaceConfig(), lab=replace(WorkspaceConfig().lab, saturation=0.0))
+        saved = {h: gray for h in ("h1", "h2", "h3", "h4")}
+        repo.load_file_settings.side_effect = saved.get
+        repo.save_file_settings.side_effect = lambda h, cfg, **kw: saved.__setitem__(h, cfg)
+        self.mock_session_manager.config_for_asset.side_effect = lambda f: rolls.resolve_roll_config(
+            repo, roll_id, f["hash"], saved[f["hash"]]
+        )
+        rolls.set_frame_override(repo, roll_id, "h4", "film", locked=True)
         state = self.mock_session_manager.state
         state.active_roll_id = roll_id
-        state.uploaded_files = [{"name": "a.dng", "path": "/a.dng", "hash": "h1"}]
+        state.uploaded_files = [{"name": f"{h}.dng", "path": f"/{h}.dng", "hash": h} for h in saved]
         state.current_file_hash = "h1"
+        state.stale_thumbnails = set()
 
-        self.controller.apply_roll_card("sensor")
-        state.current_file_hash = "h2"
+        def push(mode):
+            state.config = with_process_mode(state.config, mode)
+            rolls.set_frame_override(repo, roll_id, "h1", "film", locked=True)
+            self.controller.apply_roll_card("film")
 
-        self.assertFalse(self.controller.can_undo_roll_push())
-        pushed = rolls.roll_defaults(repo, roll_id)
-        self.controller.undo_roll_push()
-        self.assertEqual(rolls.roll_defaults(repo, roll_id), pushed)
+        state.config = gray
+        push(ProcessMode.BW)
+        self.assertEqual({h: c.lab.saturation for h, c in saved.items()}, dict.fromkeys(saved, 0.0))
+        push(ProcessMode.C41)
+        self.assertEqual({h: c.lab.saturation for h, c in saved.items()}, {"h1": 0.0, "h2": 1.0, "h3": 1.0, "h4": 0.0})
 
     def test_apply_roll_card_refreshes_the_thumbnails_of_frames_that_follow_the_roll(self):
         """A frame locked on the pushed card keeps its own value, so it is neither
@@ -1643,63 +2093,6 @@ class TestAppController(unittest.TestCase):
         self.assertEqual(self.controller.apply_roll_card("sensor"), 0)
         self.assertEqual(rolls.roll_defaults(self.controller.session.repo, roll_id), {})
 
-    def test_a_frame_section_reads_frame_until_it_is_pushed(self):
-        from negpy.services.assets import rolls
-
-        self._wire_repo_store()
-        roll_id = rolls.create_virtual_roll(self.controller.session.repo, "Portra", [])
-        state = self.mock_session_manager.state
-        state.active_roll_id = roll_id
-        state.config = replace(state.config, exposure=replace(state.config.exposure, dye_separation=0.4))
-
-        self.assertEqual(self.controller.frame_section_scope("paper"), "frame")
-
-        self.controller.record_roll_apply(rows_for_fields(("dye_separation",)))
-        self.assertEqual(self.controller.frame_section_scope("paper"), "roll")
-
-    def test_a_frame_section_drops_back_to_frame_once_edited_again(self):
-        """Nothing clears the record: the frame simply stops matching it."""
-        from negpy.services.assets import rolls
-
-        self._wire_repo_store()
-        roll_id = rolls.create_virtual_roll(self.controller.session.repo, "Portra", [])
-        state = self.mock_session_manager.state
-        state.active_roll_id = roll_id
-        state.config = replace(state.config, exposure=replace(state.config.exposure, dye_separation=0.4))
-        self.controller.record_roll_apply(rows_for_fields(("dye_separation",)))
-
-        state.config = replace(state.config, exposure=replace(state.config.exposure, dye_separation=0.9))
-
-        self.assertEqual(self.controller.frame_section_scope("paper"), "frame")
-
-    def test_frame_section_scopes_answers_every_card_off_one_roll_read(self):
-        from negpy.services.assets import rolls
-
-        self._wire_repo_store()
-        repo = self.controller.session.repo
-        roll_id = rolls.create_virtual_roll(repo, "Portra", [])
-        state = self.mock_session_manager.state
-        state.active_roll_id = roll_id
-        state.config = replace(state.config, exposure=replace(state.config.exposure, dye_separation=0.4))
-        self.controller.record_roll_apply(rows_for_fields(("dye_separation",)))
-        repo.get_global_setting.reset_mock()
-
-        scopes = self.controller.frame_section_scopes(("paper", "finish"))
-
-        self.assertEqual(scopes, {"paper": "roll", "finish": "frame"})
-        self.assertEqual(repo.get_global_setting.call_count, 1)
-
-    def test_a_frame_section_reads_frame_with_no_roll_open(self):
-        state = self.mock_session_manager.state
-        state.active_roll_id = None
-        self.assertEqual(self.controller.frame_section_scope("tone"), "frame")
-
-    def test_recording_a_push_with_no_roll_open_is_a_noop(self):
-        state = self.mock_session_manager.state
-        state.active_roll_id = None
-        self.controller.record_roll_apply(rows_for_fields(("dye_separation",)))
-        self.assertEqual(self.controller.frame_section_scope("tone"), "frame")
-
     def _roll_with_frame(self) -> str:
         from negpy.services.assets import rolls
 
@@ -1711,48 +2104,6 @@ class TestAppController(unittest.TestCase):
         state.current_file_hash = "h1"
         state.selected_file_idx = 0
         return roll_id
-
-    def test_a_whole_roll_apply_is_recorded_per_card(self):
-        from negpy.desktop.settings_catalog import COLOR_FIELDS, GEOMETRY_FIELDS
-        from negpy.services.assets import rolls
-
-        roll_id = self._roll_with_frame()
-
-        self.controller.record_roll_apply(rows_for_fields(GEOMETRY_FIELDS) + rows_for_fields(COLOR_FIELDS))
-
-        pushes = rolls.roll_for_id(self.controller.session.repo, roll_id)["section_pushes"]
-        self.assertEqual(set(pushes), {"geometry", "color"})
-
-    def test_reset_to_roll_restores_only_what_the_roll_apply_carried(self):
-        self._roll_with_frame()
-        state = self.mock_session_manager.state
-        state.config = replace(state.config, exposure=replace(state.config.exposure, density=1.2, dye_separation=0.4))
-        self.controller.record_roll_apply(rows_for_fields(("density",)))
-        state.config = replace(state.config, exposure=replace(state.config.exposure, density=0.5, dye_separation=0.9))
-        self.assertEqual(self.controller.roll_revert_cards(("tone",)), {"tone"})
-
-        self.assertEqual(self.controller.revert_to_roll(("tone",)), 1)
-
-        self.assertEqual(state.config.exposure.density, 1.2)
-        self.assertEqual(state.config.exposure.dye_separation, 0.9)
-        self.assertEqual(self.controller.frame_section_scope("tone"), "roll")
-        self.assertEqual(self.controller.roll_revert_cards(("tone",)), set())
-
-    def test_a_pushed_crop_read_back_as_a_list_still_matches(self):
-        """The roll store is JSON: a pushed crop comes back as a list, the frame holds a tuple."""
-        from negpy.services.assets import rolls
-
-        roll_id = self._roll_with_frame()
-        state = self.mock_session_manager.state
-        rolls.set_section_push(self.controller.session.repo, roll_id, "geometry", {"crop_rect": [0.1, 0.1, 0.9, 0.9]})
-        state.config = replace(state.config, geometry=replace(state.config.geometry, crop_rect=(0.1, 0.1, 0.9, 0.9)))
-        self.assertEqual(self.controller.frame_section_scope("geometry"), "roll")
-
-        state.config = replace(state.config, geometry=replace(state.config.geometry, crop_rect=(0.2, 0.2, 0.8, 0.8)))
-        self.controller.revert_to_roll(("geometry",))
-
-        self.assertEqual(state.config.geometry.crop_rect, (0.1, 0.1, 0.9, 0.9))
-        self.assertEqual(self.controller.frame_section_scope("geometry"), "roll")
 
     def test_reset_to_roll_unlocks_a_roll_card_and_takes_the_rolls_value(self):
         from negpy.services.assets import rolls
@@ -1810,19 +2161,65 @@ class TestAppController(unittest.TestCase):
         roll_id = self._roll_with_frame()
         repo = self.controller.session.repo
         state = self.mock_session_manager.state
-        rolls.set_roll_defaults(repo, roll_id, analysis_buffer=0.2)
+        rolls.set_roll_defaults(repo, roll_id, analysis_buffer=0.2, distortion_k1=0.05)
         rolls.set_frame_override(repo, roll_id, "h1", "process", True)
-        state.config = replace(state.config, exposure=replace(state.config.exposure, density=1.2))
-        self.controller.record_roll_apply(rows_for_fields(("density",)))
-        state.config = replace(state.config, exposure=replace(state.config.exposure, density=0.5))
+        rolls.set_frame_override(repo, roll_id, "h1", "lens", True)
         self.mock_session_manager.update_config.reset_mock()
 
         self.assertTrue(self.controller.can_revert_frame_to_roll())
         self.assertEqual(self.controller.revert_frame_to_roll(), 2)
 
         self.assertEqual(self.mock_session_manager.update_config.call_count, 1)
-        self.assertEqual((state.config.process.analysis_buffer, state.config.exposure.density), (0.2, 1.2))
+        self.assertEqual((state.config.process.analysis_buffer, state.config.geometry.distortion_k1), (0.2, 0.05))
         self.assertFalse(self.controller.can_revert_frame_to_roll())
+
+    def test_a_card_reset_away_from_the_roll_locks_and_back_to_it_unlocks(self):
+        """A card's Reset is an edit: a default unlike the roll's stays on reload."""
+        from negpy.services.assets import rolls
+
+        roll_id = self._roll_with_frame()
+        repo = self.controller.session.repo
+        rolls.set_roll_defaults(repo, roll_id, **self.controller._card_values(self.mock_session_manager.state.config, "process"))
+        rolls.set_roll_defaults(repo, roll_id, analysis_buffer=0.2)
+
+        self.controller.sync_roll_card_locks(("process",))
+        self.assertIn("process", self.controller.locked_roll_cards())
+
+        rolls.set_roll_defaults(repo, roll_id, analysis_buffer=self.mock_session_manager.state.config.process.analysis_buffer)
+        self.controller.sync_roll_card_locks(("process",))
+        self.assertNotIn("process", self.controller.locked_roll_cards())
+
+    def test_a_roll_push_counts_the_frames_that_keep_their_own_value(self):
+        from negpy.services.assets import rolls
+
+        roll_id = self._roll_with_frame()
+        repo = self.controller.session.repo
+        state = self.mock_session_manager.state
+        state.uploaded_files = state.uploaded_files + [{"name": "b.dng", "path": "/b.dng", "hash": "h2"}]
+        rolls.set_frame_override(repo, roll_id, "h1", "process", True)
+        rolls.set_frame_override(repo, roll_id, "h2", "process", True)
+        self.controller.set_status = MagicMock()
+
+        self.controller.apply_roll_card("process")
+
+        self.assertEqual(self.controller.set_status.call_args[0][0], "Applied to the roll: Metering. Frames that keep their own value: 1")
+
+    def test_measure_alone_keeps_the_frame_off_the_rolls_average(self):
+        """With the roll on its average, Measure Alone locks the Roll Analysis card, or the
+        roll's Use Average would come back on the next load."""
+        from negpy.services.assets import rolls
+
+        roll_id = self._roll_with_frame()
+        rolls.set_roll_defaults(
+            self.controller.session.repo, roll_id, use_luma_average=True, use_color_average=True, use_cast_average=False
+        )
+        state = self.mock_session_manager.state
+        state.selected_indices = []
+        state.config = replace(state.config, process=replace(state.config.process, use_luma_average=True, use_color_average=True))
+
+        self.controller.reanalyze_selection()
+
+        self.assertIn("baseline", self.controller.locked_roll_cards())
 
     def test_nothing_to_reset_to_the_roll(self):
         from negpy.services.assets import rolls
@@ -2243,6 +2640,26 @@ class TestAppController(unittest.TestCase):
         # An export color space resolves an effective output profile → proof active.
         self.assertTrue(self.controller.proof_active())
 
+    def test_gray_proof_profile_names_a_gray_proof_on_a_color_frame(self):
+        from negpy.domain.models import ColorSpace
+        from negpy.features.process.models import ProcessMode, with_process_mode
+
+        state = self.controller.state
+        state.soft_proof_enabled = True
+        state.proof_icc_path = None
+        gray = ColorSpace.GREYSCALE.value
+        state.config = replace(state.config, export=replace(state.config.export, export_color_space=gray))
+        self.assertEqual(self.controller.gray_proof_profile(), gray)
+
+        state.config = with_process_mode(state.config, ProcessMode.BW)
+        self.assertEqual(self.controller.gray_proof_profile(), "")
+        state.config = with_process_mode(state.config, ProcessMode.C41)
+        state.soft_proof_enabled = False
+        self.assertEqual(self.controller.gray_proof_profile(), "")
+        state.soft_proof_enabled = True
+        state.config = replace(state.config, export=replace(state.config.export, export_color_space=ColorSpace.SRGB.value))
+        self.assertEqual(self.controller.gray_proof_profile(), "")
+
     def test_effective_input_icc(self):
         """The explicit Input ICC, else None."""
         self.assertIsNone(self.controller.effective_input_icc())
@@ -2356,6 +2773,21 @@ class TestAppController(unittest.TestCase):
         self.assertIsNone(self.controller.state.preview_ir)
         mock_slot.assert_called_once_with()
         self.controller.request_render.assert_called_once_with()
+
+    def test_the_measured_source_fact_is_stored_and_keeps_the_saved_mode(self):
+        from negpy.features.process.models import ProcessMode
+
+        self.controller.request_render = MagicMock()
+        self.controller._requested_file_path = "dummy.dng"
+        state = self.controller.state
+        state.config = replace(state.config, process=replace(state.config.process, process_mode=ProcessMode.BW))
+        state.is_dirty = False
+
+        self.controller._on_preview_loaded("dummy.dng", object(), (10, 20), "", None, "", None, None, None, True)
+
+        self.assertIs(state.config.process.source_color, True)
+        self.assertEqual(state.config.process.process_mode, ProcessMode.BW)
+        self.assertTrue(state.is_dirty)
 
     def test_the_decode_orientation_reaches_the_render_for_the_flat_field(self):
         import numpy as np
@@ -2821,6 +3253,76 @@ class TestAppController(unittest.TestCase):
         saved_config = self.mock_session_manager.update_config.call_args.args[0]
         self.assertEqual(saved_config.geometry.crop_rect, (0.3, 0.25, 0.7, 0.55))
         self.controller.request_render.assert_called_once_with()
+
+    def _apply_session_updates(self):
+        def update(config, persist=False, render=True, record_history=True):
+            self.controller.state.config = config
+
+        self.mock_session_manager.update_config.side_effect = update
+        self.controller.request_render = MagicMock()
+        self.controller.state.current_file_hash = "h1"
+
+    def test_esc_puts_back_the_crop_the_tool_opened_with(self):
+        self._apply_session_updates()
+        geometry = replace(self.controller.state.config.geometry, crop_rect=(0.1, 0.1, 0.9, 0.9), crop_from_auto=True, fine_rotation=0.5)
+        self.controller.state.config = replace(self.controller.state.config, geometry=geometry)
+        self.controller.set_active_tool(ToolMode.CROP_MANUAL)
+        self.controller.handle_crop_rect_changed(0.2, 0.2, 0.6, 0.6, True)
+        self.controller.handle_crop_rotation_changed(1.5, True)
+        density = self.controller.state.config.exposure.density + 0.3
+        self.controller.state.config = replace(
+            self.controller.state.config, exposure=replace(self.controller.state.config.exposure, density=density)
+        )
+        self.mock_session_manager.update_config.reset_mock()
+
+        self.controller.revert_active_tool()
+
+        geo = self.controller.state.config.geometry
+        self.assertEqual((geo.crop_rect, geo.crop_from_auto, geo.fine_rotation), ((0.1, 0.1, 0.9, 0.9), True, 0.5))
+        self.assertEqual(self.controller.state.config.exposure.density, density)  # an edit outside the tool stays
+        self.assertEqual(self.controller.state.active_tool, ToolMode.NONE)
+        reverts = [c for c in self.mock_session_manager.update_config.call_args_list if c.kwargs.get("persist")]
+        self.assertEqual(len(reverts), 1)  # one undo step
+
+    def test_done_keeps_the_crop(self):
+        self._apply_session_updates()
+        self.controller.set_active_tool(ToolMode.CROP_MANUAL)
+        self.controller.handle_crop_rect_changed(0.2, 0.2, 0.6, 0.6, True)
+
+        self.controller.cancel_active_tool()
+
+        self.assertEqual(self.controller.state.config.geometry.crop_rect, (0.2, 0.2, 0.6, 0.6))
+
+    def test_esc_with_no_change_writes_nothing(self):
+        self._apply_session_updates()
+        self.controller.set_active_tool(ToolMode.CROP_MANUAL)
+        self.mock_session_manager.update_config.reset_mock()
+
+        self.controller.revert_active_tool()
+
+        self.mock_session_manager.update_config.assert_not_called()
+        self.assertEqual(self.controller.state.active_tool, ToolMode.NONE)
+
+    def test_esc_puts_back_the_analysis_region(self):
+        self._apply_session_updates()
+        self.controller.set_active_tool(ToolMode.ANALYSIS_DRAW)
+        self.controller.handle_analysis_rect_changed(0.2, 0.2, 0.6, 0.6, True)
+
+        self.controller.revert_active_tool()
+
+        self.assertIsNone(self.controller.state.config.process.analysis_rect)
+        self.assertEqual(self.controller.state.active_tool, ToolMode.NONE)
+
+    def test_esc_on_another_frame_puts_nothing_back(self):
+        self._apply_session_updates()
+        self.controller.set_active_tool(ToolMode.CROP_MANUAL)
+        self.controller.handle_crop_rect_changed(0.2, 0.2, 0.6, 0.6, True)
+        self.controller.state.current_file_hash = "h2"
+
+        self.controller.revert_active_tool()
+
+        self.assertEqual(self.controller.state.config.geometry.crop_rect, (0.2, 0.2, 0.6, 0.6))
+        self.assertEqual(self.controller.state.active_tool, ToolMode.NONE)
 
     def test_handle_crop_rect_changed_noop_when_tool_inactive(self):
         geometry = replace(self.controller.state.config.geometry, crop_rect=None)
@@ -3686,6 +4188,18 @@ class TestPresetExportSelected(unittest.TestCase):
         self.assertEqual(pushed, {"h1", "h3"})
         self.mock_session_manager.update_config.assert_called()
 
+    def test_batch_normalization_writes_only_the_frames_it_measured(self):
+        """A frame the Sheet filter hid was not measured, so it keeps what it had."""
+        self.mock_session_manager.repo.load_file_settings.return_value = None
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        self.controller._normalization_measured = {"h2", "h3"}
+
+        self.controller._on_normalization_finished((0.1, 0.1, 0.1), (0.9, 0.9, 0.9), [])
+
+        saved = {c.args[0] for c in self.mock_session_manager.repo.save_file_settings.call_args_list}
+        self.assertNotIn("h1", saved)
+        self.assertIn("h3", saved)
+
     def test_locked_frame_keeps_its_own_exposure_after_batch_analysis(self):
         locked_cfg = replace(WorkspaceConfig(), process=replace(WorkspaceConfig().process, lock_bounds=True))
         self.mock_session_manager.repo.load_file_settings.side_effect = lambda h: locked_cfg if h == "h1" else None
@@ -3731,7 +4245,16 @@ class TestPresetExportSelected(unittest.TestCase):
         with patch.object(rolls, "set_roll_normalization") as mock_set:
             self.controller._on_normalization_finished((0.1, 0.1, 0.1), (0.9, 0.9, 0.9), [])
 
-        mock_set.assert_called_once_with(self.mock_session_manager.repo, "roll-1", (0.1, 0.1, 0.1), (0.9, 0.9, 0.9), outliers=(), axis=None)
+        mock_set.assert_called_once_with(
+            self.mock_session_manager.repo,
+            "roll-1",
+            (0.1, 0.1, 0.1),
+            (0.9, 0.9, 0.9),
+            outliers=(),
+            axis=None,
+            frames=("h1", "h2", "h3"),
+            inputs=ANY,
+        )
 
     def test_outlier_keeps_its_own_bounds(self):
         self.mock_session_manager.state.active_roll_id = "roll-1"
@@ -3765,6 +4288,449 @@ class TestPresetExportSelected(unittest.TestCase):
         self.assertTrue(saved["h3"].use_cast_average)
         self.assertEqual(saved["h3"].locked_neutral_axis, axis)
         self.assertEqual(mock_set.call_args.kwargs["axis"], axis)
+
+    def _capture_background_runs(self) -> list:
+        self.controller.background_normalization_requested.disconnect()
+        tasks: list = []
+        self.controller.background_normalization_requested.connect(tasks.append)
+        self.controller._waits_for_auto_crop = MagicMock(return_value=False)
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        return tasks
+
+    def test_background_run_measures_a_new_frame_quietly(self):
+        tasks = self._capture_background_runs()
+        self.controller._waits_for_auto_crop.side_effect = lambda f, config=None: f["hash"] == "h3"
+
+        with patch.object(rolls, "roll_normalization", return_value={"frames": ("h1",)}):
+            self.controller._run_background_baseline()
+
+        (task,) = tasks
+        self.assertTrue(task.background)
+        self.assertEqual([f.file_info["hash"] for f in task.frames], ["h1", "h2"])
+        self.assertIsNone(self.controller._active_batch)
+        self.assertTrue(self.controller.measuring_baseline())
+
+    def test_background_run_reports_progress_and_clears_it(self):
+        self._capture_background_runs()
+        texts, bars = [], []
+        self.controller.baseline_progress.connect(texts.append)
+        self.controller.status_progress_requested.connect(lambda done, total: bars.append((done, total)))
+
+        with patch.object(rolls, "roll_normalization", return_value=None):
+            self.controller._run_background_baseline()
+        self.controller._on_background_baseline_progress(1, 3, "a.tif", True)
+        self.controller._thumbnail_render_running = True
+        self.controller._on_background_baseline_progress(2, 3, "b.tif", True)
+        self.controller._thumbnail_render_running = False
+        self.controller._on_background_baseline_ended()
+
+        self.assertEqual(texts, ["Roll average 0/3", "Roll average 1/3", "Roll average 2/3", ""])
+        # A thumbnail refresh owns the bar while it runs.
+        self.assertEqual(bars, [(0, 3), (1, 3), (0, 0)])
+
+    def test_background_run_skips_a_roll_whose_baseline_knows_every_frame(self):
+        tasks = self._capture_background_runs()
+        for saved in ({"frames": ("h1", "h2", "h3", "h4")}, {"frames": None}):
+            with patch.object(rolls, "roll_normalization", return_value=saved):
+                self.controller._run_background_baseline()
+        self.assertEqual(tasks, [])
+
+    def test_background_run_hydrates_each_frame_once(self):
+        self._capture_background_runs()
+        del self.controller._waits_for_auto_crop
+        self.mock_session_manager.state.current_file_hash = None
+        files = self.mock_session_manager.state.uploaded_files
+
+        with patch.object(rolls, "roll_normalization", return_value={"frames": None}):
+            self.controller._run_background_baseline()
+        self.assertEqual(self.mock_session_manager.config_for_asset.call_count, len(files))
+
+    def _after_a_check(self, edits: set, settings: set) -> None:
+        """A background check saw every frame; the next config_updated finds *edits* and *settings* written."""
+        self._capture_background_runs()
+        with patch.object(rolls, "roll_normalization", return_value={"frames": None}):
+            self.controller._run_background_baseline()
+        self.mock_session_manager.repo.take_edit_writes.return_value = edits
+        self.mock_session_manager.repo.take_setting_writes.return_value = settings
+        self.controller._background_baseline_timer.stop()
+
+    def _edit_open_frame(self, **process) -> bool:
+        """Edits the open frame's exposure (or *process* fields); True when the background check was scheduled."""
+        state = self.mock_session_manager.state
+        state.config = (
+            replace(state.config, process=replace(state.config.process, **process))
+            if process
+            else replace(state.config, exposure=replace(state.config.exposure, density=state.config.exposure.density + 0.1))
+        )
+        self.controller.config_updated.emit()
+        return self.controller._background_baseline_timer.isActive()
+
+    def test_an_edit_that_moves_no_meter_input_schedules_no_background_check(self):
+        self._after_a_check({"h2"}, {"sticky_config"})
+        self.assertFalse(self._edit_open_frame())
+
+    def test_a_metering_edit_schedules_the_background_check(self):
+        self._after_a_check({"h2"}, {"sticky_config"})
+        self.assertTrue(self._edit_open_frame(analysis_buffer=0.2))
+
+    def test_a_write_that_moves_another_frames_meter_inputs_schedules_the_background_check(self):
+        self._after_a_check({"h2", "h3"}, set())
+        self.assertFalse(self._edit_open_frame())
+
+        moved = replace(WorkspaceConfig(), process=replace(WorkspaceConfig().process, analysis_buffer=0.2))
+        self.mock_session_manager.config_for_asset.side_effect = lambda f: moved if f["hash"] == "h3" else WorkspaceConfig()
+        self.assertTrue(self._edit_open_frame())
+
+    def test_a_session_restore_setting_schedules_no_background_check(self):
+        self._after_a_check(set(), {"session_active_path", "session_files"})
+        self.assertFalse(self._edit_open_frame())
+
+    def test_a_changed_roll_schedules_the_background_check(self):
+        self._after_a_check(set(), {rolls.ROLLS_KEY})
+        self.assertTrue(self._edit_open_frame())
+
+    def test_turning_the_background_check_off_skips_it(self):
+        tasks = self._capture_background_runs()
+        self.mock_session_manager.state.auto_roll_average = False
+
+        with patch.object(rolls, "roll_normalization", return_value=None):
+            self.controller._run_background_baseline()
+        self.assertEqual(tasks, [])
+
+    def _slides(self, *hashes: str) -> None:
+        """Frames *hashes* on the slide path, the rest negatives."""
+        slide = _slide_config(WorkspaceConfig())
+        self.mock_session_manager.state.current_file_hash = None
+        self.mock_session_manager.config_for_asset.side_effect = lambda f: slide if f["hash"] in hashes else WorkspaceConfig()
+
+    def test_background_run_leaves_slide_frames_out(self):
+        tasks = self._capture_background_runs()
+        self._slides("h2")
+
+        with patch.object(rolls, "roll_normalization", return_value=None):
+            self.controller._run_background_baseline()
+
+        (task,) = tasks
+        self.assertEqual([f.file_info["hash"] for f in task.frames], ["h1", "h3"])
+
+    def test_a_slide_edit_starts_no_background_run(self):
+        tasks = self._capture_background_runs()
+        self._slides("h2")
+        negatives = [f for f in self.mock_session_manager.state.uploaded_files if f["hash"] in ("h1", "h3")]
+        saved = {"frames": ("h1", "h3"), "inputs": self.controller._meter_inputs(negatives)}
+
+        with patch.object(rolls, "roll_normalization", return_value=saved):
+            self.controller._run_background_baseline()
+        self.assertEqual(tasks, [])
+
+    def test_a_roll_of_slides_starts_no_background_run(self):
+        tasks = self._capture_background_runs()
+        self._slides("h1", "h2", "h3")
+
+        with patch.object(rolls, "roll_normalization", return_value=None):
+            self.controller._run_background_baseline()
+        self.assertEqual(tasks, [])
+
+    def test_background_run_measures_again_when_a_frames_crop_or_metering_changed(self):
+        tasks = self._capture_background_runs()
+        frames = [f for f in self.mock_session_manager.state.uploaded_files]
+        current = self.controller._meter_inputs(frames)
+        hashes = tuple(current)
+
+        with patch.object(rolls, "roll_normalization", return_value={"frames": hashes, "inputs": current}):
+            self.controller._run_background_baseline()
+        self.assertEqual(tasks, [])
+
+        stale = {**current, hashes[0]: "a crop ago"}
+        with patch.object(rolls, "roll_normalization", return_value={"frames": hashes, "inputs": stale}):
+            self.controller._run_background_baseline()
+        self.assertEqual(len(tasks), 1)
+        self.assertTrue(self.controller._background_baseline.remeasured)
+
+    def test_a_background_run_that_moves_the_average_says_so(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        base = WorkspaceConfig().process
+        riding = WorkspaceConfig(
+            process=replace(base, use_luma_average=True, locked_floors=(0.2,) * 3, locked_ceils=(0.8,) * 3, baseline_source="roll:roll-1")
+        )
+        self.mock_session_manager.repo.load_file_settings.side_effect = lambda h: riding if h == "h1" else None
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        self.controller._background_baseline = BackgroundBaseline("roll-1", None, ("h1", "h2", "h3"), {}, True)
+        self.controller.set_status = MagicMock()
+
+        with patch.object(rolls, "set_roll_normalization"):
+            self.controller._on_background_baseline((0.1,) * 3, (0.9,) * 3, [], None)
+
+        self.controller.set_status.assert_called_once_with("Roll average measured again: 1 frame took the new average", 4000)
+
+    def test_roll_analysis_makes_use_average_the_rolls_value_and_outliers_keep_their_own(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.repo.load_file_settings.return_value = None
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+
+        with (
+            patch.object(rolls, "set_roll_normalization"),
+            patch.object(rolls, "set_roll_defaults") as defaults,
+            patch.object(rolls, "set_frame_override") as override,
+        ):
+            self.controller._on_normalization_finished((0.1,) * 3, (0.9,) * 3, ["h1"], None)
+
+        defaults.assert_called_once_with(
+            self.mock_session_manager.repo, "roll-1", use_luma_average=True, use_color_average=True, use_cast_average=False
+        )
+        locks = {c.args[2]: c.args[4] for c in override.call_args_list if c.args[3] == "baseline"}
+        self.assertEqual(locks, {"h1": True, "h2": False, "h3": False})
+
+    def test_background_baseline_is_saved_and_turns_no_average_on(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        self.controller._background_baseline = ("roll-1", None, ("h1", "h2", "h3"), {}, False)
+
+        with patch.object(rolls, "set_roll_normalization") as mock_set:
+            self.controller._on_background_baseline((0.1,) * 3, (0.9,) * 3, ["h1"], None)
+
+        mock_set.assert_called_once_with(
+            self.mock_session_manager.repo,
+            "roll-1",
+            (0.1,) * 3,
+            (0.9,) * 3,
+            outliers=("h1",),
+            axis=None,
+            frames=("h1", "h2", "h3"),
+            inputs=ANY,
+        )
+        self.mock_session_manager.repo.save_file_settings.assert_not_called()
+        self.mock_session_manager.update_config.assert_not_called()
+        self.assertFalse(self.controller.measuring_baseline())
+
+    def test_background_baseline_moves_a_frame_riding_the_roll(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        base = WorkspaceConfig().process
+        riding = WorkspaceConfig(
+            process=replace(base, use_luma_average=True, locked_floors=(0.2,) * 3, locked_ceils=(0.8,) * 3, baseline_source="roll:roll-1")
+        )
+        self.mock_session_manager.repo.load_file_settings.side_effect = lambda h: riding if h == "h1" else None
+        self.controller._background_baseline = ("roll-1", None, ("h1", "h2", "h3"), {}, False)
+
+        with patch.object(rolls, "set_roll_normalization"):
+            self.controller._on_background_baseline((0.1,) * 3, (0.9,) * 3, [], None)
+
+        saved = {c.args[0]: c.args[1].process for c in self.mock_session_manager.repo.save_file_settings.call_args_list}
+        self.assertEqual(list(saved), ["h1"])
+        self.assertEqual(saved["h1"].locked_floors, (0.1,) * 3)
+        self.assertTrue(saved["h1"].use_luma_average)
+        self.assertFalse(saved["h1"].use_color_average)
+
+    def test_background_baseline_leaves_a_frame_that_holds_the_same_average(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        base = WorkspaceConfig().process
+        riding = WorkspaceConfig(
+            process=replace(base, use_luma_average=True, locked_floors=(0.1,) * 3, locked_ceils=(0.9,) * 3, baseline_source="roll:roll-1")
+        )
+        self.mock_session_manager.repo.load_file_settings.side_effect = lambda h: riding if h == "h1" else None
+        self.controller._background_baseline = BackgroundBaseline("roll-1", None, ("h1", "h2", "h3"), {}, True)
+
+        with patch.object(rolls, "set_roll_normalization"):
+            self.controller._on_background_baseline((0.1,) * 3, (0.9,) * 3, [], None)
+
+        self.mock_session_manager.repo.save_file_settings.assert_not_called()
+        self.mock_session_manager.frames_edited_offscreen.emit.assert_not_called()
+
+    def test_background_run_measures_a_scene_once_the_roll_is_known(self):
+        tasks = self._capture_background_runs()
+        members = {"h2": (1, "s1", "Woods"), "h3": (1, "s1", "Woods")}
+
+        with (
+            patch.object(rolls, "scene_by_hash", return_value=members),
+            patch.object(rolls, "roll_scenes", return_value=[("s1", {"name": "Woods"})]),
+            patch.object(rolls, "roll_normalization", return_value={"frames": None}),
+            patch.object(rolls, "scene_normalization", return_value=None),
+        ):
+            self.controller._run_background_baseline()
+
+        (task,) = tasks
+        self.assertEqual([f.file_info["hash"] for f in task.frames], ["h2", "h3"])
+        self.assertEqual(self.controller._background_baseline[:3], ("roll-1", "s1", ("h2", "h3")))
+
+    def test_background_scene_baseline_moves_only_the_frames_riding_that_scene(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        base = WorkspaceConfig().process
+
+        def riding(source):
+            return WorkspaceConfig(
+                process=replace(base, use_luma_average=True, locked_floors=(0.2,) * 3, locked_ceils=(0.8,) * 3, baseline_source=source)
+            )
+
+        configs = {"h1": riding("roll:roll-1"), "h3": riding("scene:s1")}
+        self.mock_session_manager.repo.load_file_settings.side_effect = configs.get
+        self.controller._background_baseline = ("roll-1", "s1", ("h2", "h3"), {}, False)
+
+        with (
+            patch.object(rolls, "scene_by_hash", return_value={"h3": (1, "s1", "Woods")}),
+            patch.object(rolls, "set_scene_normalization") as mock_scene,
+        ):
+            self.controller._on_background_baseline((0.1,) * 3, (0.9,) * 3, [], None)
+
+        self.assertEqual(mock_scene.call_args.kwargs["frames"], ("h2", "h3"))
+        saved = {c.args[0]: c.args[1].process for c in self.mock_session_manager.repo.save_file_settings.call_args_list}
+        self.assertEqual(list(saved), ["h3"])
+        self.assertEqual(saved["h3"].locked_floors, (0.1,) * 3)
+
+    def test_turning_an_average_on_takes_the_saved_baseline(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.controller.set_roll_default = MagicMock()
+        found = ({"floors": (0.1,) * 3, "ceils": (0.9,) * 3, "axis": None}, "roll:roll-1")
+
+        with patch.object(rolls, "frame_saved_baseline", return_value=found):
+            self.controller.set_roll_average(use_luma_average=True)
+
+        args, kwargs = self.controller.set_roll_default.call_args
+        self.assertEqual(args, ("baseline",))
+        self.assertTrue(kwargs["use_luma_average"])
+        self.assertIsNone(kwargs["roll_name"])
+        self.assertEqual(kwargs["locked_floors"], (0.1,) * 3)
+        self.assertEqual(kwargs["baseline_source"], "roll:roll-1")
+
+    def test_turning_an_average_on_keeps_a_baseline_taken_from_a_frame(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        cfg = self.mock_session_manager.state.config
+        self.mock_session_manager.state.config = replace(cfg, process=replace(cfg.process, baseline_source="frame:a.tif"))
+        self.controller.set_roll_default = MagicMock()
+
+        with patch.object(rolls, "frame_saved_baseline") as mock_found:
+            self.controller.set_roll_average(use_luma_average=True)
+
+        mock_found.assert_not_called()
+        self.assertNotIn("locked_floors", self.controller.set_roll_default.call_args.kwargs)
+
+    def _average_peek_setup(self, found=True):
+        import numpy as np
+
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.state.preview_raw = np.zeros((4, 4, 3), dtype=np.float32)
+        self.controller.request_render = MagicMock()
+        saved = ({"floors": (0.1,) * 3, "ceils": (0.9,) * 3, "axis": None, "outliers": ()}, "roll:roll-1")
+        return patch.object(rolls, "frame_saved_baseline", return_value=saved if found else None)
+
+    def test_the_average_peek_prints_on_the_roll_baseline_without_an_edit(self):
+        with self._average_peek_setup():
+            self.controller.toggle_average_peek()
+
+        state = self.mock_session_manager.state
+        self.assertTrue(state.average_peek)
+        self.assertEqual(state.average_peek_axes, {"use_luma_average": True, "use_color_average": True, "use_cast_average": False})
+        override = self.controller.request_render.call_args.kwargs["config_override"].process
+        self.assertTrue(override.use_luma_average and override.use_color_average)
+        self.assertEqual(override.locked_floors, (0.1,) * 3)
+        self.assertFalse(state.config.process.use_luma_average)
+        self.mock_session_manager.update_config.assert_not_called()
+
+    def test_the_average_peek_waits_for_a_baseline(self):
+        with self._average_peek_setup(found=False):
+            self.controller.toggle_average_peek()
+        self.assertFalse(self.mock_session_manager.state.average_peek)
+        self.controller.request_render.assert_not_called()
+
+    def test_the_average_peek_follows_the_user_to_the_next_frame(self):
+        with self._average_peek_setup():
+            self.controller.toggle_average_peek()
+            self.controller.set_average_peek_axes(use_color_average=False)
+            self.controller.request_render.reset_mock()
+            self.controller._carry_average_peek()
+
+        state = self.mock_session_manager.state
+        self.assertTrue(state.average_peek)
+        self.assertFalse(state.average_peek_axes["use_color_average"])
+        self.assertIsNotNone(self.controller.request_render.call_args.kwargs["config_override"])
+
+    def test_a_plain_render_on_another_frame_carries_the_peek(self):
+        """Selecting a frame renders before its preview loads; that render is no edit to the peek."""
+        from negpy.desktop.controller import AppController
+
+        with self._average_peek_setup():
+            self.controller.toggle_average_peek()
+            self.controller._carry_average_peek = MagicMock()
+            self.controller.request_render = lambda **kw: AppController.request_render(self.controller, **kw)
+            self.mock_session_manager.state.current_file_hash = "other-frame"
+            self.mock_session_manager.state.current_file_path = None
+            self.controller.request_render()
+
+        self.assertTrue(self.mock_session_manager.state.average_peek)
+        self.controller._carry_average_peek.assert_called_once()
+
+    def test_a_frame_with_no_average_ends_the_peek(self):
+        with self._average_peek_setup():
+            self.controller.toggle_average_peek()
+        self.controller.request_render.reset_mock()
+        with patch.object(rolls, "frame_saved_baseline", return_value=None):
+            self.controller._carry_average_peek()
+
+        self.assertFalse(self.mock_session_manager.state.average_peek)
+        self.assertIsNone(self.controller.request_render.call_args.kwargs.get("config_override"))
+
+    def test_keep_writes_the_peeks_averages_as_one_edit(self):
+        self.controller.set_roll_average = MagicMock()
+        with self._average_peek_setup():
+            self.controller.toggle_average_peek()
+            self.controller.set_average_peek_axes(use_color_average=False)
+            self.controller.keep_average_peek()
+
+        self.assertFalse(self.mock_session_manager.state.average_peek)
+        self.controller.set_roll_average.assert_called_once_with(
+            scope="scene", use_luma_average=True, use_color_average=False, use_cast_average=False
+        )
+
+    def test_the_peek_prints_a_scene_frame_on_the_roll_average_and_applies_it(self):
+        self.controller.set_roll_average = MagicMock()
+        by_scope = {
+            None: ({"floors": (0.2,) * 3, "ceils": (0.8,) * 3, "axis": None, "outliers": ()}, "scene:s1"),
+            "roll": ({"floors": (0.1,) * 3, "ceils": (0.9,) * 3, "axis": None, "outliers": ()}, "roll:roll-1"),
+        }
+        with (
+            self._average_peek_setup(),
+            patch.object(rolls, "frame_saved_baseline", side_effect=lambda _r, _id, _h, scope=None: by_scope.get(scope, by_scope[None])),
+        ):
+            self.controller.toggle_average_peek()
+            self.controller.set_average_peek_scope("roll")
+            override = self.controller.request_render.call_args.kwargs["config_override"].process
+            self.controller.keep_average_peek()
+
+        self.assertEqual(override.baseline_source, "roll:roll-1")
+        self.assertEqual(self.controller.set_roll_average.call_args.kwargs["scope"], "roll")
+
+    def test_use_roll_average_on_the_selection_skips_a_frame_with_no_baseline(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.state.selected_indices = [0, 2]
+        self.mock_session_manager.config_for_asset.return_value = WorkspaceConfig()
+        saved = ({"floors": (0.1,) * 3, "ceils": (0.9,) * 3, "axis": None, "outliers": ()}, "roll:roll-1")
+        msgs = []
+        self.controller.status_message_requested.connect(lambda text, *_: msgs.append(text))
+
+        with patch.object(rolls, "frame_saved_baseline", side_effect=lambda _r, _id, h, _scope=None: saved if h == "h1" else None):
+            self.controller.set_selection_average(True)
+
+        written = {c.args[0]: c.args[1].process for c in self.mock_session_manager.repo.save_file_settings.call_args_list}
+        self.assertEqual(list(written), ["h1"])
+        self.assertTrue(written["h1"].use_luma_average and written["h1"].use_color_average)
+        self.assertFalse(written["h1"].use_cast_average)
+        self.assertEqual(written["h1"].baseline_source, "roll:roll-1")
+        self.assertTrue(any("1 frame" in m for m in msgs))
+
+    def test_use_own_measurement_turns_every_average_off(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        self.mock_session_manager.state.selected_indices = [0]
+        base = WorkspaceConfig()
+        riding = replace(base, process=replace(base.process, use_luma_average=True, use_cast_average=True))
+        self.mock_session_manager.repo.load_file_settings.side_effect = lambda h: riding if h == "h1" else None
+
+        self.controller.set_selection_average(False)
+
+        p = self.mock_session_manager.repo.save_file_settings.call_args.args[1].process
+        self.assertFalse(p.use_luma_average or p.use_color_average or p.use_cast_average)
 
     def test_no_pooled_axis_leaves_cast_average_off(self):
         self.mock_session_manager.repo.load_file_settings.return_value = None
@@ -3832,7 +4798,15 @@ class TestPresetExportSelected(unittest.TestCase):
         self.assertEqual(saved["h1"].process.baseline_source, "scene:s1")
         mock_roll.assert_not_called()
         mock_scene.assert_called_once_with(
-            self.mock_session_manager.repo, "roll-1", "s1", (0.1, 0.1, 0.1), (0.9, 0.9, 0.9), outliers=(), axis=None
+            self.mock_session_manager.repo,
+            "roll-1",
+            "s1",
+            (0.1, 0.1, 0.1),
+            (0.9, 0.9, 0.9),
+            outliers=(),
+            axis=None,
+            frames=("h1", "h3"),
+            inputs=ANY,
         )
         # h2, the active frame, is outside the scene, so its in-memory config is untouched.
         self.mock_session_manager.update_config.assert_not_called()
@@ -3875,6 +4849,31 @@ class TestPresetExportSelected(unittest.TestCase):
 
         self.assertEqual([c.args[2] for c in mock_scene.call_args_list], ["s1", "s2"])
 
+    def test_reanalyze_puts_each_selected_frame_on_fresh_own_bounds(self):
+        """h1 is locked, h2 the open frame and h3 a frame off screen, both following the roll."""
+        emitted = []
+        self.controller.normalization_requested.connect(emitted.append)
+        base = WorkspaceConfig()
+
+        def config(h):
+            proc = replace(base.process, local_floors=(0.1, 0.1, 0.1), local_ceils=(0.9, 0.9, 0.9))
+            proc = replace(proc, use_luma_average=True, use_color_average=True, use_cast_average=True, lock_bounds=h == "h1")
+            return replace(base, process=proc)
+
+        self.mock_session_manager.repo.load_file_settings.return_value = None
+        self.mock_session_manager.state.config = config("h2")
+        self.mock_session_manager.config_for_asset.side_effect = lambda f: config(f["hash"])
+        self.mock_session_manager.state.selected_indices = [0, 1, 2]
+        self.controller.reanalyze_selection()
+
+        self.assertEqual(emitted, [])
+        saved = {c.args[0]: c.args[1].process for c in self.mock_session_manager.repo.save_file_settings.call_args_list}
+        self.assertEqual(set(saved), {"h3"})
+        opened = self.mock_session_manager.update_config.call_args.args[0].process
+        for proc in (saved["h3"], opened):
+            self.assertFalse(proc.use_luma_average or proc.use_color_average or proc.use_cast_average)
+            self.assertFalse(proc.is_local_initialized)
+
     def test_cancel_clears_the_scene_queue(self):
         self.controller._scene_queue = ["s2"]
         self.controller._on_normalization_cancelled()
@@ -3907,6 +4906,128 @@ class TestPresetExportSelected(unittest.TestCase):
             self.controller.request_group_as_scene("Night")
 
         self.assertEqual(fired, [True])
+
+    def test_detect_scenes_measures_frames_outside_scenes_without_asking(self):
+        emitted = []
+        self.controller.normalization_requested.connect(emitted.append)
+        with (
+            patch.object(rolls, "scene_by_hash", return_value={"h2": (1, "s1", "Beach")}),
+            patch.object(self.controller, "_confirm_normalization") as mock_confirm,
+            patch.object(self.controller, "_waits_for_auto_crop", return_value=False),
+        ):
+            self.mock_session_manager.state.active_roll_id = "roll-1"
+            self.controller.request_detect_scenes()
+
+        mock_confirm.assert_not_called()
+        self.assertTrue(emitted[0].detect)
+        self.assertEqual([f.file_info["hash"] for f in emitted[0].frames], ["h1", "h3"])
+
+    def test_detect_scenes_reads_the_frames_in_scan_order_whatever_the_sort(self):
+        """Scan order counts in detection, so a Scene or Date sort must not reorder the frames."""
+        emitted = []
+        self.controller.normalization_requested.connect(emitted.append)
+        self.visible_indices = [2, 1, 0]
+        with (
+            patch.object(rolls, "scene_by_hash", return_value={}),
+            patch.object(self.controller, "_waits_for_auto_crop", return_value=False),
+        ):
+            self.mock_session_manager.state.active_roll_id = "roll-1"
+            self.controller.request_detect_scenes()
+
+        self.assertEqual([f.file_info["name"] for f in emitted[0].frames], ["IMG_0001.cr2", "IMG_0002.cr2", "scan.tif"])
+
+    def test_detected_groups_become_found_scenes_with_free_names(self):
+        self.mock_session_manager.state.active_roll_id = "roll-1"
+        fired = []
+        self.controller.scenes_detected.connect(lambda: fired.append(True))
+        with (
+            patch.object(rolls, "roll_scenes", return_value=[("s1", {"name": "Scene 1"})]),
+            patch.object(rolls, "create_scene") as mock_create,
+        ):
+            self.controller._on_scenes_detected([["h1", "h3"], ["h2"]])
+
+        self.assertEqual(
+            self.mock_session_manager.state.found_scenes,
+            [{"roll": "roll-1", "name": "Scene 2", "hashes": ["h1", "h3"]}, {"roll": "roll-1", "name": "Scene 3", "hashes": ["h2"]}],
+        )
+        mock_create.assert_not_called()
+        self.mock_session_manager.refresh_scene_marks.assert_called_once()
+        self.assertEqual(fired, [True])
+
+    def test_accepting_a_found_scene_groups_it_and_analyzes_it_at_once(self):
+        state = self.mock_session_manager.state
+        state.active_roll_id = "roll-1"
+        state.found_scenes = [
+            {"roll": "roll-1", "name": "Scene 2", "hashes": ["h1", "h3"]},
+            {"roll": "roll-1", "name": "Scene 3", "hashes": ["h2"]},
+        ]
+        emitted = []
+        self.controller.normalization_requested.connect(emitted.append)
+        with (
+            patch.object(rolls, "create_scene", return_value="s2") as mock_create,
+            patch.object(rolls, "scene_by_hash", return_value={"h1": (2, "s2", "Pool"), "h3": (2, "s2", "Pool")}),
+            patch.object(self.controller, "_confirm_normalization") as mock_confirm,
+        ):
+            self.controller.accept_found_scenes({0: "Pool"})
+
+        mock_create.assert_called_once_with(self.mock_session_manager.repo, "roll-1", "Pool", ["h1", "h3"])
+        self.assertEqual([s["name"] for s in state.found_scenes], ["Scene 3"])
+        mock_confirm.assert_not_called()
+        self.assertEqual(self.controller._normalization_scope, "s2")
+        self.assertEqual([f.file_info["hash"] for f in emitted[0].frames], ["h1", "h3"])
+
+    def test_adding_frames_to_a_found_scene_moves_them_out_of_their_old_one(self):
+        state = self.mock_session_manager.state
+        state.found_scenes = [
+            {"roll": "roll-1", "name": "Scene 2", "hashes": ["h1", "h2"]},
+            {"roll": "roll-1", "name": "Scene 3", "hashes": ["h3"]},
+        ]
+        state.selected_indices = [1, 2]
+
+        self.controller.add_to_found_scene(1)
+
+        self.assertEqual([sorted(s["hashes"]) for s in state.found_scenes], [["h1"], ["h2", "h3"]])
+        self.mock_session_manager.refresh_scene_marks.assert_called_once()
+
+    def test_a_found_scene_left_empty_drops_out(self):
+        state = self.mock_session_manager.state
+        state.found_scenes = [
+            {"roll": "roll-1", "name": "Scene 2", "hashes": ["h1"]},
+            {"roll": "roll-1", "name": "Scene 3", "hashes": ["h3"]},
+        ]
+        state.selected_indices = [0]
+
+        self.controller.add_to_found_scene(1)
+
+        self.assertEqual([(s["name"], sorted(s["hashes"])) for s in state.found_scenes], [("Scene 3", ["h1", "h3"])])
+
+    def test_removing_frames_from_found_scenes_leaves_them_with_the_roll(self):
+        state = self.mock_session_manager.state
+        state.found_scenes = [
+            {"roll": "roll-1", "name": "Scene 2", "hashes": ["h1", "h2"]},
+            {"roll": "roll-1", "name": "Scene 3", "hashes": ["h3"]},
+        ]
+        state.selected_indices = [1, 2]
+
+        with patch.object(rolls, "remove_from_scenes") as mock_remove:
+            self.controller.remove_from_found_scene()
+
+        self.assertEqual(state.found_scenes, [{"roll": "roll-1", "name": "Scene 2", "hashes": ["h1"]}])
+        mock_remove.assert_not_called()
+
+    def test_discarding_found_scenes_forgets_them(self):
+        state = self.mock_session_manager.state
+        state.found_scenes = [
+            {"roll": "roll-1", "name": "Scene 2", "hashes": ["h1"]},
+            {"roll": "roll-1", "name": "Scene 3", "hashes": ["h2"]},
+        ]
+
+        with patch.object(rolls, "create_scene") as mock_create:
+            self.controller.discard_found_scenes([1])
+
+        self.assertEqual([s["name"] for s in state.found_scenes], ["Scene 2"])
+        mock_create.assert_not_called()
+        self.mock_session_manager.refresh_scene_marks.assert_called_once()
 
     def test_apply_normalization_roll_is_a_noop_for_an_unanalyzed_roll(self):
         with patch.object(rolls, "roll_normalization", return_value=None):
@@ -3970,6 +5091,27 @@ class TestPresetExportSelected(unittest.TestCase):
         mock_set.assert_called_once_with(self.mock_session_manager.repo, "roll-1", (0.1, 0.2, 0.3), (0.9, 0.8, 0.7))
         mock_apply.assert_called_once_with("roll-1")
 
+    def test_set_roll_baseline_from_frame_takes_its_own_measurement_not_the_average(self):
+        """A frame on the average renders the average; Use This Frame means the frame itself."""
+        cfg = WorkspaceConfig()
+        self.mock_session_manager.state.config = replace(
+            cfg,
+            process=replace(
+                cfg.process,
+                local_floors=(0.1, 0.2, 0.3),
+                local_ceils=(0.9, 0.8, 0.7),
+                locked_floors=(0.4, 0.4, 0.4),
+                locked_ceils=(0.6, 0.6, 0.6),
+                use_luma_average=True,
+                use_color_average=True,
+            ),
+        )
+
+        with patch.object(rolls, "set_roll_normalization") as mock_set, patch.object(self.controller, "apply_normalization_roll"):
+            self.controller.set_roll_baseline_from_frame("roll-1")
+
+        mock_set.assert_called_once_with(self.mock_session_manager.repo, "roll-1", (0.1, 0.2, 0.3), (0.9, 0.8, 0.7))
+
     def test_set_roll_baseline_from_frame_needs_a_metered_frame(self):
         """An unrendered frame has all-zero bounds; writing those would blank the roll."""
         self.mock_session_manager.state.config = WorkspaceConfig()
@@ -3990,13 +5132,15 @@ class TestPresetExportSelected(unittest.TestCase):
 
         self.mock_session_manager.state.active_roll_id = "roll-1"
 
+        state = self.mock_session_manager.state
+        self.mock_session_manager.update_config.side_effect = lambda cfg, **_kw: setattr(state, "config", cfg)
         with (
             patch.object(rolls, "set_frame_override") as mock_lock,
             patch.object(rolls, "frame_override_cards", return_value=set()),
         ):
             self.controller.set_process_mode(ProcessMode.BW)
 
-        mock_lock.assert_called_once_with(self.mock_session_manager.repo, "roll-1", "h2", "film", True)
+        mock_lock.assert_called_once_with(self.mock_session_manager.repo, "roll-1", "h2", "film", True, baseline=ANY)
 
     def test_set_process_mode_does_not_touch_the_roll_without_an_active_roll(self):
         from negpy.features.process.models import ProcessMode
@@ -4025,13 +5169,15 @@ class TestPresetExportSelected(unittest.TestCase):
         self.mock_session_manager.state.active_roll_id = "roll-1"
         self.mock_session_manager.state.config = _slide_config(self.mock_session_manager.state.config)
 
+        state = self.mock_session_manager.state
+        self.mock_session_manager.update_config.side_effect = lambda cfg, **_kw: setattr(state, "config", cfg)
         with (
             patch.object(rolls, "set_frame_override") as mock_lock,
             patch.object(rolls, "frame_override_cards", return_value=set()),
         ):
             self.controller.set_positive_source(True)
 
-        mock_lock.assert_called_once_with(self.mock_session_manager.repo, "roll-1", "h2", "film", True)
+        mock_lock.assert_called_once_with(self.mock_session_manager.repo, "roll-1", "h2", "film", True, baseline=ANY)
 
     def test_set_positive_source_does_not_touch_the_roll_without_an_active_roll(self):
         self.mock_session_manager.state.active_roll_id = None
@@ -4188,18 +5334,43 @@ class TestSessionRestore(unittest.TestCase):
             self.assertEqual(self.controller._pending_scanned_file, b.name)
             self.controller.request_asset_discovery.assert_called_once_with([a.name, b.name], auto_open=True, restore_triplets={})
 
+    def test_restore_session_brings_back_the_sessions_half_frame_choice(self):
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".dng") as a:
+            for saved in (True, False):
+                self._mock_settings_with_rolls([a.name], a.name, {}, session_half_frame=saved)
+                self.controller.restore_session()
+                self.assertIs(self.controller.state.half_frame_loose, saved)
+
     def test_restore_session_no_saved_files_is_noop(self):
         self._mock_settings([], None)
         self.controller.restore_session()
         self.controller.request_asset_discovery.assert_not_called()
 
-    def _mock_settings_with_rolls(self, files, active, rolls_store):
+    def _mock_settings_with_rolls(self, files, active, rolls_store, **saved):
         from negpy.services.assets import rolls
 
         def get(key, default=None):
-            return {"session_files": files, "session_active_path": active, rolls.ROLLS_KEY: rolls_store}.get(key, default)
+            return {"session_files": files, "session_active_path": active, rolls.ROLLS_KEY: rolls_store, **saved}.get(key, default)
 
         self.mock_session_manager.repo.get_global_setting.side_effect = get
+
+    def test_restore_session_reopens_the_saved_roll_with_a_file_from_elsewhere(self):
+        """A folder roll holds only its folder, so the saved roll id, not membership, names it."""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as elsewhere:
+            a, b = os.path.join(folder, "a.dng"), os.path.join(elsewhere, "b.dng")
+            open(a, "w").close()
+            open(b, "w").close()
+            store = {"roll1": {"kind": "folder", "folder_path": folder, "extra_paths": []}}
+            for saved, expected in (("roll1", "roll1"), ("", None), ("deleted-roll", None)):
+                with self.subTest(saved=saved):
+                    self._mock_settings_with_rolls([a, b], a, store, session_active_roll=saved)
+                    self.controller.restore_session()
+                    self.assertEqual(self.controller.state.active_roll_id, expected)
 
     def test_restore_session_recognizes_the_roll_all_restored_paths_belong_to(self):
         import os
@@ -4661,6 +5832,7 @@ class TestBatchAnalysisFiltering(unittest.TestCase):
             self.mock_session_manager.repo.load_file_settings(f["hash"]) or WorkspaceConfig()
         )
 
+        self.mock_session_manager.state.active_roll_id = "roll-1"
         self.mock_session_manager.state.uploaded_files = [
             {"name": "IMG_0001.cr2", "path": "/tmp/IMG_0001.cr2", "hash": "h1"},
             {"name": "IMG_0002.cr2", "path": "/tmp/IMG_0002.cr2", "hash": "h2"},
@@ -4701,6 +5873,23 @@ class TestBatchAnalysisFiltering(unittest.TestCase):
                 thread.wait()
         del self.controller
         gc.collect()
+
+    def test_analysis_without_a_roll_runs_nothing_and_says_why(self):
+        self.mock_session_manager.state.active_roll_id = None
+        messages = []
+        self.controller.status_message_requested.connect(lambda text, *_: messages.append(text))
+        for request in (
+            self.controller.request_batch_normalization,
+            self.controller.request_detect_scenes,
+            self.controller.request_analyze_all_scenes,
+            lambda: self.controller.request_scene_analysis("s1"),
+        ):
+            request()
+        self.assertEqual(self.emitted, [])
+        self.assertEqual(
+            messages,
+            ["Open or save a roll to use Roll Analysis."] + ["Open or save a roll to use scenes."] * 3,
+        )
 
     def test_analysis_respects_filter(self):
         self.visible_indices = [0, 1]  # only IMG_*
@@ -4760,22 +5949,13 @@ class TestContactSheetOutputDir(unittest.TestCase):
         del self.controller
         gc.collect()
 
-    def test_custom_path_wins_over_export_destination(self):
-        export = ExportConfig(
-            contact_sheet_output_path="/custom/contact",
-            output_mode=ExportPresetOutputMode.SAME_AS_SOURCE,
-        )
-        self.controller.state.config = replace(self.controller.state.config, export=export)
-        out = self.controller._contact_sheet_output_dir(self.visible_files)
-        self.assertEqual(out, "/custom/contact")
-
     def test_empty_path_uses_source_folder_when_same_as_source(self):
         export = ExportConfig(
             contact_sheet_output_path="",
             output_mode=ExportPresetOutputMode.SAME_AS_SOURCE,
         )
         self.controller.state.config = replace(self.controller.state.config, export=export)
-        out = self.controller._contact_sheet_output_dir(self.visible_files)
+        out = self.controller._contact_sheet_default_dir(self.visible_files)
         self.assertEqual(out, "/rolls/frame")
 
     def test_empty_path_uses_export_path_when_absolute(self):
@@ -4785,94 +5965,30 @@ class TestContactSheetOutputDir(unittest.TestCase):
             export_path="/home/user/NegPy/export",
         )
         self.controller.state.config = replace(self.controller.state.config, export=export)
-        out = self.controller._contact_sheet_output_dir(self.visible_files)
+        out = self.controller._contact_sheet_default_dir(self.visible_files)
         self.assertEqual(out, "/home/user/NegPy/export")
-
-    def test_whitespace_only_path_falls_back_to_export_rules(self):
-        export = ExportConfig(
-            contact_sheet_output_path="   ",
-            output_mode=ExportPresetOutputMode.SAME_AS_SOURCE,
-        )
-        self.controller.state.config = replace(self.controller.state.config, export=export)
-        out = self.controller._contact_sheet_output_dir(self.visible_files)
-        self.assertEqual(out, "/rolls/frame")
 
     def _dict_repo(self) -> None:
         store: dict = {}
         self.controller.session.repo.get_global_setting.side_effect = lambda key, default=None: store.get(key, default)
         self.controller.session.repo.save_global_setting.side_effect = lambda key, value: store.__setitem__(key, value)
 
-    def test_subfolder_of_source_redirects_a_virtual_roll_with_no_folder(self):
-        """A virtual roll's files share no folder to build a subfolder under, so
-        Subfolder of Source gathers them under the data folder instead."""
-        from negpy.kernel.system.paths import get_default_user_dir
-        from negpy.services.assets.rolls import create_virtual_roll
+    def test_subfolder_of_source_follows_the_first_frame_whatever_roll_is_open(self):
+        """The sheet goes under its first frame's own folder in a virtual roll, a folder roll or none."""
+        from negpy.services.assets.rolls import create_virtual_roll, recognize_folder
 
         self._dict_repo()
-        roll_id = create_virtual_roll(self.controller.session.repo, "Portra 400", ["/a.nef", "/b.nef"])
-        self.controller.state.active_roll_id = roll_id
+        repo = self.controller.session.repo
         export = ExportConfig(output_mode=ExportPresetOutputMode.SUBFOLDER_OF_SOURCE, output_subfolder="export")
         self.controller.state.config = replace(self.controller.state.config, export=export)
-
-        out = self.controller._contact_sheet_output_dir(self.visible_files)
-
-        self.assertEqual(out, os.path.join(get_default_user_dir(), "Portra 400", "export"))
-
-    def test_subfolder_of_source_keeps_per_file_resolution_for_a_folder_roll(self):
-        """A folder roll's own folder is already the roll's folder, so it resolves
-        exactly as it would with no roll at all."""
-        from negpy.services.assets.rolls import recognize_folder
-
-        self._dict_repo()
-        roll_id = recognize_folder(self.controller.session.repo, "/rolls/frame")
-        self.controller.state.active_roll_id = roll_id
-        export = ExportConfig(output_mode=ExportPresetOutputMode.SUBFOLDER_OF_SOURCE, output_subfolder="export")
-        self.controller.state.config = replace(self.controller.state.config, export=export)
-
-        out = self.controller._contact_sheet_output_dir(self.visible_files)
-
-        self.assertEqual(out, os.path.join("/rolls/frame", "export"))
-
-    def test_subfolder_of_source_with_no_active_roll_resolves_per_file(self):
-        self._dict_repo()
-        export = ExportConfig(output_mode=ExportPresetOutputMode.SUBFOLDER_OF_SOURCE, output_subfolder="export")
-        self.controller.state.config = replace(self.controller.state.config, export=export)
-
-        out = self.controller._contact_sheet_output_dir(self.visible_files)
-
-        self.assertEqual(out, os.path.join("/rolls/frame", "export"))
-
-    def test_virtual_roll_redirect_warns_once(self):
-        from negpy.services.assets.rolls import create_virtual_roll
-
-        self._dict_repo()
-        roll_id = create_virtual_roll(self.controller.session.repo, "Portra 400", ["/a.nef", "/b.nef"])
-        self.controller.state.active_roll_id = roll_id
-        export = ExportConfig(output_mode=ExportPresetOutputMode.SUBFOLDER_OF_SOURCE, output_subfolder="export")
-        self.controller.state.config = replace(self.controller.state.config, export=export)
-
-        msgs = []
-        self.controller.status_message_requested.connect(lambda text, _ms, kind: msgs.append((text, kind)))
-        self.controller._contact_sheet_output_dir(self.visible_files)
-
-        self.assertEqual(len(msgs), 1)
-        self.assertEqual(msgs[0][1], "warning")
-        self.assertIn("Portra 400", msgs[0][0])
-
-    def test_folder_roll_does_not_warn(self):
-        from negpy.services.assets.rolls import recognize_folder
-
-        self._dict_repo()
-        roll_id = recognize_folder(self.controller.session.repo, "/rolls/frame")
-        self.controller.state.active_roll_id = roll_id
-        export = ExportConfig(output_mode=ExportPresetOutputMode.SUBFOLDER_OF_SOURCE, output_subfolder="export")
-        self.controller.state.config = replace(self.controller.state.config, export=export)
-
-        msgs = []
-        self.controller.status_message_requested.connect(lambda text, _ms, kind: msgs.append((text, kind)))
-        self.controller._contact_sheet_output_dir(self.visible_files)
-
-        self.assertEqual(msgs, [])
+        for label, roll_id in (
+            ("virtual", create_virtual_roll(repo, "Portra 400", ["/a.nef", "/b.nef"])),
+            ("folder", recognize_folder(repo, "/rolls/frame")),
+            ("none", None),
+        ):
+            with self.subTest(roll=label):
+                self.controller.state.active_roll_id = roll_id
+                self.assertEqual(self.controller._contact_sheet_default_dir(self.visible_files), os.path.join("/rolls/frame", "export"))
 
 
 class TestRetouchPersistence(unittest.TestCase):
@@ -5314,6 +6430,27 @@ class TestEmbeddedPeek(unittest.TestCase):
         self.assertFalse(self.controller.state.embedded_peek)
         self.assertEqual(seen, [False], "the menu item must not stay checked on a file with no preview")
 
+    def _pick_profile(self, film_scanner, **kwargs):
+        from negpy.services.assets.flatfield import FlatFieldProfile, FlatFieldProfiles
+
+        repo = self.mock_session_manager.repo
+        repo.save_global_setting.reset_mock()
+        self.mock_session_manager.film_scanner_file.return_value = film_scanner
+        self.controller.set_roll_default = MagicMock()
+        with patch.object(FlatFieldProfiles, "get", return_value=FlatFieldProfile("ff-120", "120", 0.0, "")):
+            self.controller.set_active_flatfield_profile("ff-120", **kwargs)
+        self.controller.set_roll_default.assert_called_once_with("flatfield", profile_id="ff-120", apply=True)
+        return repo.save_global_setting.call_args_list
+
+    def test_a_camera_frame_sets_the_last_chosen_profile(self):
+        self.assertEqual(self._pick_profile(False), [call("flatfield_active_profile", "ff-120")])
+
+    def test_a_film_scanner_frame_leaves_the_last_chosen_profile(self):
+        self.assertEqual(self._pick_profile(True), [])
+
+    def test_a_capture_sets_the_last_chosen_profile_from_any_frame(self):
+        self.assertEqual(self._pick_profile(True, remember=True), [call("flatfield_active_profile", "ff-120")])
+
     def test_the_peeks_are_mutually_exclusive(self):
         with patch("negpy.desktop.controller.PreviewManager.try_splash_preview", return_value=(self._preview(), (8, 6))):
             self.controller.state.negative_peek = True
@@ -5523,6 +6660,39 @@ class TestFlatFieldPeek(unittest.TestCase):
         self._select(None)
         self.controller.toggle_flatfield_peek(force=True)
         self.assertFalse(self.controller.state.flatfield_peek)
+
+    def test_a_missing_profile_says_so_like_no_profile(self):
+        from dataclasses import replace
+
+        from negpy.features.flatfield.models import FlatFieldConfig
+        from negpy.services.assets.flatfield import FlatFieldProfiles
+
+        state = self.controller.state
+        state.config = replace(state.config, flatfield=FlatFieldConfig(apply=True, profile_id="deleted"))
+        self.controller.set_status = MagicMock()
+        with patch.object(FlatFieldProfiles, "get", return_value=None):
+            self.controller.toggle_flatfield_peek(force=True)
+        self.assertFalse(state.flatfield_peek)
+        self.assertIn("Choose a Flat Field profile", self.controller.set_status.call_args.args[0])
+
+    def test_deleting_the_frames_own_profile_gives_it_the_last_chosen_one(self):
+        from dataclasses import replace
+
+        from negpy.features.flatfield.models import FlatFieldConfig
+        from negpy.services.assets.flatfield import FlatFieldProfile, FlatFieldProfiles
+
+        state = self.controller.state
+        state.config = replace(state.config, flatfield=FlatFieldConfig(apply=True, profile_id="ff-120"))
+        self.mock_session_manager.repo.get_global_setting.side_effect = lambda key, default=None: (
+            "ff-35" if key == "flatfield_active_profile" else default
+        )
+        self.controller.set_roll_default = MagicMock()
+        with (
+            patch.object(FlatFieldProfiles, "delete"),
+            patch.object(FlatFieldProfiles, "get", return_value=FlatFieldProfile("ff-35", "35mm", 0.0, "")),
+        ):
+            self.controller.delete_flatfield_profile("ff-120")
+        self.controller.set_roll_default.assert_called_once_with("flatfield", profile_id="ff-35")
 
     def test_the_peeks_are_mutually_exclusive(self):
         self._select(self._stored())
@@ -6828,18 +7998,310 @@ class TestLibrarySearch(unittest.TestCase):
 
         self.assertEqual(saved_rolls(self.controller.session.repo), {})
 
-    def test_open_roll_loads_a_folder_rolls_own_and_extra_paths(self):
+    def test_open_roll_with_a_missing_folder_asks_to_locate_it(self):
         self._dict_repo()
-        from negpy.services.assets.rolls import add_extra_members, recognize_folder
+        from negpy.services.assets.rolls import recognize_folder
 
-        roll_id = recognize_folder(self.controller.session.repo, "/photos/roll_a")
-        add_extra_members(self.controller.session.repo, roll_id, ["/elsewhere/c.nef"])
+        roll_id = recognize_folder(self.controller.session.repo, "/photos/renamed_away")
+        missing = []
+        self.controller.roll_folder_missing.connect(missing.append)
 
         with patch.object(self.controller, "request_asset_discovery") as discovery:
             self.controller.open_roll(roll_id)
 
-        discovery.assert_called_once_with(["/photos/roll_a", "/elsewhere/c.nef"], auto_open=True, replace_existing=True)
+        self.assertEqual(missing, [roll_id])
+        discovery.assert_not_called()
+
+    def test_open_virtual_roll_whose_frames_are_all_gone_asks_to_locate_them(self):
+        self._dict_repo()
+        from negpy.services.assets.rolls import create_virtual_roll
+
+        roll_id = create_virtual_roll(self.controller.session.repo, "picks", ["/photos/gone/a.tif"])
+        missing = []
+        self.controller.roll_folder_missing.connect(missing.append)
+
+        with patch.object(self.controller, "request_asset_discovery") as discovery:
+            self.controller.open_roll(roll_id)
+
+        self.assertEqual(missing, [roll_id])
+        discovery.assert_not_called()
+
+    def test_remove_missing_frames_drops_only_the_gone_files_and_their_forks(self):
+        self._dict_repo()
+        import os
+        import tempfile
+
+        from negpy.services.assets.rolls import create_virtual_roll, roll_for_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            here = os.path.join(tmp, "a.tif")
+            open(here, "wb").close()
+            gone = os.path.join(tmp, "gone", "b.tif")
+            repo = self.controller.session.repo
+            roll_id = create_virtual_roll(repo, "picks", [here, gone])
+            repo.file_hashes_for_path = lambda p: ["hb", "hb#1#roll:" + roll_id] if p == gone else []
+            repo.delete_file_settings = MagicMock()
+            with patch("negpy.desktop.controller.rolls.remove_members", wraps=rolls.remove_members) as remove:
+                self.assertEqual(self.controller.remove_missing_frames(roll_id), 1)
+
+            remove.assert_called_once_with(repo, roll_id, [gone], ["hb", "hb#1"])
+            self.assertEqual(roll_for_id(repo, roll_id)["member_paths"], [here])
+            self.assertEqual(self.controller.remove_missing_frames(roll_id), 0)
+
+    def test_relinking_a_virtual_rolls_folders_moves_the_deepest_first_and_opens_it(self):
+        self._dict_repo()
+        with (
+            patch.object(self.controller, "open_roll") as reopen,
+            patch("negpy.desktop.controller.rehome_path_prefix") as rehome,
+        ):
+            self.controller.relink_member_folders("r1", [("/s/2024", "/a/2024"), ("/s/2024/rejects", "/b/rejects")])
+
+        self.assertEqual([c.args[1:] for c in rehome.call_args_list], [("/s/2024/rejects", "/b/rejects"), ("/s/2024", "/a/2024")])
+        reopen.assert_called_once_with("r1")
+
+    def test_relinking_the_open_roll_repoints_its_frames_without_reopening(self):
+        self._dict_repo()
+        import os
+        import tempfile
+
+        from negpy.services.assets.rolls import recognize_folder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.controller.session.repo
+            roll_id = recognize_folder(repo, os.path.join(tmp, "gone"))
+            self.controller.state.active_roll_id = roll_id
+            self.controller.state.uploaded_files = [{"path": os.path.join(tmp, "gone", "a.tif")}]
+            with (
+                patch.object(self.controller, "open_roll") as reopen,
+                patch.object(self.controller.session, "rehome_folder_paths") as rehome,
+                patch("negpy.desktop.controller.relink_folder_roll", return_value=(os.path.join(tmp, "gone"), "")),
+            ):
+                self.assertEqual(self.controller.relink_roll(roll_id, tmp), "")
+
+        rehome.assert_called_once()
+        reopen.assert_not_called()
+
+    def test_relinking_a_closed_roll_opens_it_and_a_failure_returns_its_reason(self):
+        self._dict_repo()
+        with (
+            patch.object(self.controller, "open_roll") as reopen,
+            patch("negpy.desktop.controller.relink_folder_roll", return_value=("/old", "")),
+        ):
+            self.assertEqual(self.controller.relink_roll("r1", "/new"), "")
+        reopen.assert_called_once_with("r1")
+
+        with (
+            patch.object(self.controller, "open_roll") as reopen,
+            patch("negpy.desktop.controller.relink_folder_roll", return_value=(None, "folder_taken")),
+        ):
+            self.assertEqual(self.controller.relink_roll("r1", "/new"), "folder_taken")
+        reopen.assert_not_called()
+
+    @patch("negpy.desktop.controller.os.path.isdir", new=lambda _path: True)
+    def test_open_roll_walks_only_a_folder_rolls_folder(self):
+        """extra_paths from an older version are ignored."""
+        self._dict_repo()
+        from negpy.services.assets.rolls import ROLLS_KEY, recognize_folder
+
+        repo = self.controller.session.repo
+        roll_id = recognize_folder(repo, "/photos/roll_a")
+        store = dict(repo.get_global_setting(ROLLS_KEY))
+        store[roll_id] = {**store[roll_id], "extra_paths": ["/elsewhere/c.nef"]}
+        repo.save_global_setting(ROLLS_KEY, store)
+
+        with patch.object(self.controller, "request_asset_discovery") as discovery:
+            self.controller.open_roll(roll_id)
+
+        discovery.assert_called_once_with(["/photos/roll_a"], auto_open=True, replace_existing=True)
         self.assertEqual(self.controller.state.active_roll_id, roll_id)
+
+    @patch("negpy.desktop.controller.os.path.isdir", new=lambda _path: True)
+    def test_a_folder_roll_that_held_files_from_other_folders_says_so_once(self):
+        self._dict_repo()
+        from negpy.services.assets.rolls import ROLLS_KEY, recognize_folder
+
+        repo = self.controller.session.repo
+        with tempfile.TemporaryDirectory() as other:
+            extra = os.path.join(other, "c.nef")
+            open(extra, "w").close()
+            roll_id = recognize_folder(repo, "/photos/roll_a")
+            store = dict(repo.get_global_setting(ROLLS_KEY))
+            store[roll_id] = {**store[roll_id], "name": "500T", "extra_paths": [extra, "/gone/d.nef"]}
+            repo.save_global_setting(ROLLS_KEY, store)
+
+            for click_load in (True, False):
+                with (
+                    patch.object(self.controller, "request_asset_discovery") as discovery,
+                    patch("negpy.desktop.controller.QMessageBox") as box_class,
+                ):
+                    box = box_class.return_value
+                    load = MagicMock()
+                    box.addButton.side_effect = [load, MagicMock()]
+                    box.clickedButton.return_value = load if click_load else None
+                    self.controller.open_roll(roll_id)
+                    self.controller._show_extras_notice()
+                if click_load:
+                    body = box_class.call_args.args[2]
+                    self.assertTrue(body.startswith("“500T” held 1 frame from other folders."), body)
+                    discovery.assert_called_with([extra], auto_open=True, user_add=True)
+                else:
+                    box_class.assert_not_called()
+                    self.assertEqual(discovery.call_count, 1, "only the open's own discovery, no notice the second time")
+
+    def test_files_added_to_an_open_folder_roll_from_another_folder_stay_out_of_it(self):
+        """An open virtual roll gains what is added; a folder roll gains nothing."""
+        self._dict_repo()
+        from negpy.services.assets.rolls import create_virtual_roll, recognize_folder, roll_for_id
+
+        repo = self.controller.session.repo
+        folder_roll = recognize_folder(repo, "/photos/roll_a")
+        virtual_roll = create_virtual_roll(repo, "Picks", ["/a.nef"])
+        self.controller.generate_missing_thumbnails = MagicMock()
+        for roll_id in (folder_roll, virtual_roll):
+            self.controller.state.active_roll_id = roll_id
+            self.controller._replace_after_discovery = False
+            self.controller._on_discovery_finished([{"name": "c", "path": f"/elsewhere/{roll_id}.nef", "hash": roll_id}])
+
+        self.assertEqual(roll_for_id(repo, folder_roll)["extra_paths"], [])
+        self.assertEqual(roll_for_id(repo, virtual_roll)["member_paths"], ["/a.nef", f"/elsewhere/{virtual_roll}.nef"])
+
+    def test_save_to_folder_roll_applies_to_loose_frames_of_one_folder_without_a_roll(self):
+        self._dict_repo()
+        from negpy.services.assets.rolls import recognize_folder, roll_for_id
+
+        repo = self.controller.session.repo
+        with tempfile.TemporaryDirectory() as root:
+            a, b = os.path.join(root, "500T"), os.path.join(root, "B")
+            for folder, names in ((a, ("a1.tif", "a2.tif", "a3.tif")), (b, ("b1.tif",))):
+                os.makedirs(folder)
+                for n in names:
+                    open(os.path.join(folder, n), "w").close()
+            frame = lambda folder, n: {"name": n, "path": os.path.join(folder, n), "hash": n}  # noqa: E731
+            self.controller.state.active_roll_id = None
+            self.controller.state.duplicate_paths = set()
+
+            self.controller.state.uploaded_files = [frame(a, "a1.tif"), frame(b, "b1.tif")]
+            choice, reason = self.controller.save_choice()
+            self.assertEqual(choice, "blocked")
+            self.assertIn("more than one folder", reason)
+
+            self.controller.state.uploaded_files = [frame(a, "a1.tif"), frame(a, "a2.tif")]
+            self.controller.state.duplicate_paths = {os.path.join(b, "b1.tif")}
+            self.assertEqual(self.controller.save_choice()[0], "ready", "a duplicate turned away from another folder does not count")
+            self.controller.state.duplicate_paths = set()
+            synced = []
+            self.controller.config_updated.connect(lambda: synced.append(self.controller.state.active_roll_id))
+            with patch.object(self.controller.session, "persist_session") as persist, patch.object(self.controller, "set_status") as status:
+                roll_id = self.controller.save_to_folder_roll()
+            self.assertEqual(synced, [roll_id], "the cards resync to show the new roll")
+            entry = roll_for_id(repo, roll_id)
+            self.assertEqual((entry["kind"], entry["name"]), ("folder", "500T"))
+            self.assertEqual(entry["excluded_paths"], [os.path.join(a, "a3.tif")])
+            self.assertEqual(self.controller.state.active_roll_id, roll_id)
+            persist.assert_called_once()
+            status.assert_called_with("Saved as folder roll “500T”", 3000)
+            self.assertEqual(self.controller.save_choice(), ("hidden", ""), "a roll is open now")
+
+            self.controller.state.active_roll_id = None
+            other = recognize_folder(repo, b, name="B roll")
+            self.controller.state.uploaded_files = [frame(b, "b1.tif")]
+            self.assertEqual(self.controller.save_choice(), ("blocked", "“B roll” is already a folder roll, so open it from the Library."))
+            with patch.object(self.controller, "set_status") as status:
+                self.assertIsNone(self.controller.save_to_folder_roll())
+            status.assert_called_once()
+            self.assertEqual(self.controller.state.active_roll_id, None)
+            self.assertEqual(roll_for_id(repo, other).get("excluded_paths", []), [])
+
+    def test_save_to_folder_roll_converts_a_virtual_roll_of_one_folder_in_place(self):
+        self._dict_repo()
+        from negpy.services.assets.composites import remember_composites
+        from negpy.services.assets.rolls import create_virtual_roll, roll_for_id
+
+        repo = self.controller.session.repo
+        with tempfile.TemporaryDirectory() as root:
+            a, b = os.path.join(root, "500T"), os.path.join(root, "B")
+            for folder, names in ((a, ("a1.tif", "a2.tif", "a3.tif", "a4.tif")), (b, ("b1.tif",))):
+                os.makedirs(folder)
+                for n in names:
+                    open(os.path.join(folder, n), "w").close()
+            path = lambda folder, n: os.path.join(folder, n)  # noqa: E731
+            stitch = {"path": path(a, "a1.tif"), "hash": "s1", "stitch_paths": (path(a, "a1.tif"), path(a, "a2.tif"))}
+            remember_composites(repo, [{**stitch, "stitch_transforms": [], "stitch_canvas": [1, 1], "stitch_sizes": []}])
+            picks = create_virtual_roll(repo, "Picks", [path(a, "a1.tif"), path(a, "a3.tif"), path(a, "gone.tif")])
+            spans = create_virtual_roll(repo, "Spans", [path(a, "a1.tif"), path(b, "b1.tif")])
+            self.controller.state.active_roll_id = None
+
+            self.assertEqual(self.controller.save_choice(picks), ("ready", ""))
+            self.assertEqual(self.controller.save_choice(spans)[0], "blocked")
+            with patch.object(self.controller, "set_status") as status:
+                self.assertEqual(self.controller.save_to_folder_roll(picks), picks)
+            entry = roll_for_id(repo, picks)
+            self.assertEqual((entry["kind"], entry["name"]), ("folder", "500T"))
+            self.assertEqual(entry["excluded_paths"], [path(a, "a4.tif")], "a stitch part stays in the roll")
+            self.assertIn("1 file no longer on disk left the roll", status.call_args.args[0])
+            self.assertEqual(self.controller.save_choice(picks), ("hidden", ""))
+
+            other = create_virtual_roll(repo, "Again", [path(a, "a3.tif")])
+            self.assertEqual(
+                self.controller.save_choice(other), ("blocked", "“500T” is already a folder roll, so open it from the Library.")
+            )
+
+    def test_restore_removed_frames_brings_them_back_and_loads_them_in_the_open_roll(self):
+        self._dict_repo()
+        from negpy.services.assets.rolls import recognize_folder, remove_members, roll_for_id
+
+        repo = self.controller.session.repo
+        with tempfile.TemporaryDirectory() as folder:
+            frames = [os.path.join(folder, f"{n}.tif") for n in (1, 2)]
+            for path in frames:
+                open(path, "w").close()
+            roll_id = recognize_folder(repo, folder)
+            self.controller.rgb_scan_mode_for_roll = MagicMock(return_value=False)
+            for active in (None, roll_id):
+                with self.subTest(open=bool(active)):
+                    remove_members(repo, roll_id, frames, [])
+                    self.assertEqual(self.controller.removed_frame_count(roll_id), 2)
+                    self.controller.state.active_roll_id = active
+                    with patch.object(self.controller, "request_asset_discovery") as discovery:
+                        self.controller.restore_removed_frames(roll_id)
+                    self.assertEqual(roll_for_id(repo, roll_id)["excluded_paths"], [])
+                    self.assertEqual(self.controller.removed_frame_count(roll_id), 0)
+                    if active:
+                        discovery.assert_called_once_with(frames)
+                    else:
+                        discovery.assert_not_called()
+
+    def test_a_user_add_to_a_folder_roll_says_what_stays_for_this_session(self):
+        self._dict_repo()
+        from negpy.services.assets.rolls import recognize_folder, remove_members, rename_roll
+
+        repo = self.controller.session.repo
+        roll_id = recognize_folder(repo, "/photos/roll_a")
+        rename_roll(repo, roll_id, "500T")
+        remove_members(repo, roll_id, ["/photos/roll_a/1.nef"], [])
+        self.controller.generate_missing_thumbnails = MagicMock()
+        cases = (
+            ([], ["/elsewhere/c.nef", "/elsewhere/d.nef"], True, "Loaded 2 frames for this session only."),
+            (["/photos/roll_a/1.nef"], ["/elsewhere/e.nef"], True, "Added 1 frame to “500T”. Loaded 1 frame"),
+            ([], ["/elsewhere/f.nef"], False, None),
+            ([], ["/photos/roll_a/2.nef"], True, None),
+        )
+        for own, outside, user_add, message in cases:
+            with self.subTest(outside=outside, user_add=user_add):
+                self.controller.state.active_roll_id = roll_id
+                self.controller._replace_after_discovery = False
+                self.controller._user_add_after_discovery = user_add
+                assets = [{"name": os.path.basename(p), "path": p, "hash": p} for p in (*own, *outside)]
+                with patch.object(self.controller, "set_status") as status:
+                    self.controller._on_discovery_finished(assets)
+                notes = [c.args[0] for c in status.call_args_list if "this session only" in c.args[0]]
+                if message is None:
+                    self.assertEqual(notes, [])
+                else:
+                    self.assertEqual(len(notes), 1)
+                    self.assertTrue(notes[0].startswith(message), notes[0])
+                    self.assertIn("Save as Virtual Roll…", notes[0])
+                self.assertFalse(self.controller._user_add_after_discovery)
 
     def test_open_roll_loads_a_virtual_rolls_member_paths(self):
         self._dict_repo()
@@ -6857,6 +8319,100 @@ class TestLibrarySearch(unittest.TestCase):
         with patch.object(self.controller, "request_asset_discovery") as discovery:
             self.controller.open_roll("not-a-real-id")
         discovery.assert_not_called()
+
+    def test_save_as_roll_starts_from_the_open_rolls_settings(self):
+        """The frames look the same in the new roll: its modes, defaults and their locks."""
+        self._dict_repo()
+        from negpy.services.assets import rolls
+
+        repo = self.controller.session.repo
+        source = rolls.recognize_folder(repo, "/photos/portra")
+        rolls.set_roll_defaults(repo, source, film_stock_id="portra400")
+        rolls.add_frame_seed(repo, source, cast_removal_strength=0.5)
+        rolls.set_frame_override(repo, source, "h12", "film", True)
+        rolls.set_frame_override(repo, source, "h99", "film", True)
+        rolls.set_roll_normalization(repo, source, (0.1, 0.1, 0.1), (0.9, 0.9, 0.9))
+        rolls.create_scene(repo, source, "Beach", ["h12"])
+        repo.save_global_setting("half_frame_mode_by_roll", {source: True})
+        repo.save_global_setting("rgbscan_mode_by_roll", {source: True})
+        self.controller.state.active_roll_id = source
+        self.controller.state.uploaded_files = [
+            {"path": "/photos/portra/12.tif", "hash": f"h12#roll:{source}"},
+            {"path": "/photos/portra/13.tif", "hash": "h13"},
+        ]
+
+        roll_id = self.controller.create_roll_from_session("Portra picks")
+
+        entry = rolls.roll_for_id(repo, roll_id)
+        self.assertEqual(entry["defaults"], {"film_stock_id": "portra400"})
+        self.assertEqual(entry["frame_seed"], {"cast_removal_strength": 0.5})
+        self.assertEqual(entry["frame_overrides"], {"h12": ["film"]})
+        self.assertNotIn("normalization", entry)
+        self.assertNotIn("scenes", entry)
+        self.assertTrue(self.controller.half_frame_mode_for_roll(roll_id))
+        self.assertTrue(self.controller.rgb_scan_mode_for_roll(roll_id))
+
+    def test_save_as_roll_carries_each_frames_edit_made_only_in_the_open_roll(self):
+        """A frame edited independently in the open roll keeps that edit, and its look, in the new roll."""
+        self._dict_repo()
+        from negpy.services.assets import rolls
+
+        repo = self.controller.session.repo
+        source = rolls.recognize_folder(repo, "/photos/portra")
+        rolls.fork_edit(repo, source, "h1", "/photos/portra/1.tif", WorkspaceConfig())
+        self.controller.state.active_roll_id = source
+        self.controller.state.current_file_hash = "h2"
+        self.controller.state.uploaded_files = [
+            {"path": "/photos/portra/1.tif", "hash": rolls.roll_edit_hash("h1", source)},
+            {"path": "/photos/portra/2.tif", "hash": "h2"},
+        ]
+        own_edit = WorkspaceConfig()
+        self.controller.session.config_for_asset = MagicMock(return_value=own_edit)
+        repo.save_file_settings.reset_mock()
+
+        roll_id = self.controller.create_roll_from_session("Portra picks")
+
+        self.controller.session.save_active_edit.assert_called_once()
+        self.assertEqual(self.controller.state.uploaded_files[0]["hash"], rolls.roll_edit_hash("h1", roll_id))
+        self.assertEqual(self.controller.state.uploaded_files[1]["hash"], "h2")
+        self.assertTrue(rolls.is_forked(repo, roll_id, "h1"))
+        repo.save_file_settings.assert_called_once_with(rolls.roll_edit_hash("h1", roll_id), own_edit, file_path="/photos/portra/1.tif")
+
+    def test_save_as_roll_saves_the_open_roll_with_the_session(self):
+        self._dict_repo()
+        self.controller.state.active_roll_id = None
+        self.controller.state.uploaded_files = [{"path": "/a.nef", "hash": "h1"}]
+        self.controller.session.persist_session = MagicMock()
+
+        self.controller.create_roll_from_session("Picks")
+
+        self.controller.session.persist_session.assert_called_once()
+
+    def test_save_as_roll_from_search_results_keeps_half_frame_only_when_every_frame_is_a_half(self):
+        self._dict_repo()
+        self.controller.state.active_roll_id = None
+        self.controller.state.half_frame_loose = False
+        halves = [{"path": "/r/a.nef", "hash": "h1#1", "half": 1}, {"path": "/r/a.nef", "hash": "h1#2", "half": 2}]
+        for loaded, expected in ((halves, True), (halves + [{"path": "/x/b.nef", "hash": "h2"}], False)):
+            with self.subTest(whole_frames=len(loaded) - 2):
+                self.controller.state.active_roll_id = None
+                self.controller.state.uploaded_files = list(loaded)
+                roll_id = self.controller.create_roll_from_session("Picks")
+                self.assertIs(self.controller.half_frame_mode_for_roll(roll_id), expected)
+
+    def test_save_as_roll_with_no_roll_open_takes_the_no_roll_modes(self):
+        self._dict_repo()
+        from negpy.services.assets import rolls
+
+        repo = self.controller.session.repo
+        self.controller.state.half_frame_loose = True
+        self.controller.state.active_roll_id = None
+        self.controller.state.uploaded_files = [{"path": "/a.nef", "hash": "h1"}]
+
+        roll_id = self.controller.create_roll_from_session("Picks")
+
+        self.assertTrue(self.controller.half_frame_mode_for_roll(roll_id))
+        self.assertNotIn("defaults", rolls.roll_for_id(repo, roll_id))
 
     def test_create_roll_from_session_saves_the_loaded_paths(self):
         self._dict_repo()

@@ -11,8 +11,8 @@ import threading
 
 import pytest
 
-from negpy.infrastructure.capture import lento_dock
-from negpy.infrastructure.capture.lento_dock import LentoDock, parse_event
+from negpy.infrastructure.capture import lento_transport as lento_dock
+from negpy.infrastructure.capture.lento_transport import LentoDock, parse_event
 
 
 class FakeSerial:

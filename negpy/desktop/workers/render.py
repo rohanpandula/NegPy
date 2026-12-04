@@ -1,10 +1,14 @@
+from negpy.kernel.system.i18n import tr
+import queue
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterator, Optional
 
+import negpy_core
 import numpy as np
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
@@ -30,7 +34,9 @@ from negpy.features.geometry.logic import roll_setup
 from negpy.features.process.capture_color import wb_only_cam_xyz
 from negpy.features.process.sensor import apply_sensor_correction, effective_sensor_matrix
 from negpy.features.process.logic import effective_highlight_reconstruction, effective_linear_raw, highlight_reconstruction_bakes_wb
+from negpy.features.process.path import positive_decode
 from negpy.features.process.models import DemosaicMode
+from negpy.infrastructure.loaders.factory import loader_factory
 from negpy.infrastructure.loaders.helpers import unsupported_raw_reason
 from negpy.features.rgbscan.models import RgbScanConfig, is_rgb_triplet
 from negpy.features.stitch.models import StitchConfig, stitch_active
@@ -41,8 +47,10 @@ from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
 from negpy.infrastructure.gpu.resources import GPUTexture
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.kernel.system.logging import get_logger
+from negpy.kernel.system.memory import available_system_memory_bytes
 from negpy.kernel.system import timing
 from negpy.services.rendering.image_processor import ImageProcessor, preview_takes_unmix, read_source_base
+from negpy.services.rendering.prefetch_policy import MIN_RAM_RESERVE_BYTES
 
 logger = get_logger(__name__)
 
@@ -213,11 +221,10 @@ class NormalizationTask:
 
     frames: list[NormalizationInput]
     workspace_color_space: str
-    # Roll-wide overrides taken from the current image, applied to every file's analysis
-    # before averaging, so the whole roll shares one buffer and luma bounds.
-    override_analysis_buffer: float
-    override_luma_range_clip: float
-    override_color_range_clip: float
+    # Detect Scenes: the same per-frame pass, grouped by light instead of pooled into a baseline.
+    detect: bool = False
+    # One frame at a time on the background core pool, so the live preview keeps the CPU.
+    background: bool = False
 
 
 @dataclass(frozen=True)
@@ -286,6 +293,9 @@ class AssetDiscoveryTask:
     rgb_scan: bool = False  # Group discovered files into R/G/B triplets (one asset per frame).
     restore_triplets: dict | None = None  # {red_path: [green, blue, align, hashes?]}
     half_frame: bool = False  # Split each file into two half-frame assets.
+    # Without a roll the choice is per request path (a file, or a folder for every file in it),
+    # in os.path.normcase(os.path.normpath()) form; half_frame=True splits every file instead.
+    half_frame_paths: frozenset = frozenset()
     restore_stitches: dict | None = None  # {primary_path: {paths, transforms, canvas, sizes, hash}} (session restore).
     restore_hdr: dict | None = None  # {reference_path: {paths, ratios, align, hash}} (session restore).
     half_frame_profile: dict | None = None  # {crop_rect, split_x, gutter_thickness, split_axis} override
@@ -308,7 +318,7 @@ class PreviewLoadTask:
     workspace_color_space: str
     use_camera_wb: bool
     generation: int = 0
-    positive_source: bool = False
+    positive_decode: str = ""
     highlight_mode: int = 0
     bake_camera_wb: bool = False
     full_resolution: bool = False
@@ -318,6 +328,7 @@ class PreviewLoadTask:
     integrated_gpu: bool = False
     protected_file_hashes: tuple[str, ...] = ()
     detect_mode: bool = False  # run process-mode detection (a white-light capture of unknown film)
+    detect_source: bool = False  # measure whether the scan is of color film (ProcessConfig.source_color)
     # The assembly configs travel whole rather than flattened into loose fields. They are
     # frozen and hashable, the worker rebuilt them from the pieces anyway, and a new field on
     # one of them then needs no change here or at the call site.
@@ -772,16 +783,19 @@ def rgb_grouping_notice(made: int, loose: int, incomplete: int, mismatched: int,
 
     reasons = []
     if incomplete:
-        reasons.append(f"{count_of(incomplete, 'set')} not one of each color")
+        reasons.append(tr("{value} not one of each color", value=count_of(incomplete, "set")))
     if mismatched:
-        reasons.append(f"{count_of(mismatched, 'set')} showing different frames")
+        reasons.append(tr("{value} showing different frames", value=count_of(mismatched, "set")))
     detail = f" — {', '.join(reasons)}" if reasons else ""
-    order = "" if by_time else "; grouped by filename, as the files state no capture time"
-    made_text = f"{count_of(made, 'frame')} assembled, " if made else ""
-    return (
-        f"Trichrome Mode: {made_text}{count_of(loose, 'file')} left separate{detail}{order}. "
-        "Right-click a frame and choose Edit RGB Triplet to pair them by hand."
-    )
+    order = "" if by_time else tr("; grouped by filename, as the files state no capture time")
+    made_text = tr("{value} assembled, ", value=count_of(made, "frame")) if made else ""
+    return tr(
+        "Trichrome Mode: {made}{files} left separate{detail}{order}. ",
+        made=made_text,
+        files=count_of(loose, "file"),
+        detail=detail,
+        order=order,
+    ) + tr("Select a frame's three files, right-click and choose Merge Exposures (Trichrome) to join them.")
 
 
 def rgb_nothing_matched_message(summary: dict) -> tuple[str, str]:
@@ -796,28 +810,35 @@ def rgb_nothing_matched_message(summary: dict) -> tuple[str, str]:
     files = count_of(summary.get("loose", 0), "file")
     if not summary.get("narrowband"):
         return (
-            "Nothing to assemble",
-            f"Trichrome Mode is on, but this folder does not look like trichrome captures: its {files} were all "
-            "lit the same way, so there are no red, green and blue sets to combine.\n\n"
-            "Turn Trichrome Mode off to work with them as ordinary frames.",
+            tr("Nothing to assemble"),
+            tr(
+                "Trichrome Mode is on, but this folder does not look like trichrome captures: its {files} were all "
+                "lit the same way, so there are no red, green and blue sets to combine.\n\n"
+                "Turn Trichrome Mode off to work with them as ordinary frames.",
+                files=files,
+            ),
         )
     # Filenames only stop mattering once the files date themselves; without that they
     # carry the capture order and the claim would contradict the fallback.
     if summary.get("by_time"):
-        naming = "Which of the three colors you shoot first does not matter, and filenames do not matter."
+        naming = tr("Which of the three colors you shoot first does not matter, and filenames do not matter.")
     else:
-        naming = (
+        naming = tr(
             "Which of the three colors you shoot first does not matter. These files record no capture "
-            "time, so they were put in filename order — which means their names have to sort into the "
+            "time, so they were put in filename order, and their names have to sort into the "
             "order the shots were taken."
         )
     return (
-        "No triplets found",
-        f"None of the {files} in this folder could be assembled into RGB triplets.\n\n"
-        "Each frame needs three captures — one under red light, one under green, one under blue — "
-        "taken back to back before you move on to the next frame, and the folder should hold "
-        f"nothing else. {naming}\n\n"
-        "You can also pair files by hand: right-click a frame and choose Edit RGB Triplet.",
+        tr("No triplets found"),
+        tr(
+            "None of the {files} in this folder could be assembled into RGB triplets.\n\n"
+            "Each frame needs three captures (one under red light, one under green, one under blue), "
+            "taken back to back before you move on to the next frame, and the folder should hold "
+            "nothing else. {naming}\n\n"
+            "You can also join files by hand: select a frame's three files, right-click and choose Merge Exposures (Trichrome).",
+            files=files,
+            naming=naming,
+        ),
     )
 
 
@@ -894,7 +915,9 @@ class AssetDiscoveryWorker(QObject):
         from negpy.services.assets.migrations.hash import blank_ambiguous_legacy_hashes
 
         discovered_paths = []
+        split_paths = set()
         for path in task.paths:
+            split = task.half_frame or os.path.normcase(os.path.normpath(path)) in task.half_frame_paths
             try:
                 if os.path.isdir(path):
                     for f in os.listdir(path):
@@ -906,9 +929,13 @@ class AssetDiscoveryWorker(QObject):
                             and os.path.normcase(os.path.normpath(found)) not in task.skip_paths
                         ):
                             discovered_paths.append(found)
+                            if split:
+                                split_paths.add(found)
                 else:
                     if not is_hidden_path(path) and path.lower().endswith(task.supported_extensions):
                         discovered_paths.append(path)
+                        if split:
+                            split_paths.add(path)
             except Exception as e:
                 logger.error(f"Discovery error for {path}: {e}")
         # Half-frame re-discovery passes both halves' identical paths, so hash once.
@@ -945,8 +972,12 @@ class AssetDiscoveryWorker(QObject):
         if task.restore_hdr and valid_assets:
             valid_assets = self._attach_restored_hdr(valid_assets, task.restore_hdr)
 
-        if task.half_frame and valid_assets:
-            valid_assets = self._expand_half_frames(valid_assets, profile=task.half_frame_profile, overrides=task.half_frame_overrides)
+        if split_paths and valid_assets:
+            to_split = [a for a in valid_assets if a["path"] in split_paths]
+            halves: dict = {}
+            for half in self._expand_half_frames(to_split, profile=task.half_frame_profile, overrides=task.half_frame_overrides):
+                halves.setdefault(half["path"], []).append(half)
+            valid_assets = [h for a in valid_assets for h in (halves.get(a["path"]) or [a] if a["path"] in split_paths else [a])]
 
         self.finished.emit(valid_assets)
 
@@ -1028,6 +1059,7 @@ class AssetDiscoveryWorker(QObject):
         import os
 
         from negpy.kernel.image.logic import calculate_file_hash
+        from negpy.services.assets.triplets import made_by_hand
 
         hashes = {a["path"]: a["hash"] for a in assets}
         out = []
@@ -1053,6 +1085,7 @@ class AssetDiscoveryWorker(QObject):
                         "align": align,
                         "green_hash": hashes.get(gb[0], stored[1]),
                         "blue_hash": hashes.get(gb[1], stored[2]),
+                        "triplet_by_hand": made_by_hand(gb),
                     }
                 )
                 parts.update({gb[0], gb[1]})
@@ -1144,6 +1177,7 @@ class AssetDiscoveryWorker(QObject):
 
         from negpy.features.rgbscan.logic import (
             capture_ordered,
+            capture_seconds,
             capture_timestamp,
             classify_channel,
             group_triplets,
@@ -1178,7 +1212,10 @@ class AssetDiscoveryWorker(QObject):
         result = list(assembled)
         grouped = set()
         incomplete = mismatched = 0
-        for t in group_triplets(items, signatures):
+        seconds = None
+        if by_time:
+            seconds = {p: sec for p, t in times.items() if (sec := capture_seconds(t)) is not None}
+        for t in group_triplets(items, signatures, seconds=seconds):
             if not t.ok:
                 # Which test it failed separates "this folder does not hold whole
                 # triplets" from "these could not be put into the order they were shot".
@@ -1257,8 +1294,9 @@ class PreviewLoadWorker(QObject):
     Keeps the UI thread free during slow I/O and demosaicing.
     """
 
-    # (file_path, raw, dims, source_cs, ir_preview, detected_mode, (cam_xyz, camera_wb), detect_preview, generation)
-    finished = pyqtSignal(str, object, object, str, object, str, object, object, int)
+    # (file_path, raw, dims, source_cs, ir_preview, detected_mode, (cam_xyz, camera_wb), detect_preview, generation,
+    # source_color or None)
+    finished = pyqtSignal(str, object, object, str, object, str, object, object, int, object)
     splash = pyqtSignal(str, object, object, int)  # (file_path, buffer, dims, generation) — first paint
     error = pyqtSignal(str)
     # (file_path, applied long-edge cap px): an HQ load exceeded the GPU's VRAM budget
@@ -1318,7 +1356,7 @@ class PreviewLoadWorker(QObject):
                     file_hash=task.file_hash,
                     half_slice=task.half_slice,
                     demosaic=task.demosaic,
-                    positive_source=task.positive_source,
+                    positive_decode=task.positive_decode,
                     integrated_gpu=task.integrated_gpu,
                     protected_file_hashes=task.protected_file_hashes,
                     should_cancel=lambda: not self._prefetch_is_current(task),
@@ -1337,7 +1375,7 @@ class PreviewLoadWorker(QObject):
                     use_camera_wb=task.use_camera_wb,
                     file_hash=task.file_hash,
                     demosaic=task.demosaic,
-                    positive_source=task.positive_source,
+                    positive_decode=task.positive_decode,
                     highlight_mode=task.highlight_mode,
                     bake_camera_wb=task.bake_camera_wb,
                     lens_corrections=task.lens_corrections,
@@ -1385,7 +1423,7 @@ class PreviewLoadWorker(QObject):
                     return
                 source_cs = metadata.get("color_space") or WORKING_COLOR_SPACE
                 ir_preview = metadata.get("ir_preview")
-                detected_mode = self._detect_mode(task, raw) if task.detect_mode else ""
+                detected_mode, source_color = self._detect(task, raw)
                 logger.info(
                     "load-timing preview_worker_total %.0fms (stitch load->buffer) %s",
                     (time.perf_counter() - t0) * 1000,
@@ -1410,6 +1448,7 @@ class PreviewLoadWorker(QObject):
                     ),
                     metadata.get("detect_preview"),
                     task.generation,
+                    source_color,
                 )
                 return
             if hdr_active(task.hdr):
@@ -1431,7 +1470,7 @@ class PreviewLoadWorker(QObject):
                     return
                 source_cs = metadata.get("color_space") or WORKING_COLOR_SPACE
                 ir_preview = metadata.get("ir_preview")
-                detected_mode = self._detect_mode(task, raw) if task.detect_mode else ""
+                detected_mode, source_color = self._detect(task, raw)
                 logger.info(
                     "load-timing preview_worker_total %.0fms (hdr load->buffer) %s",
                     (time.perf_counter() - t0) * 1000,
@@ -1456,6 +1495,7 @@ class PreviewLoadWorker(QObject):
                     ),
                     metadata.get("detect_preview"),
                     task.generation,
+                    source_color,
                 )
                 return
             if is_rgb_triplet(task.rgbscan):
@@ -1476,7 +1516,7 @@ class PreviewLoadWorker(QObject):
                     return
                 source_cs = metadata.get("color_space") or WORKING_COLOR_SPACE
                 ir_preview = metadata.get("ir_preview")
-                detected_mode = self._detect_mode(task, raw) if task.detect_mode else ""
+                detected_mode, source_color = self._detect(task, raw)
                 logger.info(
                     "load-timing preview_worker_total %.0fms (rgb load->buffer) %s",
                     (time.perf_counter() - t0) * 1000,
@@ -1501,6 +1541,7 @@ class PreviewLoadWorker(QObject):
                     ),
                     metadata.get("detect_preview"),
                     task.generation,
+                    source_color,
                 )
                 self._measure_sharpness(task, raw)
                 return
@@ -1515,7 +1556,7 @@ class PreviewLoadWorker(QObject):
                     log_timings=True,
                     half_slice=task.half_slice,
                     demosaic=task.demosaic,
-                    positive_source=task.positive_source,
+                    positive_decode=task.positive_decode,
                     should_cancel=cancelled,
                     highlight_mode=task.highlight_mode,
                     bake_camera_wb=task.bake_camera_wb,
@@ -1537,7 +1578,7 @@ class PreviewLoadWorker(QObject):
                     log_timings=True,
                     half_slice=task.half_slice,
                     demosaic=task.demosaic,
-                    positive_source=task.positive_source,
+                    positive_decode=task.positive_decode,
                     should_cancel=cancelled,
                     highlight_mode=task.highlight_mode,
                     bake_camera_wb=task.bake_camera_wb,
@@ -1548,7 +1589,7 @@ class PreviewLoadWorker(QObject):
                     return
             source_cs = metadata.get("color_space") or WORKING_COLOR_SPACE
             ir_preview = metadata.get("ir_preview")
-            detected_mode = self._detect_mode(task, raw) if task.detect_mode else ""
+            detected_mode, source_color = self._detect(task, raw)
             logger.info(
                 "load-timing preview_worker_total %.0fms (load->buffer) %s",
                 (time.perf_counter() - t0) * 1000,
@@ -1573,6 +1614,7 @@ class PreviewLoadWorker(QObject):
                 ),
                 metadata.get("detect_preview"),
                 task.generation,
+                source_color,
             )
             self._measure_sharpness(task, raw)
         except InterruptedError:
@@ -1589,9 +1631,11 @@ class PreviewLoadWorker(QObject):
             self.error.emit(message)
             self.load_failed.emit(task.file_path, message)
 
-    def _detect_mode(self, task: PreviewLoadTask, raw) -> str:
-        """Classify film process mode; re-decode no-WB since the C41 mask is hidden by camera WB."""
-        from negpy.features.process.logic import detect_process_mode
+    def _detect(self, task: PreviewLoadTask, raw) -> tuple[str, Optional[bool]]:
+        """(detected mode or "", source is color film or None), each only when the task asks for it."""
+        if not (task.detect_mode or task.detect_source):
+            return "", None
+        from negpy.features.process.logic import detect_process_and_source
 
         t0 = time.perf_counter()
         try:
@@ -1600,18 +1644,19 @@ class PreviewLoadWorker(QObject):
             else:
                 # Camera WB hides the C41 mask, so re-decode without WB. Lean: detect downsamples.
                 scan = self._preview_service.decode_for_detection(task.file_path)
-            mode = str(detect_process_mode(scan))
+            mode, source_color = detect_process_and_source(scan)
             logger.info(
-                "load-timing detect %.0fms mode=%s (re_decode=%s) %s",
+                "load-timing detect %.0fms mode=%s source_color=%s (re_decode=%s) %s",
                 (time.perf_counter() - t0) * 1000,
                 mode,
+                source_color,
                 task.use_camera_wb,
                 task.file_path,
             )
-            return mode
+            return (str(mode) if task.detect_mode else ""), (source_color if task.detect_source else None)
         except Exception:
             logger.exception(f"Process-mode detection failed: {task.file_path}")
-            return ""
+            return "", None
 
 
 def gain_slices_for_asset(file_info: dict) -> tuple:
@@ -1682,7 +1727,7 @@ def _decode_asset_preview_with_meta(
         raw, _, meta = preview_service.load_linear_preview(
             file_info["path"],
             workspace_color_space,
-            positive_source=config.process.positive_source,
+            positive_decode=positive_decode(config.process),
             highlight_mode=effective_highlight_reconstruction(config.process),
             bake_camera_wb=highlight_reconstruction_bakes_wb(config.process),
             lens_corrections=metadata_lens_corrections(config),
@@ -1873,6 +1918,22 @@ class BatchAutoCropWorker(QObject):
             self.error.emit(str(exc))
 
 
+_THUMBNAIL_WORKERS = 2
+
+
+def _room_for_another_frame(frame: ThumbnailRenderInput) -> bool:
+    """True when RAM holds this frame's preview decode beside the one already in flight. A composite
+    reads several files, and an unknown RAM size gives no margin, so both wait their turn."""
+    config = frame.config
+    if stitch_active(config.stitch) or hdr_active(config.hdr) or is_rgb_triplet(config.rgbscan):
+        return False
+    available = available_system_memory_bytes()
+    if available is None:
+        return False
+    estimate = loader_factory.estimate_linear_preview_prefetch_memory(frame.file_info["path"], APP_CONFIG.preview_render_size)
+    return available >= MIN_RAM_RESERVE_BYTES + estimate.temporary_bytes + estimate.cached_bytes
+
+
 class ThumbnailRenderWorker(QObject):
     """Re-render frames a bulk settings write touched but did not open, off the live render
     path. Its own CPU-only ImageProcessor never contends with the live render's GPU texture
@@ -1891,7 +1952,11 @@ class ThumbnailRenderWorker(QObject):
         super().__init__()
         self._preview_service = preview_service
         self._live_preview_service = live_preview_service
-        self._processor = ImageProcessor(use_gpu=False)
+        # One processor per pool thread: its caches hold one frame each.
+        self._all_processors = [ImageProcessor(use_gpu=False) for _ in range(_THUMBNAIL_WORKERS)]
+        self._processors: queue.SimpleQueue[ImageProcessor] = queue.SimpleQueue()
+        for processor in self._all_processors:
+            self._processors.put(processor)
         self._cancel_lock = threading.RLock()
         self._cancelled_generations: set[int] = set()
         self._active_generation: int | None = None
@@ -1932,7 +1997,7 @@ class ThumbnailRenderWorker(QObject):
             use_camera_wb=not effective_linear_raw(config.process),
             file_hash=base_hash(frame.file_info.get("hash")),
             demosaic=config.process.demosaic_preview,
-            positive_source=config.process.positive_source,
+            positive_decode=positive_decode(config.process),
             highlight_mode=effective_highlight_reconstruction(config.process),
             bake_camera_wb=highlight_reconstruction_bakes_wb(config.process),
             lens_corrections=metadata_lens_corrections(config),
@@ -1971,8 +2036,8 @@ class ThumbnailRenderWorker(QObject):
 
     @pyqtSlot(ThumbnailRenderTask)
     def process(self, task: ThumbnailRenderTask) -> None:
-        """Render each frame sequentially: the CPU engine is already multi-core via numba,
-        and one frame at a time keeps the live UI responsive while the user keeps editing."""
+        """Render up to `_THUMBNAIL_WORKERS` frames at once on negpy_core's background pool, so the
+        live preview keeps the other cores. Signals leave this thread in frame order."""
         generation = int(task.generation)
         with self._cancel_lock:
             self._active_generation = generation
@@ -1980,56 +2045,37 @@ class ThumbnailRenderWorker(QObject):
             return
         total = len(task.frames)
         rendered_count = 0
+        pending: deque[tuple[int, str, ThumbnailRenderInput, Future]] = deque()
         try:
-            for done, frame in enumerate(task.frames, 1):
-                if self._cancel_requested(generation):
-                    break
-                name = str(frame.file_info.get("name") or frame.file_info.get("path") or done)
-                self.frame_started.emit(done, total, name)
-                decode_s = render_s = 0.0
-                decoding = True
-                started = time.perf_counter()
-                try:
-                    buffer, meta = self._decode(frame, task.workspace_color_space)
-                    decode_s = time.perf_counter() - started
-                    decoding = False
-                    cam_xyz = meta.get("cam_xyz")
-                    if frame.icc_input_active:
-                        cam_xyz = wb_only_cam_xyz(cam_xyz)
-                    if not self._cancel_requested(generation):
-                        started = time.perf_counter()
-                        result, _metrics = self._processor.run_pipeline(
-                            buffer,
-                            frame.config,
-                            frame.file_info["hash"],
-                            render_size_ref=float(APP_CONFIG.preview_render_size),
-                            prefer_gpu=False,
-                            readback_metrics=False,
-                            wants_uv_grid=False,
-                            cache_stages=False,
-                            ir_buffer=meta.get("ir_preview"),
-                            detect_buffer=meta.get("detect_preview"),
-                            cam_xyz=cam_xyz,
-                            camera_wb=meta.get("camera_wb"),
-                            gain_slices=gain_slices_for_asset(frame.file_info),
-                            source_orientation=meta.get("orientation", 1),
-                        )
-                        render_s = time.perf_counter() - started
-                        if isinstance(result, np.ndarray) and not self._cancel_requested(generation):
-                            self.rendered.emit(frame, np.ascontiguousarray(result[:, :, :3]))
-                            rendered_count += 1
-                except Exception:
-                    if self._cancel_requested(generation):
+            with ThreadPoolExecutor(_THUMBNAIL_WORKERS, initializer=negpy_core.set_background_thread, initargs=(True,)) as pool:
+                frames = iter(enumerate(task.frames, 1))
+                nxt = next(frames, None)
+                while nxt is not None or pending:
+                    if (
+                        nxt is not None
+                        and not self._cancel_requested(generation)
+                        and (not pending or (len(pending) < _THUMBNAIL_WORKERS and _room_for_another_frame(nxt[1])))
+                    ):
+                        done, frame = nxt
+                        name = str(frame.file_info.get("name") or frame.file_info.get("path") or done)
+                        self.frame_started.emit(done, total, name)
+                        future = pool.submit(self._render_one, frame, task.workspace_color_space, generation)
+                        pending.append((done, name, frame, future))
+                        nxt = next(frames, None)
+                        continue
+                    if not pending:
                         break
-                    # A failed read costs time too; the time-left estimate counts it.
-                    if decoding:
-                        decode_s = time.perf_counter() - started
-                    else:
-                        render_s = time.perf_counter() - started
-                    logger.exception("Background thumbnail refresh skipped failed frame %s", name)
-                self.progress.emit(done, total, name, decode_s, render_s)
+                    done, name, frame, future = pending.popleft()
+                    result, decode_s, render_s = future.result()
+                    if self._cancel_requested(generation):
+                        continue
+                    if result is not None:
+                        self.rendered.emit(frame, result)
+                        rendered_count += 1
+                    self.progress.emit(done, total, name, decode_s, render_s)
 
-            self._processor.cleanup(release_source_cache=True, collect=False)
+            for processor in self._all_processors:
+                processor.cleanup(release_source_cache=True, collect=False)
             self._emit_finished_unless_cancelled(generation, rendered_count)
         except Exception as exc:
             if self._emit_cancelled_if_requested(generation):
@@ -2039,6 +2085,52 @@ class ThumbnailRenderWorker(QObject):
                     self._active_generation = None
             logger.exception("Background thumbnail refresh worker failure")
             self.error.emit(str(exc))
+
+    def _render_one(self, frame: ThumbnailRenderInput, color_space: str, generation: int) -> tuple[Optional[np.ndarray], float, float]:
+        """Decode and render one frame on a pool thread: the RGB result (None when skipped or
+        failed), decode seconds and render seconds. A failed frame counts its time too."""
+        decode_s = render_s = 0.0
+        decoding = True
+        started = time.perf_counter()
+        processor = self._processors.get()
+        try:
+            buffer, meta = self._decode(frame, color_space)
+            decode_s = time.perf_counter() - started
+            decoding = False
+            cam_xyz = meta.get("cam_xyz")
+            if frame.icc_input_active:
+                cam_xyz = wb_only_cam_xyz(cam_xyz)
+            if self._cancel_requested(generation):
+                return None, decode_s, render_s
+            started = time.perf_counter()
+            result, _metrics = processor.run_pipeline(
+                buffer,
+                frame.config,
+                frame.file_info["hash"],
+                render_size_ref=float(APP_CONFIG.preview_render_size),
+                prefer_gpu=False,
+                readback_metrics=False,
+                wants_uv_grid=False,
+                cache_stages=False,
+                ir_buffer=meta.get("ir_preview"),
+                detect_buffer=meta.get("detect_preview"),
+                cam_xyz=cam_xyz,
+                camera_wb=meta.get("camera_wb"),
+                gain_slices=gain_slices_for_asset(frame.file_info),
+                source_orientation=meta.get("orientation", 1),
+            )
+            render_s = time.perf_counter() - started
+            return (np.ascontiguousarray(result[:, :, :3]) if isinstance(result, np.ndarray) else None), decode_s, render_s
+        except Exception:
+            if decoding:
+                decode_s = time.perf_counter() - started
+            else:
+                render_s = time.perf_counter() - started
+            if not self._cancel_requested(generation):
+                logger.exception("Background thumbnail refresh skipped failed frame %s", frame.file_info.get("name"))
+            return None, decode_s, render_s
+        finally:
+            self._processors.put(processor)
 
 
 class NormalizationWorker(QObject):
@@ -2050,6 +2142,8 @@ class NormalizationWorker(QObject):
     progress = pyqtSignal(int, int, str, bool)
     # floors, ceils, outlier hashes, pooled neutral axis (None when no frame has one).
     finished = pyqtSignal(tuple, tuple, list, object)
+    # Detect Scenes: the hashes of each group of frames under another light.
+    detected = pyqtSignal(list)
     cancelled = pyqtSignal()
     error = pyqtSignal(str)
 
@@ -2080,6 +2174,7 @@ class NormalizationWorker(QObject):
         from negpy.domain.interfaces import PipelineContext
         from negpy.features.exposure.normalization import (
             analyze_log_exposure_bounds,
+            detect_light_groups,
             effective_crosstalk_matrix,
             measure_neutral_axis_from_log,
             pool_frame_bounds,
@@ -2093,7 +2188,7 @@ class NormalizationWorker(QObject):
         from negpy.features.geometry.processor import GeometryProcessor
 
         total = len(task.frames)
-        limit = max(1, APP_CONFIG.max_workers // 2)
+        limit = 1 if task.background else max(1, APP_CONFIG.max_workers // 2)
         semaphore = asyncio.Semaphore(limit)
         lock = asyncio.Lock()
         completed = 0
@@ -2106,11 +2201,8 @@ class NormalizationWorker(QObject):
                     return None
                 try:
                     params = frame.config
-                    # Roll-wide buffer and luma bounds from the current image, applied to every
-                    # file, so one slider setting drives the whole batch baseline.
-                    analysis_buffer = task.override_analysis_buffer
-                    luma_range_clip = task.override_luma_range_clip
-                    color_range_clip = task.override_color_range_clip
+                    p = params.process
+                    analysis_buffer, luma_range_clip, color_range_clip = p.analysis_buffer, p.luma_range_clip, p.color_range_clip
                     process_mode = params.process.process_mode
                     geometry = params.geometry
 
@@ -2189,6 +2281,8 @@ class NormalizationWorker(QObject):
         try:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            if task.background:
+                loop.set_default_executor(ThreadPoolExecutor(1, initializer=negpy_core.set_background_thread, initargs=(True,)))
             batch_results = loop.run_until_complete(_run_batch())
             try:
                 loop.close()
@@ -2201,7 +2295,11 @@ class NormalizationWorker(QObject):
 
             valid_results = [r for r in batch_results if r is not None]
             if not valid_results:
-                raise RuntimeError("All files in batch failed analysis")
+                raise RuntimeError(tr("All files in batch failed analysis"))
+            if task.detect:
+                groups = detect_light_groups([r[3] for r in valid_results])
+                self.detected.emit([[valid_results[i][2] for i in g] for g in groups])
+                return
 
             pooled, outliers = pool_frame_bounds(
                 np.array([r[0] for r in valid_results]),
