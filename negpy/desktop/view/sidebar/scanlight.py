@@ -2643,7 +2643,7 @@ class ScanlightSidebar(QWidget):
             return True
         return not (s.shutter_w if s.white_mode else s.shutter_r)
 
-    def _start_capture(self, retake: bool, rescan: Optional[tuple[int, int]] = None) -> None:
+    def _start_capture(self, retake: bool, rescan: Optional[tuple[int, int]] = None, unattended: bool = False) -> None:
         """Shoot a frame. A `rescan` of (frame, place on the strip) shoots that frame again after winding the strip to it."""
         if self._dock_model and self._missing_requirements():
             self._apply_gating()
@@ -2681,7 +2681,8 @@ class ScanlightSidebar(QWidget):
         # The preview pauses for the shot and resumes, with no teardown and no reconnect.
         self._update_settings_from_ui()
         self._save_settings()
-        if self._scan_uses_camera_exposure() and not self._exposure_chosen:
+        # A scan started at the Dock or by Auto Roll has nobody at the screen to answer a dialog.
+        if self._scan_uses_camera_exposure() and not self._exposure_chosen and not unattended:
             if not confirm_unmetered_scan(self, self.controller.session.repo):
                 return
             self._exposure_chosen = True  # asked once per camera connection
@@ -2794,7 +2795,7 @@ class ScanlightSidebar(QWidget):
             return
         self._at_roll_end = False
         self._set_status(tr("Scan requested at the Dock."))
-        self._start_capture(retake=False)
+        self._start_capture(retake=False, unattended=True)
 
     @pyqtSlot(bool)
     def _on_dock_paused(self, paused: bool) -> None:
@@ -2860,7 +2861,7 @@ class ScanlightSidebar(QWidget):
             return
         if self._at_roll_end:
             return
-        self._start_capture(retake=False)
+        self._start_capture(retake=False, unattended=True)
 
     @pyqtSlot(int, int, int)
     def _on_reference_light(self, r: int, g: int, b: int) -> None:

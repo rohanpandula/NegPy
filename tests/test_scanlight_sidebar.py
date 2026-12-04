@@ -2488,7 +2488,7 @@ def test_autoroll_waits_for_capture_finished_before_next_scan(monkeypatch):
     w._autoroll_timer.stop()
     monkeypatch.setattr(w, "_start_capture", MagicMock())
     w._autoroll_next()
-    w._start_capture.assert_called_once_with(retake=False)
+    w._start_capture.assert_called_once_with(retake=False, unattended=True)
 
 
 def test_autoroll_end_message_respects_clear_tail():

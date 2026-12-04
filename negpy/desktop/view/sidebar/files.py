@@ -438,7 +438,8 @@ class _ThumbnailDelegate(QStyledItemDelegate):
             self._draw_average_badge(painter, img_rect, file_info["average"] == "outlier")
         if file_info.get("own_cards"):
             self._draw_own_badge(painter, img_rect, bool(file_info.get("average")))
-        for slot, (_, draw_flag) in enumerate(badge for badge in FRAME_BADGES if file_info.get(badge[0])):
+        taken = bool(file_info.get("average")) + bool(file_info.get("own_cards"))  # the roll badges sit nearest the corner
+        for slot, (_, draw_flag) in enumerate((badge for badge in FRAME_BADGES if file_info.get(badge[0])), start=taken):
             draw_flag(painter, img_rect, slot)
         if not failed and self._is_stale_thumbnail(file_info):
             self._draw_stale_dot(painter, img_rect)

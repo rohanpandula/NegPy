@@ -1236,7 +1236,8 @@ class CaptureWorker(QObject):
                 )
                 self._frame_done(req, light)
                 self._finish_frame(req, _with_ir([path]))
-                self._report_clipping(path)
+                if not hasattr(light, "advance"):  # a transport has moved the film on: Retake would shoot the next frame
+                    self._report_clipping(path)
                 return True
 
             settings = CaptureSettings(
@@ -1256,7 +1257,8 @@ class CaptureWorker(QObject):
                 path = service.capture_rgb_single(settings, cancel=self._cancel, end_light=visible_end)
                 self._frame_done(req, light)
                 self._finish_frame(req, _with_ir([path]))
-                self._report_clipping(path)
+                if not hasattr(light, "advance"):  # a transport has moved the film on: Retake would shoot the next frame
+                    self._report_clipping(path)
                 return True
 
             if req.blend_capture:  # R, G and B in turn inside one Bulb exposure, imported as a single RAW
@@ -1273,7 +1275,8 @@ class CaptureWorker(QObject):
                 )
                 self._frame_done(req, light)
                 self._finish_frame(req, _with_ir([path]))
-                self._report_clipping(path)
+                if not hasattr(light, "advance"):  # a transport has moved the film on: Retake would shoot the next frame
+                    self._report_clipping(path)
                 return True
 
             if tuple(req.channels) != ("R", "G", "B"):  # a subset of the visible exposures, each shot alone

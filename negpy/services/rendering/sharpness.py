@@ -25,7 +25,7 @@ import numpy as np
 from negpy.domain.types import LUMA_COEFFS
 
 # Bump with any change that moves the scores, so the ones already stored are read as missing and measured again.
-SCORE_VERSION = 1
+SCORE_VERSION = 2
 
 # A frame is soft when its score is under this share of its roll's median, once this many frames have a score.
 # A median of the roll, not a spread around it: on PoolDayROll2 three frames of ten are soft, which swells a MAD until

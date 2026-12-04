@@ -1244,7 +1244,7 @@ class GphotoCamera:
         import io
 
         import numpy as np
-        from PIL import Image
+        from PIL import Image, ImageOps
 
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
@@ -1260,7 +1260,9 @@ class GphotoCamera:
                     continue
             if data is not None:
                 try:
-                    frame = np.ascontiguousarray(np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))[..., ::-1])
+                    frame = np.ascontiguousarray(
+                        np.asarray(ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB"))[..., ::-1]
+                    )
                 except Exception:  # noqa: BLE001 — a corrupt frame must not break the wait
                     frame = None
                 return frame, seq

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 from negpy.services.rendering.image_processor import ImageProcessor
 from negpy.domain.models import WorkspaceConfig
-from negpy.features.process.models import ProcessMode
+from negpy.features.process.models import ProcessConfig, ProcessMode
 
 
 @pytest.mark.parametrize("tagged", [False, True])
@@ -21,7 +21,7 @@ def test_positive_srgb_decode_supplies_source_primaries(tmp_path, tagged, suffix
     image = Image.new("RGB", (16, 16), (60, 160, 100))
     image.save(path, **({"icc_profile": icc_bytes_for_space("sRGB")} if tagged else {}))
     processor = ImageProcessor()
-    decoded, metadata = processor._decode_sensor_rgb(str(path), False, positive_source=True)
+    decoded, metadata = processor._decode_sensor_rgb(str(path), False, positive_decode=str(ProcessConfig().source_encoding))
     matrix = camera_to_working_matrix(metadata["cam_xyz"])
     assert matrix is not None
     with Image.open(path) as source:
@@ -29,8 +29,10 @@ def test_positive_srgb_decode_supplies_source_primaries(tmp_path, tagged, suffix
     srgb_xyz = np.array([[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]])
     adobe_xyz = np.array([[0.5767309, 0.1855540, 0.1881852], [0.2973769, 0.6273491, 0.0752741], [0.0270343, 0.0706872, 0.9911085]])
     expected = linear @ np.linalg.solve(adobe_xyz, srgb_xyz).T
-    np.testing.assert_allclose(apply_camera_matrix(decoded.astype(np.float32) / 65535, matrix), expected, atol=1e-4)
-    _, negative_metadata = processor._decode_sensor_rgb(str(path), False, positive_source=False)
+    np.testing.assert_allclose(
+        apply_camera_matrix(decoded.astype(np.float32) / (65535 if decoded.dtype.kind == "u" else 1), matrix), expected, atol=1e-4
+    )
+    _, negative_metadata = processor._decode_sensor_rgb(str(path), False, positive_decode="")
     assert negative_metadata["cam_xyz"] is None
 
 

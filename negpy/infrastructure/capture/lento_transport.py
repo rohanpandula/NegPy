@@ -906,6 +906,11 @@ class LentoDock:
                 return -1, 0
         return self._frame_index - 1, self._frame_index
 
+    def describe(self) -> tuple[str, bool, bool]:
+        """(status text, has a white channel, has an infrared channel), as the other lights report it."""
+        self.get_fw_version()
+        return f"Lento Dock {self.model}mm (fw {self.fw})", True, False
+
     def get_fw_version(self, timeout: float = 2.0) -> tuple[int, int]:
         """NegPy expects (firmware, hardware). Dock models are millimetres."""
         numeric = "".join(ch if ch.isdigit() or ch == "." else " " for ch in self.fw).split()

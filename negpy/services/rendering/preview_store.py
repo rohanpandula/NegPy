@@ -26,6 +26,7 @@ import imagecodecs
 import numpy as np
 
 from negpy.domain.types import Dimensions, ImageBuffer
+from negpy.features.process.capture_color import SourcePrimaries
 from negpy.features.lens.models import LensMetadata
 from negpy.kernel.system.logging import get_logger
 from negpy.services.rendering.preview_cache import PreviewCacheKey
@@ -56,6 +57,8 @@ def _pack(value: Any, arrays: list[np.ndarray]) -> Any:
         return {"@a": len(arrays) - 1}
     if isinstance(value, np.generic):
         return _pack(value.item(), arrays)
+    if isinstance(value, SourcePrimaries):  # the type is the mark of a Positive source, so it comes back as one
+        return {"@s": [_pack(v, arrays) for v in value]}
     if isinstance(value, tuple):
         return {"@t": [_pack(v, arrays) for v in value]}
     if isinstance(value, list):
@@ -75,6 +78,8 @@ def _unpack(value: Any, arrays: list[np.ndarray]) -> Any:
     [(tag, body)] = value.items()
     if tag == "@a":
         return arrays[body]
+    if tag == "@s":
+        return SourcePrimaries(_unpack(v, arrays) for v in body)
     if tag == "@t":
         return tuple(_unpack(v, arrays) for v in body)
     if tag == "@d":
