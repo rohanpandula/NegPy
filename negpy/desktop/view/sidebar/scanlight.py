@@ -1131,7 +1131,7 @@ class ScanlightSidebar(QWidget):
         self._reload_presets(select=name)
         self._on_preset_selected(self.preset_combo.currentIndex())
         if os.environ.get("NEGPY_AUTOSCAN"):
-            self._autoscan(15)
+            self._autoscan(900)  # the camera can take minutes to come back
 
     def _autoscan(self, tries: int) -> None:
         """Press Scan once it is ready: NEGPY_AUTOSCAN starts a scan in a session with no pointer."""
