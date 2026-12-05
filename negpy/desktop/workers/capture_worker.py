@@ -1044,7 +1044,8 @@ class CaptureWorker(QObject):
         has emitted `error` or `cancelled`."""
         # With camera centering the frame in the window is the first frame: the dock is not asked to feed
         # the strip, because a feed that fails leaves the film out of place.
-        if (req.whole_strip or req.advance_film) and not req.is_retake and not self._feed_strip(req.port):
+        centers = req.autoalign and hasattr(self._light, "nudge_mm")
+        if (req.whole_strip or req.advance_film) and not req.is_retake and not centers and not self._feed_strip(req.port):
             return False
         if req.whole_strip:
             self._run_strip(req)

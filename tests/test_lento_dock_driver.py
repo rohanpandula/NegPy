@@ -479,8 +479,10 @@ def test_nudge_moves_the_film_by_a_distance(sim, dock):
     assert not any(line.startswith("MOVEBL") for line in sim.lines)
 
 
-def test_advance_always_uses_the_docks_own_frame_move(sim, dock):
-    sim.fmt = "FULL"
-    dock.advance_frame()
-    assert "FRAME NEXT" in sim.lines
-    assert sim.moved_mm == 0
+def test_advance_jogs_by_pitch_on_a_strip_the_dock_has_not_indexed(sim, dock):
+    sim.frames, sim.fmt, sim.st = 4, "FULL", "IDLE"
+    assert dock.advance_frame() == 1
+    assert dock.advance_frame() == 2
+    assert sim.moved_mm == pytest.approx(76.0)
+    assert sim.lines.count("JOG 19.00") == 4  # each frame takes two moves under the dock's limit
+    assert "FRAME NEXT" not in sim.lines

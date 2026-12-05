@@ -23,6 +23,7 @@ Opening the port resets the dock, which then prints a BOOT line.
 from __future__ import annotations
 
 from negpy.kernel.system.i18n import tr
+import math
 import queue
 import re
 import threading
@@ -48,6 +49,7 @@ PING_INTERVAL_S = 5.0
 #: The motor moves one frame and checks the frame edge within this time.
 ADVANCE_TIMEOUT_S = 15.0
 JOG_MAX_MM = 20.0  # the dock refuses a longer JOG
+PITCH_MM = {"FULL": 38.0, "HALF": 19.0}
 MOVE_START_S = 0.2  # a relative move reports busy only after this
 #: One frame of film by format, for a strip the dock has not indexed.
 EXPOSE_WAIT_S = 5.0  # the dock's own exposure on an S press lasts 3 s
@@ -171,6 +173,7 @@ class LentoDock:
         self._light_on = False
         self._continuous = False
         self._last_frameat = ""
+        self._pitch_frames = 0  # frames moved by pitch on a strip the dock has not indexed
         self._in_command = False
         self._last_press = -SCAN_BUTTON_DEBOUNCE_S
         self._timed_light_at = -TIMED_LIGHT_QUIET_S
@@ -274,6 +277,12 @@ class LentoDock:
         self._wait_out_exposure()
         if self._state.get("film") == "0":
             return None
+        pitch = PITCH_MM.get(self._state.get("fmt", ""))
+        if self._state.get("st") == "IDLE" and pitch is not None:
+            # The dock has no frame table for a strip it could not index: FRAME NEXT has nothing to go to.
+            self.nudge_mm(pitch)
+            self._pitch_frames += 1
+            return self._pitch_frames
         self._last_frameat = ""
         self._command(
             "FRAME NEXT",
@@ -289,16 +298,18 @@ class LentoDock:
         self._enter_continuous()
         self._wait_out_exposure()
         # JOG is open to an external host; the dock keeps MOVEBL for its own app.
-        delta = max(-JOG_MAX_MM, min(JOG_MAX_MM, delta))
-        self._command(f"JOG {delta:.2f}", r"^(OK|JOG|ERR)")
-        time.sleep(MOVE_START_S)
-        deadline = time.monotonic() + ADVANCE_TIMEOUT_S
-        while time.monotonic() < deadline:
-            self._command("STATE?", r"^STATE\b")
-            if self._state.get("busy", "0") == "0":
-                return
-            time.sleep(0.05)
-        raise TimeoutError(tr("The dock stayed busy after {value!r}", value="JOG"))
+        steps = max(1, math.ceil(abs(delta) / JOG_MAX_MM))
+        for _ in range(steps):
+            self._command(f"JOG {delta / steps:.2f}", r"^(OK|JOG|ERR)")
+            time.sleep(MOVE_START_S)
+            deadline = time.monotonic() + ADVANCE_TIMEOUT_S
+            while True:
+                self._command("STATE?", r"^STATE\b")
+                if self._state.get("busy", "0") == "0":
+                    break
+                if time.monotonic() > deadline:
+                    raise TimeoutError(tr("The dock stayed busy after {value!r}", value="JOG"))
+                time.sleep(0.05)
 
     def strip_waiting(self) -> bool:
         """True when a strip sits at the entrance and the dock has not fed it, as after a reset.
