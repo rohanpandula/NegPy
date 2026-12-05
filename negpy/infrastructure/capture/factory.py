@@ -6,6 +6,7 @@ Dock transports; the Pico CDC port is a Scanlight. Nothing else is supported.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 from negpy.infrastructure import simulated
@@ -32,6 +33,11 @@ def discover_light() -> str:
 
 
 def open_light(port: Optional[str] = None):
+    # NEGPY_DOCK_DRIVER=upstream selects upstream's Dock driver, which lets the Dock align each frame.
+    if os.environ.get("NEGPY_DOCK_DRIVER", "").lower() == "upstream":
+        from negpy.infrastructure.capture import lights
+
+        return lights.open_light(port)
     forced = simulated.dock_port() or port
     if simulated.enabled() and not forced:
         return Scanlight(None)
