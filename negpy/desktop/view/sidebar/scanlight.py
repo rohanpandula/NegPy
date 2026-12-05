@@ -1130,6 +1130,15 @@ class ScanlightSidebar(QWidget):
     def _select_preset_by_name(self, name: str) -> None:
         self._reload_presets(select=name)
         self._on_preset_selected(self.preset_combo.currentIndex())
+        if os.environ.get("NEGPY_AUTOSCAN"):
+            self._autoscan(15)
+
+    def _autoscan(self, tries: int) -> None:
+        """Press Scan once it is ready: NEGPY_AUTOSCAN starts a scan in a session with no pointer."""
+        if self.scan_btn.isEnabled():
+            self.scan_btn.click()
+        elif tries > 0:
+            QTimer.singleShot(2000, lambda: self._autoscan(tries - 1))
 
     def _preset_selected(self) -> bool:
         data = self.preset_combo.currentData()
