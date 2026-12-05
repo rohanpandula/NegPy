@@ -97,6 +97,7 @@ logger = logging.getLogger(__name__)
 _CAPTURE_BAR = tr("Capturing… %p%")  # the status strip's bar while a scan runs
 _STRIPS_KEY = "scan_strips"  # global setting: roll folder -> StripLog, for the last few rolls
 _STRIPS_KEPT = 12
+SCAN_PRESET_ENV_DELAY_MS = 10000  # the camera session opens before NEGPY_SCAN_PRESET applies
 _BULB_RELEASE_TOOLTIP = tr("What holds the shutter open in Bulb: the camera's USB cable, or a release cable on the Scanlight.")
 _BLEND_SENSOR_TOOLTIP = tr("Sensor crosstalk profile for Blend scans: removes the color leak between the camera's channels.")
 _CHANNEL_COLORS = {"R": THEME.channel_red_text, "G": THEME.channel_green_text, "B": THEME.channel_blue_text, "W": THEME.text_secondary}
@@ -352,6 +353,10 @@ class ScanlightSidebar(QWidget):
         self._init_ui()
         self._connect_signals()
         self._reload_presets()
+        preset = os.environ.get("NEGPY_SCAN_PRESET", "")
+        if preset:
+            # A session with no pointer selects its preset by name, once the camera had time to connect.
+            QTimer.singleShot(SCAN_PRESET_ENV_DELAY_MS, lambda: self._select_preset_by_name(preset))
         self.controller.set_keep(self._settings.keep.value, self._settings.size_mp)
 
     def _load_settings(self) -> ScanlightSettings:
@@ -1121,6 +1126,10 @@ class ScanlightSidebar(QWidget):
         self._refresh_light_channels()
         self._refresh_preset_hint()
         self._apply_gating()
+
+    def _select_preset_by_name(self, name: str) -> None:
+        self._reload_presets(select=name)
+        self._on_preset_selected(self.preset_combo.currentIndex())
 
     def _preset_selected(self) -> bool:
         data = self.preset_combo.currentData()
