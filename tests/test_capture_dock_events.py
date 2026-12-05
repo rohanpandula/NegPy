@@ -23,6 +23,7 @@ class FakeSerial:
         self.pending: deque[str] = deque(["BOOT LentoDock"])
         self.reference_reply = "REFLIGHT valid=1 cont=210,95,80"
         self.direct = False
+        self.filmcfg_reply = "FILMCFG ok"
 
     def push(self, *lines: str) -> None:
         self.pending.extend(lines)
@@ -41,7 +42,7 @@ class FakeSerial:
         elif command.startswith("STATS"):
             self.pending.append("STAT length=2 drops=0 busy=0")
         elif command.startswith("FILMCFG"):
-            self.pending.append("FILMCFG ok")
+            self.pending.append(self.filmcfg_reply)
         elif command == "MOVESPD":
             self.pending.append("MOVESPD=600 eject=900")
         elif command.startswith("PING"):
@@ -98,6 +99,7 @@ def dock(monkeypatch: pytest.MonkeyPatch):
         ("PAUSE 1", "pause", {"value": "1"}),
         ("PAUSE 0", "pause", {"value": "0"}),
         ("SCANACK", "scan", {}),
+        ("SCANREQ", "scan", {}),
         ("SEQSHOT R", "seq_shot", {"channel": "R"}),
         ("SEQSHOT g", "seq_shot", {"channel": "G"}),
         ("WINCLEAR", "window_cleared", {}),
@@ -116,6 +118,43 @@ def test_parse_event_classifies(line: str, kind: str, fields: dict[str, str]) ->
 @pytest.mark.parametrize("line", ["", "OK", "STATE link=1 busy=0", "SOMETHING NEW"])
 def test_parse_event_ignores_replies_and_unknown_lines(line: str) -> None:
     assert parse_event(line) is None
+
+
+def test_s_button_tap_requests_one_scan(dock):
+    driver, _serial = dock
+    events = []
+    driver.set_event_callback(lambda event: events.append(event.kind))
+    for line in ("BTN adv=0 back=0 shutter=0", "BTN adv=0 back=0 shutter=1", "BTN adv=0 back=0 shutter=0", "SCANREQ"):
+        driver._dispatch(line)
+    assert events == ["scan"]
+
+
+def test_s_button_hold_is_left_to_the_dock(dock):
+    driver, _serial = dock
+    events = []
+    driver.set_event_callback(lambda event: events.append(event.kind))
+    driver._dispatch("BTN adv=0 back=0 shutter=1")
+    driver._shutter_down_at -= lento_dock.SCAN_BUTTON_HOLD_S
+    driver._dispatch("BTN adv=0 back=0 shutter=0")
+    assert events == []
+
+
+def test_scan_request_without_button_polling_requests_a_scan(dock):
+    driver, _serial = dock
+    events = []
+    driver.set_event_callback(lambda event: events.append(event.kind))
+    driver._dispatch("SCANREQ")
+    assert events == ["scan"]
+
+
+def test_refused_filmcfg_is_recorded(monkeypatch):
+    monkeypatch.setattr(lento_dock.threading, "Thread", _NoThread)
+    monkeypatch.setattr(lento_dock.time, "sleep", lambda _s: None)
+    serial = FakeSerial()
+    serial.filmcfg_reply = "ERR HOST"
+    driver = LentoDock(serial_obj=serial)
+    assert driver.refused_settings == ["autoalign 0", "startcal 0"]
+    driver.close()
 
 
 @pytest.mark.parametrize(("model", "format_name", "pitch"), [("35", "HALF", 19.0), ("120", "6X7", 70.0)])

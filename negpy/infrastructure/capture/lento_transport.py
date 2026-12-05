@@ -35,6 +35,8 @@ LIGHT_DELAY_MS = 150
 # CONTHOLD has to be refreshed or the firmware drops the panel after ~60 s.
 HOLD_REFRESH_S = 45.0
 EVENT_POLL_S = 0.4
+BUTTON_POLL_S = 0.1  # a tap of S lasts longer than this
+SCAN_BUTTON_HOLD_S = 1.0  # S held this long is the Dock's own action, not Scan
 # The Dock acknowledges a move before its motor starts. A move waits this long for STATE to report busy.
 MOVE_START_WAIT_S = 0.2
 # Pause between STATE polls while a move runs, and between polls for it to start.
@@ -99,7 +101,7 @@ def parse_event(line: str) -> Optional[DockEvent]:
         return DockEvent("border", line, fields)
     if head == "ROLLEND" or head in ("END", "ROLL_END_FLAG"):
         return DockEvent("roll_end", line, fields)
-    if head in ("SCANACK", "SCAN_ACK"):
+    if head in ("SCANACK", "SCAN_ACK", "SCANREQ"):
         return DockEvent("scan", line, fields)
     if head in ("SCANSTOP", "SCAN_STOP"):
         return DockEvent("scan_stop", line, fields)
@@ -164,6 +166,7 @@ class LentoDock:
         self._initialized = False
         self.needs_sync = False
         self.settings: dict = {}
+        self.refused_settings: list[str] = []
         self._move_speed = None
         self._on = False
         self._closed = False
@@ -178,6 +181,9 @@ class LentoDock:
         self._replies_lock = threading.Lock()
         self._event_thread: Optional[threading.Thread] = None
         self._frame_index = 0
+        self._scan_sent = False  # this driver is sending SCAN, so a SCANREQ that follows is its reply
+        self._btn_seen = False  # the Dock answers BTN?, so the S button is read directly
+        self._shutter_down_at: Optional[float] = None
         self._inserting = False  # this driver is sending INSERT, so the insert state that follows is not a button press
         self._lit = False
         self._dark = True
@@ -202,7 +208,10 @@ class LentoDock:
         # pitch plus the fine nudge buttons keeps a triplet on one frame.
         for setting in ("autoalign 0", "startcal 0"):
             self._write(f"FILMCFG {setting}\r\n".encode())
-            self._wait_for(("FILMCFG ",), 1.5)
+            if self._wait_for(("FILMCFG ", "ERR"), 1.5).startswith("ERR"):
+                # Firmware with the host API refuses FILMCFG from an outside host: its own alignment stays on.
+                logger.warning("Lento Dock fw %s refused FILMCFG %s", self.fw, setting)
+                self.refused_settings.append(setting)
         self._write(b"CONTHOLD 1\r\n")
         self._wait_for(("OK", "ERR"), 1.0)
         self._write(b"EXPMODE CONT\r\n")
@@ -340,7 +349,12 @@ class LentoDock:
                 self._frame_index = 0  # the strip goes in from its start: the count begins again at the next frame_position()
                 self._emit_event(DockEvent("insert", line, dict(self.state)))
             return
+        if line.startswith("BTN "):
+            self._on_buttons(line)
+            return
         event = parse_event(line)
+        if event is not None and line.upper().startswith("SCANREQ") and (self._scan_sent or self._btn_seen):
+            event = None
         if event is None:
             with self._replies_lock:
                 self._replies.append(line)
@@ -359,16 +373,36 @@ class LentoDock:
         except Exception:
             logger.debug("Dock event callback failed", exc_info=True)
 
+    def _on_buttons(self, line: str) -> None:
+        """A tap of S works as Scan, on release. A hold is the Dock's own action."""
+        self._btn_seen = True
+        down = "shutter=1" in line.split()
+        now = time.monotonic()
+        if down and self._shutter_down_at is None:
+            self._shutter_down_at = now
+        elif not down and self._shutter_down_at is not None:
+            held = now - self._shutter_down_at
+            self._shutter_down_at = None
+            if held < SCAN_BUTTON_HOLD_S:
+                self._emit_event(DockEvent("scan", line))
+
     def _event_loop(self) -> None:
-        """Poll `PING` so firmware events reach the host even between commands."""
+        """Poll `BTN?` for the S button, and `PING` so firmware events reach the host between commands."""
+        ping_every = round(EVENT_POLL_S / BUTTON_POLL_S)
+        tick = 0
         while not self._closed:
-            time.sleep(EVENT_POLL_S)
+            time.sleep(BUTTON_POLL_S)
             if self._closed:
                 return
+            tick += 1
             with self._lock:
                 if self._closed:
                     return
                 try:
+                    self._write(b"BTN?\r\n")
+                    self._readline(0.2)
+                    if tick % ping_every:
+                        continue
                     self._write(b"PING\r\n")
                     self._readline(1.0)
                 except Exception:
@@ -628,7 +662,11 @@ class LentoDock:
             self.update_filmcfg(followborders=1)
             self.drain_events("border")
             self.drain_events("roll_end")
-            self._request("SCAN", 3.0)
+            self._scan_sent = True
+            try:
+                self._request("SCAN", 3.0)
+            finally:
+                self._scan_sent = False
             self._wait_event(("border", "roll_end"), 90.0)
             self._wait_ready()
 
