@@ -29,7 +29,7 @@ class SimDockSerial:
         self.sleep_s = 90
         self.asleep = False  # a sleeping dock answers nothing
         self.shutter = 0  # the S button, held down
-        self.moved_mm = 0.0  # film moved by MOVEBL
+        self.moved_mm = 0.0  # film moved by JOG
         self.fmt = ""  # the film format in STATE, as newer firmware reports it
         self.answers_btn = True  # firmware before the published API may not know BTN?
         self.busy = 0  # the next commands answered BUSY, as during the dock's own exposure
@@ -171,12 +171,10 @@ class SimDockSerial:
             self._say("EJECTED")
             self._say(self._state())
         elif cmd == "MOVEBL":
-            parts = arg.split()
-            if len(parts) == 2:
-                self.moved_mm += float(parts[0])
-                self._say("OK")
-            else:
-                self._say("ERR")
+            self._say("ERR HOST")  # an external host cannot send it
+        elif cmd == "JOG":
+            self.moved_mm += float(arg)
+            self._say("OK")
         elif cmd == "CONTRGB":
             parts = arg.split()
             if len(parts) == 3 and all(p.isdigit() and int(p) <= 1000 for p in parts):

@@ -47,10 +47,9 @@ DOCK_FULL_SCALE = 1000
 PING_INTERVAL_S = 5.0
 #: The motor moves one frame and checks the frame edge within this time.
 ADVANCE_TIMEOUT_S = 15.0
-NUDGE_SPEED = 600  # steps per second for a relative move: slow enough that the film stops where asked
+JOG_MAX_MM = 20.0  # the dock refuses a longer JOG
 MOVE_START_S = 0.2  # a relative move reports busy only after this
 #: One frame of film by format, for a strip the dock has not indexed.
-PITCH_MM = {"FULL": 38.0, "HALF": 19.0}
 EXPOSE_WAIT_S = 5.0  # the dock's own exposure on an S press lasts 3 s
 BUSY_RETRY_S = 0.25  # the API's retry interval for a BUSY reply
 SCAN_BUTTON_DEBOUNCE_S = 1.0
@@ -175,7 +174,6 @@ class LentoDock:
         self._in_command = False
         self._last_press = -SCAN_BUTTON_DEBOUNCE_S
         self._timed_light_at = -TIMED_LIGHT_QUIET_S
-        self._pitch_frames = 0  # frames moved by pitch on a strip the dock has not indexed
         self._btn_seen = False  # the dock answers BTN?, so the S button is read directly
         self._last_rx = time.monotonic()
         self._silent = False
@@ -276,12 +274,6 @@ class LentoDock:
         self._wait_out_exposure()
         if self._state.get("film") == "0":
             return None
-        pitch = PITCH_MM.get(self._state.get("fmt", ""))
-        if self._state.get("st") == "IDLE" and pitch is not None:
-            # The dock has no frame table for a strip placed by hand: FRAME NEXT has nothing to go to.
-            self.nudge_mm(pitch)
-            self._pitch_frames += 1
-            return self._pitch_frames
         self._last_frameat = ""
         self._command(
             "FRAME NEXT",
@@ -296,7 +288,9 @@ class LentoDock:
         """Move the film by `delta` mm and wait until it stops. The scan's camera centering calls this."""
         self._enter_continuous()
         self._wait_out_exposure()
-        self._command(f"MOVEBL {delta:.2f} {NUDGE_SPEED}", r"^(OK|ERR)")
+        # JOG is open to an external host; the dock keeps MOVEBL for its own app.
+        delta = max(-JOG_MAX_MM, min(JOG_MAX_MM, delta))
+        self._command(f"JOG {delta:.2f}", r"^(OK|JOG|ERR)")
         time.sleep(MOVE_START_S)
         deadline = time.monotonic() + ADVANCE_TIMEOUT_S
         while time.monotonic() < deadline:
@@ -304,7 +298,7 @@ class LentoDock:
             if self._state.get("busy", "0") == "0":
                 return
             time.sleep(0.05)
-        raise TimeoutError(tr("The dock stayed busy after {value!r}", value="MOVEBL"))
+        raise TimeoutError(tr("The dock stayed busy after {value!r}", value="JOG"))
 
     def strip_waiting(self) -> bool:
         """True when a strip sits at the entrance and the dock has not fed it, as after a reset.

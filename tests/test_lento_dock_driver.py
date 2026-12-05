@@ -475,12 +475,12 @@ def test_a_silent_dock_reads_as_disconnected(sim):
 def test_nudge_moves_the_film_by_a_distance(sim, dock):
     dock.nudge_mm(-0.8)
     assert sim.moved_mm == pytest.approx(-0.8)
-    assert f"MOVEBL -0.80 {lento_dock.NUDGE_SPEED}" in sim.lines
+    assert "JOG -0.80" in sim.lines
+    assert not any(line.startswith("MOVEBL") for line in sim.lines)
 
 
-def test_advance_moves_by_pitch_on_a_strip_the_dock_has_not_indexed(sim, dock):
-    sim.frames, sim.fmt, sim.st = 4, "FULL", "IDLE"
-    assert dock.advance_frame() == 1
-    assert dock.advance_frame() == 2
-    assert sim.moved_mm == pytest.approx(76.0)
-    assert "FRAME NEXT" not in sim.lines
+def test_advance_always_uses_the_docks_own_frame_move(sim, dock):
+    sim.fmt = "FULL"
+    dock.advance_frame()
+    assert "FRAME NEXT" in sim.lines
+    assert sim.moved_mm == 0
