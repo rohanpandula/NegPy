@@ -87,6 +87,7 @@ class ScanlightSettings:
     clear_on_roll_end: bool = True  # run the tail out at the roll end
     film_transport: str = "off"  # a light that moves film: "off", "next" (one frame per Scan) or "strip" (the whole strip)
     strip_flat: bool = False  # after a whole strip ejects, shoot the empty dock for the roll's Flat Field profile
+    scan_imprint: bool = False  # capture a shifted inter-frame imprint shot, stitch a wider negative, and OCR exposure into EXIF
     capture_delay_s: float = 0.0  # seconds Scan and Retake hold the first exposure
     keep: KeepMode = KeepMode.RAW  # what a scanned Trichrome frame leaves on disk
     size_mp: int = 0  # megapixels the kept TIFF and JPEG shrink to; 0 = full size
