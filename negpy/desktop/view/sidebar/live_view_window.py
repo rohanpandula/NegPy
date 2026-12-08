@@ -234,13 +234,24 @@ class LiveViewWindow(QDialog):
         self.crop_btn.toggled.connect(lambda on: None if on else self.image.set_crop_guide(None))
         self.peaking_btn.toggled.connect(lambda on: None if on else self.image.set_peaking(None))
 
+        readout_row = QHBoxLayout()
+        readout_row.setContentsMargins(0, 0, 0, 0)
         self.focus_label = hint_label("")
         self.focus_label.setToolTip(
             wrap_tooltip(tr("Sharpness compared with the best seen: turn the focus ring past the peak and back to find it."))
         )
         self._focus_kind = "muted"
-        layout.addWidget(self.focus_label)
+        self.tilt_label = hint_label("")
+        self.tilt_label.setToolTip(
+            wrap_tooltip(tr("Tilt of the film edge in degrees: adjust the camera or holder until it reads near zero."))
+        )
+        self.tilt_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._tilt_kind = "muted"
+        readout_row.addWidget(self.focus_label, 1)
+        readout_row.addWidget(self.tilt_label)
+        layout.addLayout(readout_row)
         self.set_focus(None)
+        self.set_tilt(None)
 
         # Shown in the image's place on bodies that advertise no live view (issue #621). The
         # window still scans: only the preview pane is replaced, so the toolbar, the settings row
@@ -390,6 +401,7 @@ class LiveViewWindow(QDialog):
         """
         self.image.setVisible(available)
         self.focus_label.setVisible(available)
+        self.tilt_label.setVisible(available)
         self.histogram.setVisible(available and self.histogram_btn.isChecked())
         self.histogram_btn.setEnabled(available)
         self.zebra_btn.setEnabled(available)
@@ -414,6 +426,21 @@ class LiveViewWindow(QDialog):
         if kind != self._focus_kind:
             self._focus_kind = kind
             set_hint_kind(self.focus_label, kind)
+
+    def set_tilt(self, degrees: Optional[float]) -> None:
+        """Show the live film-edge tilt reading in degrees, or None when unreadable."""
+        if degrees is None:
+            text, kind = tr("Level: —"), "muted"
+        elif abs(degrees) <= 0.15:
+            text, kind = tr("Level: {angle:+.1f}° (level)", angle=degrees), "success"
+        elif abs(degrees) <= 0.6:
+            text, kind = tr("Level: {angle:+.1f}°", angle=degrees), "muted"
+        else:
+            text, kind = tr("Level: {angle:+.1f}°", angle=degrees), "warning"
+        self.tilt_label.setText(text)
+        if kind != self._tilt_kind:
+            self._tilt_kind = kind
+            set_hint_kind(self.tilt_label, kind)
 
     def set_progress(self, frac: float) -> None:
         self._flash_token += 1

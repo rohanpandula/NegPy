@@ -10,17 +10,19 @@ from negpy.kernel.system.i18n import mark, tr
 import math
 import os
 import statistics
-from collections import deque
-from functools import partial
-import threading
 import subprocess
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Callable, Optional
 
+import numpy as np
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from negpy.infrastructure.capture.base import CAPTURE_ORDER, BulbRelease, CaptureSettings, Channel
+from negpy.infrastructure.capture.factory import open_light
 from negpy.infrastructure.capture.gphoto import (
     CameraCapabilities,
     CameraClaimedError,
@@ -29,12 +31,20 @@ from negpy.infrastructure.capture.gphoto import (
     LiveViewUnsupported,
     list_cameras,
 )
-from negpy.infrastructure.capture.factory import open_light
 from negpy.infrastructure.capture.lento_transport import LentoDock
 from negpy.infrastructure.capture.settings import WhiteCaptureMode
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.kernel.system.logging import get_logger
-from negpy.services.capture.align import is_clear_film, measure_frame_shift
+
+from negpy.services.capture.align import (
+    find_gap_in_band,
+    is_clear_film,
+    is_dense_film,
+    measure_centered_margins,
+    measure_frame_shift,
+    measure_shift_2d,
+    measure_single_edge_offset,
+)
 from negpy.services.capture.calibration import (
     CLIP_CEILING,
     REFERENCE_LEVELS,
@@ -46,16 +56,23 @@ from negpy.services.capture.calibration import (
     scan_ladder,
     true_seconds,
 )
+from negpy.services.capture.presets import framing_levels
 from negpy.services.capture.service import CaptureError, CaptureService, capture_single
 
 logger = get_logger(__name__)
 
-# Waits on the Auto Roll path, in seconds. Each is the time a part needs to settle: tune it on the rig.
+# Waits on the Auto Roll path, in seconds. Each is the time a part needs to settle.
 _LIGHT_SETTLE_S = 0.35  # live view after a change of light colour, before a frame can be trusted
 _NUDGE_SETTLE_S = 0.4  # the film after an Align nudge
 _PREVIEW_START_WAIT_S = 1.5  # live view to start streaming
 _PREVIEW_FRAME_WAIT_S = 1.5  # one live-view frame to arrive
 _HANDOFF_MAX_S = 30.0  # a longer pause between two frames is a pause, not the handoff
+_DEFAULT_35MM_PITCH_MM = 37.7
+_DEFAULT_GAP_RATIO = 48.0 / 1024.0
+_STOP_SHORT_MM = 5.0
+_LEADER_SEEK_STEP_MM = 6.0
+_LEADER_SEEK_MAX_STEPS = 40
+_IMPRINT_OFFSET_MM = 3.5  # shift to expose the leading (left-side) inter-frame data imprint cleanly in view
 
 
 @dataclass
@@ -137,6 +154,7 @@ class CaptureRequest:
     advance_film: bool = False  # after a Scan, move the film to the next frame on a light that has a film transport
     whole_strip: bool = False  # scan and advance frame after frame until the strip ends or Stop
     strip_flat: bool = False  # with whole_strip: after the eject, shoot the empty dock for the roll's Flat Field profile
+    scan_imprint: bool = False  # capture a shifted inter-frame imprint shot, stitch a wider negative, and OCR into EXIF
     shutter_ladder: tuple[str, ...] = ()  # the body's shutter labels, for the flat's own exposure
 
 
@@ -319,6 +337,44 @@ class RollSpacing:
 
 
 @dataclass
+class _GapAnchorState:
+    """Learned rig scale, strip pitch, gap width, and unclipped framing light for forward-only gap centering."""
+
+    px_per_mm: float = 0.0
+    gap_px: float = 0.0
+    base_ref: float = 0.0
+    pitch_samples: list[float] = field(default_factory=list)
+    prev_gap_x: Optional[float] = None
+    prev_center_move_mm: float = 0.0
+    framing_levels: Optional[tuple[int, int, int]] = None
+
+    def reset_strip(self) -> None:
+        """Clear per-strip tracking while keeping calibrated rig scale."""
+        self.pitch_samples.clear()
+        self.prev_gap_x = None
+        self.prev_center_move_mm = 0.0
+        self.base_ref = 0.0
+        self.framing_levels = None
+
+    def reset(self) -> None:
+        self.px_per_mm = 0.0
+        self.gap_px = 0.0
+        self.reset_strip()
+
+    def load_rig_calibration(self, px_per_mm: float, gap_px: float = 0.0) -> None:
+        if math.isfinite(px_per_mm) and 10.0 <= px_per_mm <= 200.0:
+            self.px_per_mm = float(px_per_mm)
+        if math.isfinite(gap_px) and 10.0 <= gap_px <= 200.0:
+            self.gap_px = float(gap_px)
+
+    def pitch_px(self, width: int) -> float:
+        if self.pitch_samples:
+            return float(np.median(self.pitch_samples))
+        px_mm = self.px_per_mm or (width / 36.6)
+        return _DEFAULT_35MM_PITCH_MM * px_mm
+
+
+@dataclass
 class _EarlyAdvance:
     """A film move started while the camera processes a Blend frame, and its `_advance_film` result."""
 
@@ -336,6 +392,7 @@ class CaptureWorker(QObject):
     #: One set_camera_setting call ran to completion: verified, rejected, or skipped without a
     #: session. Always fires, so the sidebar's pending-write gate on Scan cannot stick.
     camera_setting_applied = pyqtSignal(str)
+    frame_number_captured = pyqtSignal(int)  # emitted just before `finished` so whole-strip frames keep true numbers
     finished = pyqtSignal(list)  # [red_path, green_path, blue_path]
     #: A frame's exposure clipped: (RAW paths, frame number, {letter: clipped share of the middle of the frame}).
     #: Only a frame that clipped reports, and it comes seconds after `finished`.
@@ -375,6 +432,9 @@ class CaptureWorker(QObject):
     reference_light_ready = pyqtSignal(int, int, int)  # levels restored from Dock flash
     dock_admin_result = pyqtSignal(str, object)
     base_metered = pyqtSignal(int, int, int, str)
+    rig_calibration_updated = pyqtSignal(float, float)  # learned px_per_mm, gap_px for this rig
+    frame_uncertain = pyqtSignal(int, str)  # frame_number, reason when placement was not visually verified
+    imprint_frame_ready = pyqtSignal(str, object)  # stitched TIFF path, dict with crop/analysis rects and parsed EXIF
 
     def __init__(self) -> None:
         super().__init__()
@@ -382,6 +442,10 @@ class CaptureWorker(QObject):
         self._light_port = ""
         self._align_unsupported = False
         self._align_slope: Optional[float] = None  # the response the last successful align confirmed
+        self._gap_state = _GapAnchorState()
+        self._pre_centered = False  # set when forward-only gap advance already centered the next frame
+        self._placement_verified = True  # False when a frame landed without visual gap confirmation
+        self._staged_imprint: Optional[tuple] = None  # (TemporaryDirectory, paths) captured at stop-short for next frame
         self._align_moved = False  # the last align moved the film past its probe
         self._paused = threading.Event()
         self._roll_frames = 0
@@ -521,6 +585,8 @@ class CaptureWorker(QObject):
             self._light = None
         self._align_unsupported = False
         self._align_slope = None
+        self._gap_state.reset()
+        self._pre_centered = False
         self._spacing.reset("light reconnect")
         self._light = open_light(port or None)
         self._light_port = port
@@ -817,8 +883,430 @@ class CaptureWorker(QObject):
         finally:
             self.dock_event.emit("transport_idle", {})
 
+    @staticmethod
+    def _supports_gap_advance(light) -> bool:
+        """True on full-frame 35mm transports that support relative JOG moves and film sensing."""
+        if not (getattr(light, "supports_jog", False) and hasattr(light, "nudge_mm") and hasattr(light, "film_present")):
+            return False
+        info = getattr(light, "info", None)
+        model = str(getattr(info, "model", "")).lstrip("0")
+        if model and model != "35":
+            return False
+        dock_format = getattr(light, "dock_format", None)
+        fmt = dock_format() if callable(dock_format) else ""
+        return fmt in ("", "FULL")
+
+    def set_rig_calibration(self, px_per_mm: float, gap_px: float = 0.0) -> None:
+        """Seed framing scale learned on this rig across strips and resumes."""
+        self._gap_state.load_rig_calibration(px_per_mm, gap_px)
+
     def _align_frame(self, light, levels: tuple[int, int, int]) -> bool:
         """Centre the frame horizontally from live-view edges, self-calibrating the nudge sign."""
+        if self._pre_centered:
+            self._pre_centered = False
+            return True
+        self._align_dimmed = False
+        try:
+            return self._centre_frame(light, levels)
+        finally:
+            if self._align_dimmed:
+                light.set_color(r=levels[0], g=levels[1], b=levels[2])
+
+    def _auto_framing_levels(self, light, camera, levels: tuple[int, int, int]) -> tuple[Optional[np.ndarray], int]:
+        """Set a framing light level whose live view stays unclipped and above LED turn-on."""
+        cur = self._gap_state.framing_levels or framing_levels(*levels)
+        # Keep channels balanced and above zero when dimming.
+        cur = tuple(max(1, c) if orig > 0 else 0 for c, orig in zip(cur, levels))
+        seq = camera.preview_sequence()
+        frame = None
+        for _ in range(5):
+            self._align_dimmed = True
+            light.set_color(r=cur[0], g=cur[1], b=cur[2])
+            time.sleep(_LIGHT_SETTLE_S)
+            seq = camera.preview_sequence()
+            _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+            frame, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+            if frame is None:
+                return None, seq
+            p99 = float(np.percentile(frame, 99))
+            if 110.0 <= p99 <= 238.0:
+                self._gap_state.framing_levels = cur
+                return frame, seq
+            if p99 > 238.0:
+                nxt = tuple(max(6, c // 2) if c > 0 else 0 for c in cur)
+                if nxt == cur:
+                    nxt = tuple(max(1, c - 2) if c > 0 else 0 for c in cur)
+            else:
+                nxt = tuple(min(orig, max(c + 4, int(round(c * 1.5)))) if orig > 0 else 0 for c, orig in zip(cur, levels))
+            if nxt == cur:
+                break
+            cur = nxt
+        self._gap_state.framing_levels = cur
+        return frame, seq
+
+    def _seek_first_frame_from_leader(
+        self, light, camera, frame: np.ndarray, seq: int
+    ) -> tuple[Optional[np.ndarray], int]:
+        """Step forward past a fogged film tip and clear leader until Frame 1 enters the gate."""
+        width = frame.shape[1]
+        px_per_mm = self._gap_state.px_per_mm or (width / 36.6)
+        gap_px = self._gap_state.gap_px or (_DEFAULT_GAP_RATIO * width)
+        self.status.emit(tr("Advancing past film leader to Frame 1…"))
+        cur = frame
+        for _ in range(_LEADER_SEEK_MAX_STEPS):
+            has_film = light.film_present() or (hasattr(light, "strip_waiting") and light.strip_waiting())
+            if self._cancel.is_set() or not has_film:
+                return None, seq
+            self._align_moved = True
+            light.nudge_mm(_LEADER_SEEK_STEP_MM)
+            time.sleep(_NUDGE_SETTLE_S)
+            _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+            cur, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+            if cur is None:
+                return None, seq
+            self.dock_event.emit("alignment_preview", {"frame": cur})
+            if is_dense_film(cur) or is_clear_film(cur):
+                continue
+            if measure_centered_margins(cur) is not None:
+                return cur, seq
+            reading = find_gap_in_band(cur, int(width * 0.04), int(width * 0.96), expected_gap_px=gap_px)
+            if reading is None:
+                continue
+            if reading.mode == "left_only":
+                # Trailing edge of a fogged leader tip moving into clear leader: keep advancing.
+                continue
+            if reading.mode in ("right_only", "imprint"):
+                if reading.right > width * 0.78:
+                    # Wait until Frame 1's leading edge sits well inside the gate before centering.
+                    continue
+                self._gap_state.base_ref = reading.base
+                frame_px = min(width - 4.0, px_per_mm * 36.0)
+                target_left = 0.5 * (width - frame_px)
+                want_left_px = reading.right - target_left
+                move_mm = max(0.0, min(30.0, want_left_px / px_per_mm))
+                if move_mm >= 0.5 and not self._cancel.is_set():
+                    light.nudge_mm(move_mm)
+                    time.sleep(_NUDGE_SETTLE_S)
+                    _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+                    after, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+                    if after is not None:
+                        self.dock_event.emit("alignment_preview", {"frame": after})
+                        return after, seq
+                return cur, seq
+            # mode == "both": full gap visible between Frame 1 and Frame 2.
+            return cur, seq
+        return None, seq
+
+    def _try_tight_frame_margins(self, light, camera, levels: tuple[int, int, int]) -> Optional[bool]:
+        """Tight-fill alignment for Frame 1 or resumed frames: seek past leader, polish thin borders, or recover from gap."""
+        if not self._supports_gap_advance(light):
+            return None
+        if self._cancel.is_set():
+            return False
+        frame, seq = self._auto_framing_levels(light, camera, levels)
+        if frame is None:
+            return None
+        self.dock_event.emit("alignment_preview", {"frame": frame})
+        width = frame.shape[1]
+        px_per_mm = self._gap_state.px_per_mm or (width / 36.6)
+        margins = measure_centered_margins(frame)
+        if margins is None and (is_dense_film(frame) or is_clear_film(frame)):
+            found, seq = self._seek_first_frame_from_leader(light, camera, frame, seq)
+            if found is None:
+                return False
+            frame = found
+            margins = measure_centered_margins(frame)
+        if margins is None:
+            # First close the 8–30 px dead zone where one edge is clipped and the other margin is too thin for a full gap.
+            edge_shift = measure_single_edge_offset(frame, expected_frame_px=min(width - 4.0, px_per_mm * 36.0))
+            if edge_shift is not None and abs(edge_shift) >= 2.0:
+                move_mm = max(-10.0, min(10.0, edge_shift / px_per_mm))
+                if self._cancel.is_set():
+                    return False
+                self._align_moved = True
+                light.nudge_mm(move_mm)
+                time.sleep(_NUDGE_SETTLE_S)
+                _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+                after, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+                if after is not None:
+                    self.dock_event.emit("alignment_preview", {"frame": after})
+                    lag, corr = measure_shift_2d(frame, after, -int(round(edge_shift)), window=40)
+                    if corr >= 0.35 and abs(move_mm) >= 1.0 and abs(lag) >= 15:
+                        px_per_mm = 0.7 * px_per_mm + 0.3 * (abs(lag) / abs(move_mm))
+                        self._gap_state.px_per_mm = px_per_mm
+                    frame = after
+                    margins = measure_centered_margins(frame)
+                    if margins is None and corr >= 0.35:
+                        self._placement_verified = True
+                        logger.info("tight align: centered via single edge (%.2f mm, r=%.2f)", move_mm, corr)
+                        return True
+        if margins is None:
+            # A grossly misaligned tight frame shows an inter-frame gap inside the view instead of thin edge slivers.
+            gap_px = self._gap_state.gap_px or (_DEFAULT_GAP_RATIO * width)
+            reading = find_gap_in_band(frame, int(width * 0.05), int(width * 0.95), expected_gap_px=gap_px)
+            if reading is None:
+                return None
+            pitch_px = self._gap_state.pitch_px(width)
+            if reading.mode == "both":
+                self._gap_state.gap_px = reading.width
+                self._gap_state.base_ref = reading.base
+            # Snap whichever frame occupies most of the view (left of a right-side gap, or right of a left-side gap).
+            if reading.center >= width * 0.5:
+                want_left_px = (reading.center - pitch_px / 2.0) - (width / 2.0)
+            else:
+                want_left_px = (reading.center + pitch_px / 2.0) - (width / 2.0)
+            move_mm = max(-20.0, min(20.0, want_left_px / px_per_mm))
+            if self._cancel.is_set():
+                return False
+            self._align_moved = True
+            light.nudge_mm(move_mm)
+            time.sleep(_NUDGE_SETTLE_S)
+            _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+            after, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+            verified = False
+            if after is not None:
+                self.dock_event.emit("alignment_preview", {"frame": after})
+                lag, corr = measure_shift_2d(frame, after, -int(round(want_left_px)), window=45)
+                verified = corr >= 0.35
+                err_px = want_left_px - (-lag)
+                if corr >= 0.35 and abs(move_mm) >= 1.5 and abs(lag) >= 20:
+                    px_per_mm = 0.7 * px_per_mm + 0.3 * (abs(lag) / abs(move_mm))
+                    self._gap_state.px_per_mm = px_per_mm
+                    self.rig_calibration_updated.emit(px_per_mm, self._gap_state.gap_px)
+                if corr >= 0.35 and abs(err_px) >= 2.5 and not self._cancel.is_set():
+                    light.nudge_mm(max(-2.0, min(2.0, err_px / px_per_mm)))
+                    time.sleep(_NUDGE_SETTLE_S)
+                    _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+                    after, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+                if after is not None:
+                    frame = after
+                    margins = measure_centered_margins(frame)
+            if margins is None:
+                self._placement_verified = verified
+                logger.info(
+                    "tight align: recovered from gap at %.1fpx (%s) via %.2f mm (verified=%s)",
+                    reading.center,
+                    reading.mode,
+                    move_mm,
+                    verified,
+                )
+                return True
+        left, right = margins
+        frame_px = width - left - right
+        if frame_px <= 0.88 * width:
+            return None
+        px_per_mm = frame_px / 36.0
+        self._gap_state.px_per_mm = px_per_mm
+        self.rig_calibration_updated.emit(px_per_mm, self._gap_state.gap_px)
+        diff_px = left - right  # positive: frame is too far right, move left (+JOG)
+        if abs(diff_px) <= 6:
+            self._placement_verified = True
+            logger.info("tight align: already centered (L=%dpx R=%dpx, %.2f px/mm)", left, right, px_per_mm)
+            self.status.emit(tr("Align: frame is already centered."))
+            return True
+        want_left_px = diff_px / 2.0
+        move_mm = want_left_px / px_per_mm
+        if self._cancel.is_set():
+            return False
+        self._align_moved = True
+        light.nudge_mm(move_mm)
+        time.sleep(_NUDGE_SETTLE_S)
+        _, seq = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+        after, _ = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+        verified = False
+        if after is not None:
+            self.dock_event.emit("alignment_preview", {"frame": after})
+            lag, r = measure_shift_2d(frame, after, -int(round(want_left_px)), window=30)
+            verified = r >= 0.35
+            err_px = want_left_px - (-lag)
+            if r >= 0.35 and abs(err_px) >= 2.5 and not self._cancel.is_set():
+                light.nudge_mm(err_px / px_per_mm)
+                time.sleep(_NUDGE_SETTLE_S)
+        self._placement_verified = verified
+        logger.info("tight align: nudged %.2f mm from L=%dpx R=%dpx (verified=%s)", move_mm, left, right, verified)
+        return True
+
+    def _advance_and_center_by_gap(
+        self, light, levels: tuple[int, int, int], *, imprint_req: Optional[CaptureRequest] = None
+    ) -> Optional[bool]:
+        """Forward-only stop-short advance that reads the full inter-frame gap, then centers the next frame.
+
+        Returns True at end of strip, False when the next frame is positioned, or None to fall back
+        (only before any film motion has occurred).
+        """
+        if not self._supports_gap_advance(light) or self._align_unsupported:
+            return None
+        camera = self._acquire_camera()
+        if not hasattr(camera, "wait_preview_frame"):
+            return None
+        if not light.film_present():
+            return True
+        if self._cancel.is_set():
+            return None
+        if not camera.is_running():
+            try:
+                camera.start()
+            except LiveViewUnsupported:
+                self._align_unsupported = True
+                return None
+            deadline = time.monotonic() + _PREVIEW_START_WAIT_S
+            while not camera.is_running() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        if not camera.is_running():
+            return None
+
+        state = self._gap_state
+        self._align_dimmed = False
+        try:
+            self.status.emit(tr("Moving the film to the next frame…"))
+            if state.framing_levels is None:
+                seed, _ = self._auto_framing_levels(light, camera, levels)
+                if seed is None:
+                    return None
+                width = seed.shape[1]
+            else:
+                self._align_dimmed = True
+                fl = state.framing_levels
+                light.set_color(r=fl[0], g=fl[1], b=fl[2])
+                time.sleep(_LIGHT_SETTLE_S)
+                _, seq = camera.wait_preview_frame(camera.preview_sequence(), timeout=_PREVIEW_FRAME_WAIT_S)
+                seed, _ = camera.wait_preview_frame(seq, timeout=_PREVIEW_FRAME_WAIT_S)
+                if seed is None:
+                    return None
+                width = seed.shape[1]
+
+            if self._cancel.is_set():
+                return None
+
+            px_per_mm = state.px_per_mm or (width / 36.6)
+            pitch_px = state.pitch_px(width)
+            gap_px = state.gap_px or (_DEFAULT_GAP_RATIO * width)
+            short_mm = max(26.0, pitch_px / px_per_mm - _STOP_SHORT_MM)
+            # Once the film moves, never return None: the caller would run _advance_film and skip a frame.
+            light.nudge_mm(short_mm)
+            time.sleep(_NUDGE_SETTLE_S)
+
+            def grab(retries: int = 1):
+                for _ in range(retries + 1):
+                    s = camera.preview_sequence()
+                    _, s = camera.wait_preview_frame(s, timeout=_PREVIEW_FRAME_WAIT_S)
+                    f, s = camera.wait_preview_frame(s, timeout=_PREVIEW_FRAME_WAIT_S)
+                    if f is not None:
+                        self.dock_event.emit("alignment_preview", {"frame": f})
+                        return f
+                    if self._cancel.is_set():
+                        return None
+                return None
+
+            def finish_unverified(reason: str, extra_mm: float = _STOP_SHORT_MM) -> bool:
+                if extra_mm > 0.0 and not self._cancel.is_set():
+                    light.nudge_mm(extra_mm)
+                    time.sleep(_NUDGE_SETTLE_S)
+                state.prev_gap_x = None
+                self._placement_verified = False
+                self._pre_centered = True
+                logger.warning("gap advance: %s; finished by learned pitch", reason)
+                if not light.film_present():
+                    return True
+                return False
+
+            f_gap = grab(retries=1)
+            if f_gap is None:
+                return finish_unverified("live view timed out after stop-short")
+
+            base_ref = state.base_ref if state.base_ref > 0.0 else None
+            if is_clear_film(f_gap, base_ref=base_ref):
+                if not light.film_present():
+                    logger.info("gap advance: clear film and no film at sensor; end of strip")
+                    return True
+                return finish_unverified("blank or very pale frame while film is still present")
+
+            reading = find_gap_in_band(f_gap, int(width * 0.04), int(width * 0.35), expected_gap_px=gap_px)
+            if reading is None:
+                return finish_unverified("no inter-frame gap found in search band")
+
+            if state.prev_gap_x is not None and reading.mode == "both":
+                measured_pitch = (state.prev_center_move_mm + short_mm) * px_per_mm + (reading.center - state.prev_gap_x)
+                if 0.90 * width <= measured_pitch <= 1.15 * width:
+                    state.pitch_samples.append(measured_pitch)
+                    del state.pitch_samples[:-8]
+                    pitch_px = state.pitch_px(width)
+            if reading.mode == "both":
+                state.gap_px = 0.7 * gap_px + 0.3 * reading.width
+                state.base_ref = reading.base
+
+            # When Scan Data Imprint is on, capture the left-side inter-frame imprint right here at stop-short
+            # (strictly forward-only: zero rewind, zero extra jogs!).
+            if imprint_req is not None and not self._cancel.is_set():
+                self._stage_stop_short_imprint(light, camera, imprint_req)
+                fl = state.framing_levels
+                if fl is not None:
+                    self._align_dimmed = True
+                    light.set_color(r=fl[0], g=fl[1], b=fl[2])
+                    time.sleep(_LIGHT_SETTLE_S)
+
+            want_left_px = (reading.center + pitch_px / 2.0) - (width / 2.0)
+            move_mm = max(0.0, min(12.0, want_left_px / px_per_mm))
+            if self._cancel.is_set():
+                return False
+            light.nudge_mm(move_mm)
+            time.sleep(_NUDGE_SETTLE_S)
+            f_cen = grab(retries=1)
+            if f_cen is None:
+                self._placement_verified = False
+                self._pre_centered = True
+                logger.warning("gap advance: final preview timed out after %.2f mm move", move_mm)
+                return False
+            if is_clear_film(f_cen, base_ref=state.base_ref or None) and not light.film_present():
+                logger.info("gap advance: clear film after centering and no film at sensor; end of strip")
+                return True
+
+            lag, corr = measure_shift_2d(f_gap, f_cen, -int(round(want_left_px)), window=45)
+            actual_left_px = -lag
+            err_px = want_left_px - actual_left_px
+            trim_mm = 0.0
+            verified = corr >= 0.35
+            if corr >= 0.35 and abs(move_mm) >= 1.5 and abs(actual_left_px) >= 20:
+                px_per_mm = 0.7 * px_per_mm + 0.3 * (actual_left_px / move_mm)
+                state.px_per_mm = px_per_mm
+                self.rig_calibration_updated.emit(px_per_mm, state.gap_px)
+            # Prefer forward-only trim; only reverse on significant overshoot and verify the correction.
+            if corr >= 0.35 and err_px >= 2.5 and not self._cancel.is_set():
+                trim_mm = min(1.5, err_px / px_per_mm)
+                light.nudge_mm(trim_mm)
+                time.sleep(_NUDGE_SETTLE_S)
+                grab(retries=0)
+            elif corr >= 0.35 and err_px <= -4.5 and not self._cancel.is_set():
+                trim_mm = max(-1.5, err_px / px_per_mm)
+                light.nudge_mm(trim_mm)
+                time.sleep(_NUDGE_SETTLE_S)
+                f_trim = grab(retries=0)
+                if f_trim is not None:
+                    t_lag, t_corr = measure_shift_2d(f_cen, f_trim, -int(round(err_px)), window=25)
+                    verified = t_corr >= 0.35 and abs(err_px - (-t_lag)) <= 4.0
+
+            state.prev_gap_x = reading.center if reading.mode == "both" else None
+            state.prev_center_move_mm = move_mm + trim_mm
+            self._placement_verified = verified
+            logger.info(
+                "gap advance: gap=%.1fpx (%s) pitch=%.1fpx move=%.2f%+.2fmm err=%+.1fpx (r=%.2f verified=%s)",
+                reading.center,
+                reading.mode,
+                pitch_px,
+                move_mm,
+                trim_mm,
+                err_px,
+                corr,
+                verified,
+            )
+            self._pre_centered = True
+            self.status.emit(tr("The next frame is in place."))
+            return False
+        finally:
+            if self._align_dimmed:
+                light.set_color(r=levels[0], g=levels[1], b=levels[2])
+
+    def _centre_frame(self, light, levels: tuple[int, int, int]) -> bool:
         self._align_moved = False
         camera = self._acquire_camera()
         if self._align_unsupported:
@@ -848,9 +1336,10 @@ class CaptureWorker(QObject):
         if self._settled_levels != tuple(levels):  # the clear-film check has just settled this colour
             time.sleep(_LIGHT_SETTLE_S)
         seq = camera.preview_sequence()
+        reference = None  # the first reading that sees both borders; later readings track it
 
         def _measure(settle: bool = False):
-            nonlocal seq
+            nonlocal seq, reference
             if settle:
                 # The first preview after a move can have been exposed while the film still slid,
                 # and it reads as a move that barely happened: measure the one after it.
@@ -859,9 +1348,23 @@ class CaptureWorker(QObject):
             if frame is None:
                 return None
             self.dock_event.emit("alignment_preview", {"frame": frame})
-            return measure_frame_shift(frame)
+            measured = measure_frame_shift(frame, reference=reference)
+            if reference is None and measured.left_x is not None and measured.right_x is not None and measured.confidence >= 0.35:
+                reference = measured
+            return measured
 
+        dim = framing_levels(*levels)
+        if self._supports_gap_advance(light):
+            tight = self._try_tight_frame_margins(light, camera, levels)
+            if tight is not None:
+                return tight
         first = _measure()
+        if first is not None and first.confidence < 0.35:
+            # The scan mix can clip the gap and a thin frame together; the framing mix keeps them apart.
+            self._align_dimmed = True
+            light.set_color(r=dim[0], g=dim[1], b=dim[2])
+            time.sleep(_LIGHT_SETTLE_S)
+            first = _measure(settle=True)
         if first is not None:
             logger.info("auto align measured %.3f mm, confidence %.3f", first.error_mm, first.confidence)
         if first is None or first.confidence < 0.35:
@@ -873,30 +1376,45 @@ class CaptureWorker(QObject):
 
         # A short known move reveals both the direction and the preview's mm-per-mm response.
         self.status.emit(tr("Align: measuring…"))
-        light.nudge_mm(0.8)
+        # Toward the target, so the probe never pushes a border near the side out of the view.
+        probe = math.copysign(0.8, -first.error_mm / (self._align_slope or -1.0))
+        if self._cancel.is_set():
+            return False
+        light.nudge_mm(probe)
         time.sleep(_NUDGE_SETTLE_S)
         second = _measure(settle=True)
-        if second is None or second.confidence < 0.25:
-            light.nudge_mm(-0.8)
+        trusted = self._align_slope
+        lost = second is None or second.confidence < 0.25
+        slope = 0.0 if lost else (second.error_mm - first.error_mm) / probe
+        if not lost:
+            logger.info("auto align response %.3f measured mm per motor mm", slope)
+        if trusted is not None and (lost or slope * trusted <= 0 or not 0.5 <= abs(slope / trusted) <= 2.0):
+            # The optics and the transport do not change between frames, so a response that flips
+            # sign or halves is a misread preview: on a pale frame the search takes an edge inside
+            # the picture for the border. The first reading and the trusted response place the frame.
+            logger.warning(
+                "auto align response %.3f disagrees with the trusted %.3f; placing by the trusted one, not confirmed", slope, trusted
+            )
+            if self._cancel.is_set():
+                return False
+            self._align_moved = True
+            light.nudge_mm(max(-5.0, min(5.0, -(first.error_mm + trusted * probe) / trusted)))
+            time.sleep(_NUDGE_SETTLE_S)
+            self._align_slope = trusted
+            return True
+        if lost:
+            light.nudge_mm(-probe)
             self.status.emit(tr("Align: frame edge lost while measuring."))
             return False
-        slope = (second.error_mm - first.error_mm) / 0.8
-        logger.info("auto align response %.3f measured mm per motor mm", slope)
-        trusted = self._align_slope
-        if trusted is not None and (slope * trusted <= 0 or not 0.5 <= abs(slope / trusted) <= 2.0):
-            # The optics and the transport do not change between frames, so a response that flips
-            # sign or halves is a misread preview. Acting on one overshot a frame by 5 mm.
-            logger.warning("auto align response %.3f disagrees with the trusted %.3f; using the trusted one", slope, trusted)
-            slope = trusted
         if abs(slope) < 0.2:
-            light.nudge_mm(-0.8)
+            light.nudge_mm(-probe)
             self.status.emit(tr("Align: edge did not respond to the transport."))
             return False
 
         delta = max(-5.0, min(5.0, -second.error_mm / slope))
         final = second
         for _ in range(5):
-            if abs(final.error_mm) < 0.12 or abs(delta) < 0.04:
+            if abs(final.error_mm) < 0.12 or abs(delta) < 0.04 or self._cancel.is_set():
                 break
             self._align_moved = True
             light.nudge_mm(delta)
@@ -906,8 +1424,14 @@ class CaptureWorker(QObject):
                 self._align_slope = None
                 self.status.emit(tr("Align: frame edge lost while measuring."))
                 return False
+            if trusted is not None and abs(measured.error_mm - (final.error_mm + slope * delta)) > 0.6:
+                # The move was the one the response predicts, so a reading far from it is a misread.
+                logger.warning("auto align reading %.3f mm is not where the move put the frame; not confirmed", measured.error_mm)
+                self._align_slope = trusted
+                return True
             response = (measured.error_mm - final.error_mm) / delta
-            if abs(response) >= 0.2 and response * slope > 0:
+            # A short move reads its own response too coarsely to replace the probe's.
+            if abs(delta) >= 0.3 and abs(response) >= 0.2 and response * slope > 0:
                 slope = response
             final = measured
             delta = max(-0.8, min(0.8, -final.error_mm / slope))
@@ -1044,7 +1568,13 @@ class CaptureWorker(QObject):
         has emitted `error` or `cancelled`."""
         # With camera centering the frame in the window is the first frame: the dock is not asked to feed
         # the strip, because a feed that fails leaves the film out of place.
-        centers = req.autoalign and hasattr(self._light, "nudge_mm")
+        light_for_feed = self._light
+        if light_for_feed is None and req.rgb_mode and (req.whole_strip or req.advance_film) and req.autoalign:
+            try:
+                light_for_feed = self._ensure_light(req.port)
+            except Exception:
+                light_for_feed = None
+        centers = req.autoalign and self._supports_gap_advance(light_for_feed)
         if (req.whole_strip or req.advance_film) and not req.is_retake and not centers and not self._feed_strip(req.port):
             return False
         if req.whole_strip:
@@ -1318,6 +1848,14 @@ class CaptureWorker(QObject):
                 self.status.emit(tr("Capturing {value} channel…", value=tr(_names.get(letter, letter))))
 
             exposures_started = time.perf_counter()
+            if req.scan_imprint and self._supports_gap_advance(light):
+                final_paths = self._capture_triplet_with_imprint(req, light, service, settings, _on_channel, visible_end)
+                times.exposures = time.perf_counter() - exposures_started
+                self._frame_done(req, light)
+                self._log_frame_times(req)
+                self._finish_frame(req, _with_ir(final_paths))
+                return True
+
             result = service.capture_triplet(
                 settings,
                 progress=lambda f: self.progress.emit(f * (0.75 if req.infrared else 1.0)),
@@ -1396,9 +1934,137 @@ class CaptureWorker(QObject):
             total,
         )
 
+    def _clear_staged_imprint(self) -> None:
+        staged = self._staged_imprint
+        self._staged_imprint = None
+        if staged is not None:
+            try:
+                staged[0].cleanup()
+            except Exception:
+                pass
+
+    def _stage_stop_short_imprint(self, light, camera, req: CaptureRequest) -> None:
+        """Shoot the next frame's left-side inter-frame imprint while already paused at stop-short."""
+        import tempfile
+
+        self._clear_staged_imprint()
+        tmp = tempfile.TemporaryDirectory(prefix="negpy-imprint-stopshort-")
+        try:
+            self.status.emit(tr("Moving to capture the data imprint…"))
+            service = CaptureService(light, camera)
+            settings = CaptureSettings(
+                roll_name=req.roll_name,
+                frame_number=req.frame_number,
+                output_folder=tmp.name,
+                levels=req.levels,
+                settle_s=req.settle_s,
+                inter_exposure_delay_s=req.inter_exposure_delay_s,
+                shutters=_shutters_or_none(req.shutters),
+                iso=req.iso or None,
+                aperture=req.aperture or None,
+                firmware_sync=req.firmware_sync,
+            )
+            res = service.capture_triplet(
+                settings,
+                cancel=self._cancel,
+                before_channel=self._wait_while_paused,
+                end_light=None,
+            )
+            self._staged_imprint = (tmp, list(res.paths))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("stop-short imprint capture failed: %s", exc)
+            try:
+                tmp.cleanup()
+            except Exception:
+                pass
+
+    def _capture_triplet_with_imprint(self, req: CaptureRequest, light, service, settings, on_channel, visible_end) -> list[str]:
+        """Shoot the centered picture triplet paired with its left-side inter-frame data imprint,
+        stitch into one wider 16-bit linear TIFF, and OCR the imprint into EXIF metadata."""
+        import shutil
+        import tempfile
+
+        from negpy.services.capture.imprint import build_imprint_tiff_from_captures
+
+        staged = self._staged_imprint
+        self._staged_imprint = None
+        with tempfile.TemporaryDirectory(prefix="negpy-imprint-") as scratch_dir:
+            try:
+                main_dir = os.path.join(scratch_dir, "main")
+                imp_dir = os.path.join(scratch_dir, "imprint")
+                os.makedirs(main_dir, exist_ok=True)
+                os.makedirs(imp_dir, exist_ok=True)
+
+                if staged is not None:
+                    imp_paths = staged[1]
+                else:
+                    # First frame of strip: briefly shift back to expose the leading (left) gap, then step forward into center.
+                    self.status.emit(tr("Moving to capture the data imprint…"))
+                    light.nudge_mm(-_IMPRINT_OFFSET_MM)
+                    time.sleep(_NUDGE_SETTLE_S)
+                    imp_settings = replace(settings, output_folder=imp_dir)
+                    imp_res = service.capture_triplet(
+                        imp_settings,
+                        progress=lambda f: self.progress.emit(f * 0.45),
+                        cancel=self._cancel,
+                        on_channel=on_channel,
+                        before_channel=self._wait_while_paused,
+                        end_light=None,
+                    )
+                    imp_paths = imp_res.paths
+                    if self._cancel.is_set():
+                        raise CaptureError("Capture canceled")
+                    light.nudge_mm(_IMPRINT_OFFSET_MM)
+                    time.sleep(_NUDGE_SETTLE_S)
+
+                main_settings = replace(settings, output_folder=main_dir)
+                main_res = service.capture_triplet(
+                    main_settings,
+                    progress=lambda f: self.progress.emit(0.45 + f * 0.45),
+                    cancel=self._cancel,
+                    on_channel=on_channel,
+                    before_channel=self._wait_while_paused,
+                    end_light=visible_end,
+                )
+
+                self.status.emit(tr("Stitching frame with data imprint and reading EXIF…"))
+                os.makedirs(req.output_folder, exist_ok=True)
+                out_name = f"{req.roll_name}_Frame{req.frame_number:03d}_imprint.tif"
+                out_path = os.path.join(req.output_folder, out_name)
+                try:
+                    stitched = build_imprint_tiff_from_captures(main_res.paths, imp_paths, out_path, side="left")
+                except Exception as exc:  # noqa: BLE001 — never lose the centered frame if imprint stitch fails
+                    logger.warning("imprint stitch failed on frame %d: %s; saving centered triplet", req.frame_number, exc)
+                    saved: list[str] = []
+                    for src in main_res.paths:
+                        dst = os.path.join(req.output_folder, os.path.basename(src))
+                        shutil.copy2(src, dst)
+                        saved.append(dst)
+                    self.status.emit(tr("Imprint stitch failed on frame {frame}; saved the centered frame.", frame=req.frame_number))
+                    return saved
+
+                data = stitched.imprint_data
+                payload = {
+                    "picture_rect": stitched.picture_rect,
+                    "crop_rect": stitched.crop_rect,
+                    "exposure_override": data.exposure_override(),
+                    "focal_length_mm": data.focal_length_mm,
+                    "capture_date": data.capture_date,
+                }
+                self.imprint_frame_ready.emit(out_path, payload)
+                self.progress.emit(1.0)
+                return [out_path]
+            finally:
+                if staged is not None:
+                    try:
+                        staged[0].cleanup()
+                    except Exception:
+                        pass
+
     def _finish_frame(self, req: CaptureRequest, paths: list) -> None:
         """Report the frame, then move the film when asked. The import starts at once; the next
         capture waits on this thread until the film is in place. A Retake never moves the film."""
+        self.frame_number_captured.emit(req.frame_number)
         self.finished.emit(paths)
         if req.advance_film and not req.is_retake:
             self._advance_film(req.port)
@@ -1474,12 +2140,24 @@ class CaptureWorker(QObject):
         The dock cannot advance after it moves the film out of the window and back, so the flat
         never comes first."""
         scanned, at_end = 0, False
+        self._gap_state.reset_strip()
+        self._pre_centered = False
+        self._placement_verified = True
+        self._clear_staged_imprint()
         try:
             for frame_number in range(req.frame_number, req.frame_number + _STRIP_FRAME_LIMIT):
                 if self._cancel.is_set():
                     self.cancelled.emit()
                     return
-                one = replace(req, frame_number=frame_number, whole_strip=False, strip_flat=False, advance_film=False, keep_bulb=True)
+                one = replace(
+                    req,
+                    frame_number=frame_number,
+                    whole_strip=False,
+                    autoroll=False,
+                    strip_flat=False,
+                    advance_film=False,
+                    keep_bulb=True,
+                )
                 early = _EarlyAdvance()
                 if req.blend_capture:
                     self._after_shutter = lambda: self._start_advance(req.port, early)
@@ -1498,14 +2176,38 @@ class CaptureWorker(QObject):
                             )
                         )
                     return
+                if not self._placement_verified:
+                    self.frame_uncertain.emit(frame_number, tr("Centering could not be verified for frame {frame}.", frame=frame_number))
                 scanned += 1
-                moved = early.moved if early.thread is not None else self._advance_film(req.port, eject=False)
+                if early.thread is not None:
+                    moved = early.moved
+                elif req.autoalign and not req.blend_capture:
+                    try:
+                        light = self._ensure_light(req.port)
+                        if self._supports_gap_advance(light):
+                            next_imp = replace(req, frame_number=frame_number + 1) if req.scan_imprint else None
+                            moved = self._advance_and_center_by_gap(light, req.levels, imprint_req=next_imp)
+                            if moved is None and not self._cancel.is_set():
+                                moved = self._advance_film(req.port, eject=False)
+                        else:
+                            moved = self._advance_film(req.port, eject=False)
+                    except Exception as exc:  # noqa: BLE001
+                        if self._cancel.is_set():
+                            self.cancelled.emit()
+                            return
+                        logger.exception("film advance failed during strip scan")
+                        self.error.emit(tr("Film advance: {error}", error=exc))
+                        break
+                else:
+                    moved = self._advance_film(req.port, eject=False)
                 if moved is None:
                     break
                 if moved:
                     at_end = True
                     break
         finally:
+            self._pre_centered = False
+            self._clear_staged_imprint()
             self._release_bulb()  # before the flat, which meters from the camera's own shutter step
         flat_error = ""
         if at_end and self._eject(self._ensure_light(req.port)) and req.strip_flat and not self._cancel.is_set():
@@ -1762,6 +2464,12 @@ class CaptureWorker(QObject):
                 detail, has_white, has_ir = light.describe()
                 status["light_ok"], status["light_detail"] = True, detail
                 status["light_has_white"], status["light_has_ir"] = has_white, has_ir
+                info = getattr(light, "info", None)
+                if info is not None and getattr(info, "model", ""):
+                    status["light_model"] = info.model
+                dock_format = getattr(light, "dock_format", None)
+                if callable(dock_format):
+                    status["light_format"] = dock_format()
             status["light_moves_film"] = hasattr(light, "advance_frame")
         except Exception:
             pass

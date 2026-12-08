@@ -731,18 +731,18 @@ def test_autocrop_film_mode_keeps_rebate():
     assert 590 <= x2 <= 630
 
 
-def test_autocrop_image_mode_keeps_only_a_small_rebate():
+def test_autocrop_image_mode_excludes_rebate():
     img = _three_tier_negative()
 
     roi = get_autocrop_coords(img, offset_px=0, scale_factor=1.0, target_ratio_str="Free", mode="image")
 
     y1, y2, x1, x2 = roi
-    # Preserve the exposed frame (105:375, 135:585), expanding vertically
-    # for 3:2 rather than cutting off the left and right of the picture.
-    assert 80 <= y1 <= 105
-    assert 375 <= y2 <= 400
-    assert 125 <= x1 <= 135
-    assert 585 <= x2 <= 595
+    # ROI hugs the exposed frame (105:375, 135:585); x is narrowed further by the
+    # Free→3:2 snap (frame is 1.67:1). Crucially, the rebate band stays excluded.
+    assert 88 <= y1 <= 120
+    assert 360 <= y2 <= 392
+    assert 137 <= x1 <= 170
+    assert 550 <= x2 <= 583
 
 
 def test_autocrop_modes_nest():
@@ -827,10 +827,10 @@ def test_autocrop_image_mode_survives_sprocket_holes():
     roi = get_autocrop_coords(img, offset_px=0, scale_factor=1.0, target_ratio_str="Free", mode="image")
 
     y1, y2, x1, x2 = roi
-    assert 80 <= y1 <= 105
-    assert 375 <= y2 <= 400
-    assert 125 <= x1 <= 135
-    assert 585 <= x2 <= 595
+    assert 88 <= y1 <= 120
+    assert 360 <= y2 <= 392
+    assert 137 <= x1 <= 170
+    assert 550 <= x2 <= 583
 
 
 def test_autocrop_image_mode_bright_region_touching_edge():
@@ -842,7 +842,7 @@ def test_autocrop_image_mode_bright_region_touching_edge():
     roi = get_autocrop_coords(img, offset_px=0, scale_factor=1.0, target_ratio_str="Free", mode="image")
 
     y1, _, _, _ = roi
-    assert 80 <= y1 <= 105
+    assert 95 <= y1 <= 125
 
 
 def test_tier_refinement_handles_low_contrast_dark_rebate():
@@ -885,9 +885,8 @@ def test_autocrop_resolution_stability():
 
     # Pairwise agreement is not sufficient: platform-specific floating-point ties
     # can move both results to the same wrong side of a smoothed edge.  The exposed
-    # frame spans 5/8 of the width. A surrounding 3:2 crop keeps that width
-    # plus a 0.75% short-side margin on each side, instead of narrowing to 9/16.
-    expected = (0.18, 0.82, 0.18, 0.82)
+    # frame and the centered 3:2 crop both occupy 9/16 of each image dimension.
+    expected = (7 / 32, 25 / 32, 7 / 32, 25 / 32)
     for normalized in (norm_a, norm_b):
         np.testing.assert_allclose(normalized, expected, rtol=0.0, atol=0.01)
 
@@ -1870,7 +1869,7 @@ def test_surrounding_ratio_preserves_picture_even_near_source_edge(roi, shape):
     assert max(x2 - x1, y2 - y1) / min(x2 - x1, y2 - y1) == pytest.approx(1.5, abs=0.01)
 
 
-def test_image_autocrop_adds_margin_before_fitting_ratio(monkeypatch):
+def test_image_autocrop_trims_inward_before_fitting_ratio(monkeypatch):
     from types import SimpleNamespace
 
     from negpy.features.geometry import logic
@@ -1880,7 +1879,7 @@ def test_image_autocrop_adds_margin_before_fitting_ratio(monkeypatch):
     monkeypatch.setattr(logic, "_refine_roi_to_image", lambda image, roi: ((90, 390, 135, 585), None, None))
     image = np.full((480, 720, 3), 0.5, np.float32)
     y1, y2, x1, x2 = logic.get_autocrop_coords(image)
-    assert 87 <= y1 < 90 and 390 < y2 <= 393 and 129 <= x1 < 135 and 585 < x2 <= 590
+    assert y1 >= 90 and y2 <= 390 and x1 >= 135 and x2 <= 585
     assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.01)
 
 
@@ -1894,11 +1893,11 @@ def test_bright_dock_picture_uses_inner_frame_not_holder(width):
     image = cv2.resize(image, (width, width * 3 // 4), interpolation=cv2.INTER_AREA)
     y1, y2, x1, x2 = get_autocrop_coords(image.astype(np.float32) / 255.0, detect_res=width)
     scale = width / 640
-    # Picture edges measured from this real scan, with a small surrounding buffer.
-    assert 27 * scale <= y1 <= 33 * scale
-    assert 388 * scale <= y2 <= 393 * scale
-    assert 56 * scale <= x1 <= 61 * scale
-    assert 596 * scale <= x2 <= 601 * scale
+    # Crop stays strictly inside the picture, excluding holder and rebate borders.
+    assert 33 * scale <= y1 <= 42 * scale
+    assert 378 * scale <= y2 <= 388 * scale
+    assert 62 * scale <= x1 <= 74 * scale
+    assert 582 * scale <= x2 <= 595 * scale
     assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.015)
 
 
@@ -1910,9 +1909,43 @@ def test_dock_crop_excludes_sprockets_when_bottom_rebate_is_clipped(width):
     image = cv2.resize(image, (width, width * 3 // 4), interpolation=cv2.INTER_AREA)
     y1, y2, x1, x2 = get_autocrop_coords(image.astype(np.float32) / 255.0, detect_res=width)
     scale = width / 640
-    # The picture starts at row 47; the sprockets end near 38. Keep a small rebate.
-    assert 42 * scale <= y1 <= 46 * scale
-    assert 402 * scale <= y2 <= 406 * scale
-    assert 44 * scale <= x1 <= 49 * scale
-    assert 585 * scale <= x2 <= 589 * scale
+    # The picture starts at row 47; sprockets end near 38. Stay inside the picture.
+    assert 47 * scale <= y1 <= 55 * scale
+    assert 394 * scale <= y2 <= 403 * scale
+    assert 50 * scale <= x1 <= 60 * scale
+    assert 570 * scale <= x2 <= 584 * scale
     assert (x2 - x1) / (y2 - y1) == pytest.approx(1.5, abs=0.015)
+
+
+def test_tight_full_frame_dock_autocrop_keeps_holder_and_gaps_out_of_inversion():
+    from negpy.features.exposure.normalization import analyze_log_exposure_bounds
+    from negpy.features.geometry.logic import get_autocrop_coords_with_verdict
+
+    # 98%-fill negative scan: thin opaque holder bar at top + thin clear-base gaps at left/right.
+    rng = np.random.default_rng(42)
+    img = rng.uniform(0.12, 0.55, (600, 900, 3)).astype(np.float32)
+    img[:8, :] = 0.002  # opaque holder bar (would pull log floors to ~-2.7 if included)
+    img[8:13, :] = 0.90  # thin clear rebate strip
+    img[8:, :10] = 0.90  # left inter-frame gap
+    img[8:, -10:] = 0.90  # right inter-frame gap
+
+    roi, weak = get_autocrop_coords_with_verdict(img, offset_px=0, scale_factor=1.0, target_ratio_str="3:2", mode="image")
+    y1, y2, x1, x2 = roi
+    assert weak is False
+    assert y1 >= 13 and x1 >= 10 and x2 <= 890
+    bounds = analyze_log_exposure_bounds(img, roi=roi, analysis_buffer=0.0)
+    assert min(bounds.floors) > -1.15
+    assert max(bounds.ceils) < -0.20
+
+
+def test_roll_crop_tightens_center_tolerance_for_tight_fill_scans():
+    from negpy.features.geometry.logic import place_on_roll, roll_crop
+
+    # 98%-fill roll: 4 tight frames centered at 0.500.
+    tight = [(0.010, 0.010, 0.990, 0.990)] * 4
+    rc = roll_crop(tight)
+    assert rc is not None
+    assert rc.tol[2] < 0.010  # tighter than the standard 0.012 floor
+    # A weak frame shifted by 0.010 exceeds tight center tolerance and is flagged.
+    drifted = place_on_roll((0.020, 0.010, 0.998, 0.990), weak=True, roll=rc)
+    assert drifted.flagged is True

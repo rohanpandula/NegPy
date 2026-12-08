@@ -2881,3 +2881,136 @@ def test_a_failed_feed_stops_before_the_first_frame(tmp_path, monkeypatch):
     dock = StuckEntrance(frames=2)
     seen, _ = _run_strip(tmp_path, monkeypatch, dock)
     assert seen["error"] and seen["finished"] == [] and seen["strip"] == []
+
+
+class _GapTestDock:
+    supports_jog = True
+
+    def __init__(self, *, fmt: str = "FULL", model: str = "35", film: bool = True) -> None:
+        self.info = SimpleNamespace(model=model, firmware="1.0.264", serial="sim")
+        self._fmt = fmt
+        self._film = film
+        self.nudges: list[float] = []
+        self.colors: list[tuple[int, int, int]] = []
+
+    def dock_format(self) -> str:
+        return self._fmt
+
+    def film_present(self) -> bool:
+        return self._film
+
+    def nudge_mm(self, delta: float) -> None:
+        self.nudges.append(float(delta))
+
+    def set_color(self, r: int = 0, g: int = 0, b: int = 0, w: int = 0, ir: int = 0) -> None:
+        self.colors.append((r, g, b))
+
+
+class _GapTestCamera:
+    def __init__(self, frames: list) -> None:
+        self._frames = list(frames)
+        self._seq = 0
+
+    def is_running(self) -> bool:
+        return True
+
+    def preview_sequence(self) -> int:
+        return self._seq
+
+    def wait_preview_frame(self, seq: int, timeout: float = 1.0):
+        self._seq += 1
+        if not self._frames:
+            return None, self._seq
+        return self._frames.pop(0), self._seq
+
+
+def test_gap_advance_never_falls_back_to_full_advance_after_motion_on_preview_timeout(monkeypatch):
+    import numpy as np
+
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker._LIGHT_SETTLE_S", 0.0)
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker._NUDGE_SETTLE_S", 0.0)
+    seed = np.full((680, 1024, 3), 180, np.uint8)
+    cam = _GapTestCamera([seed, seed, None, None, None, None])
+    dock = _GapTestDock(film=True)
+    worker = CaptureWorker()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: cam)
+
+    result = worker._advance_and_center_by_gap(dock, (140, 200, 61))
+    assert result is False  # NEVER None after motion (would double-advance)
+    assert len(dock.nudges) == 2  # stop-short + remaining pitch
+    assert worker._placement_verified is False
+    assert worker._pre_centered is True
+
+
+def test_gap_advance_does_not_eject_strip_on_blank_frame_while_film_present(monkeypatch):
+    import numpy as np
+
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker._LIGHT_SETTLE_S", 0.0)
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker._NUDGE_SETTLE_S", 0.0)
+    seed = np.full((680, 1024, 3), 180, np.uint8)
+    blank = np.full((680, 1024, 3), 200, np.uint8)
+    cam = _GapTestCamera([seed, seed, blank, blank])
+    dock = _GapTestDock(film=True)
+    worker = CaptureWorker()
+    monkeypatch.setattr(worker, "_acquire_camera", lambda: cam)
+
+    result = worker._advance_and_center_by_gap(dock, (140, 200, 61))
+    assert result is False  # film is still present -> do not end strip
+    assert worker._placement_verified is False
+
+
+def test_gap_advance_rejects_half_frame_and_non_jog_transports():
+    worker = CaptureWorker()
+    assert worker._supports_gap_advance(_GapTestDock(fmt="FULL", model="35")) is True
+    assert worker._supports_gap_advance(_GapTestDock(fmt="HALF", model="35")) is False
+    assert worker._supports_gap_advance(_GapTestDock(fmt="FULL", model="120")) is False
+    legacy = _GapTestDock(fmt="FULL", model="35")
+    legacy.supports_jog = False
+    assert worker._supports_gap_advance(legacy) is False
+
+
+def test_leader_seek_skips_fogged_tip_and_clear_leader_to_center_frame_1(monkeypatch):
+    import numpy as np
+
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker._LIGHT_SETTLE_S", 0.0)
+    monkeypatch.setattr("negpy.desktop.workers.capture_worker._NUDGE_SETTLE_S", 0.0)
+    dense_tip = np.full((680, 1024, 3), 20, np.uint8)
+    tip_to_clear = np.full((680, 1024, 3), 204, np.uint8)
+    tip_to_clear[:, :420] = 20  # fogged tip leaving on the left (left_only)
+    clear_leader = np.full((680, 1024, 3), 204, np.uint8)
+    frame1_entry = np.full((680, 1024, 3), 110, np.uint8)
+    frame1_entry[:, :320] = 204  # clear leader left, Frame 1 leading edge at x=320 (right_only)
+    frame1_centered = np.full((680, 1024, 3), 110, np.uint8)
+    frame1_centered[:, :9] = 204
+    frame1_centered[:, -9:] = 204
+
+    cam = _GapTestCamera([
+        tip_to_clear,
+        tip_to_clear,
+        clear_leader,
+        clear_leader,
+        frame1_entry,
+        frame1_entry,
+        frame1_centered,
+        frame1_centered,
+    ])
+    dock = _GapTestDock(film=True)
+    worker = CaptureWorker()
+    worker.set_rig_calibration(28.0, 48.0)
+
+    found, _ = worker._seek_first_frame_from_leader(dock, cam, dense_tip, 0)
+    assert found is not None
+    # 3 seek steps of 6.0 mm (skipped fogged-tip boundary + clear leader) + 1 centering move (~11.1 mm).
+    assert dock.nudges[:3] == [6.0, 6.0, 6.0]
+    assert 9.0 <= dock.nudges[3] <= 13.0
+    assert worker._gap_state.base_ref > 190.0
+
+
+def test_rig_calibration_persists_across_strip_reset():
+    worker = CaptureWorker()
+    worker.set_rig_calibration(28.05, 47.5)
+    worker._gap_state.pitch_samples.append(1048.0)
+    worker._gap_state.reset_strip()
+    assert worker._gap_state.px_per_mm == pytest.approx(28.05)
+    assert worker._gap_state.gap_px == pytest.approx(47.5)
+    assert worker._gap_state.pitch_samples == []

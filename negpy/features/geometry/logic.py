@@ -902,6 +902,15 @@ def get_autocrop_coords_with_verdict(
         # The threshold fallback's box is too loose to refine inward, but the mask/base walk
         # reads the edges themselves and needs no well-found box.
         roi = _trim_film_edges(lum, film_roi)
+        trimmed_sides = sum((
+            roi[0] > film_roi[0],
+            roi[1] < film_roi[1],
+            roi[2] > film_roi[2],
+            roi[3] < film_roi[3],
+        ))
+        # Tight-fill scans lack an outer holder contour, yet the edge walk still locks onto all sides.
+        if trimmed_sides >= 3 and (roi[1] - roi[0]) > 0.5 * det.shape[0] and (roi[3] - roi[2]) > 0.5 * det.shape[1]:
+            weak = False
 
     roi = scale_roi_inset(film_roi, roi, rebate_trim)
     roi = _scale_roi(roi, det_scale, h, w)
@@ -909,12 +918,6 @@ def get_autocrop_coords_with_verdict(
     ratio_str = target_ratio_str
     if ratio_str == AspectRatio.FREE:
         ratio_str = _closest_standard_ratio(roi, (h, w), fallback="3:2").value
-
-    if mode == AutocropMode.IMAGE:
-        # Detection is approximate: retain a little rebate rather than lose picture.
-        margin = offset_px * scale_factor - 0.0075 * min(roi[1] - roi[0], roi[3] - roi[2])
-        roi = apply_margin_to_roi(roi, h, w, margin)
-        return enforce_roi_aspect_ratio(roi, h, w, ratio_str, contain=True), weak
 
     margin = (2 + offset_px) * scale_factor
     roi = apply_margin_to_roi(roi, h, w, margin)
@@ -1112,7 +1115,11 @@ def roll_crop(
         return None
     median = np.median(dims, axis=0)
     width, height = np.median(_extent(taught)[:, :2], axis=0) if taught else median[:2]
-    tol = (_ROLL_TOL_FLOOR, _ROLL_TOL_FLOOR, *(max(_ROLL_TOL_FLOOR, _ROLL_TOL_MADS * s) for s in spread[2:]))
+    # Tight-fill rolls have thin margins, so tighten centre tolerance to flag drift before it enters rebate.
+    center_floor = _ROLL_TOL_FLOOR
+    if max(float(width), float(height)) > 0.92:
+        center_floor = min(_ROLL_TOL_FLOOR, max(0.006, 0.35 * (1.0 - max(float(width), float(height)))))
+    tol = (_ROLL_TOL_FLOOR, _ROLL_TOL_FLOOR, *(max(center_floor, _ROLL_TOL_MADS * s) for s in spread[2:]))
     return RollCrop(float(width), float(height), float(median[2]), float(median[3]), tol)
 
 

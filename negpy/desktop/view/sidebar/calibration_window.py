@@ -63,6 +63,7 @@ class CalibrationWindow(QDialog):
     """Live-view + crosshair + name, to calibrate a new film-stock preset."""
 
     calibrateRequested = pyqtSignal(str)  # preset name
+    autoPatchRequested = pyqtSignal()
     closed = pyqtSignal()
 
     def __init__(self, parent=None, *, repo=None) -> None:
@@ -87,6 +88,12 @@ class CalibrationWindow(QDialog):
         self.capture_btn.currentIndexChanged.connect(lambda _i: self._sync_sensor_profile())
         name_row.addWidget(self.sensor_profile_btn)
         self._sync_sensor_profile()
+        self.auto_patch_btn = labeled_action(
+            "fa5s.magic",
+            tr("Auto Base"),
+            tr("Find a clean clear-base patch in the preview; click the image to override."),
+        )
+        name_row.addWidget(self.auto_patch_btn)
         self.calibrate_btn = labeled_action(
             "fa5s.crosshairs", tr("Calibrate && Save"), tr("Meter the clicked film base and save the result as this preset"), primary=True
         )
@@ -132,6 +139,7 @@ class CalibrationWindow(QDialog):
         layout.addWidget(self.status)
 
         self._running = False
+        self.auto_patch_btn.clicked.connect(self.autoPatchRequested.emit)
         self.calibrate_btn.clicked.connect(self._emit_calibrate)
         pin_dialog_default(self.calibrate_btn, scope=self)
         remember_dialog_geometry(self, repo, "scanlight_calibration")
@@ -159,6 +167,7 @@ class CalibrationWindow(QDialog):
         self._running = locked
         self.name_edit.setEnabled(not locked)
         self.capture_btn.setEnabled(not locked)
+        self.auto_patch_btn.setEnabled(not locked)
         self._sync_sensor_profile()
         self.iso_stepper.setEnabled(not locked)
         self.aperture_stepper.setEnabled(not locked)

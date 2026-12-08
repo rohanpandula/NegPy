@@ -325,6 +325,11 @@ class _PendingCaptureImport:
     view_mirror: bool = False  # the live view's left-right mirror when the frame was shot
     clipped: str = ""  # the exposure colours that clipped, once the background check has found them
     retaken: bool = False  # the files replace the files of a frame that already has an edit
+    imprint_crop_rect: Optional[tuple] = None  # keeps picture + inter-frame imprint strip
+    imprint_analysis_rect: Optional[tuple] = None  # restricts color analysis to picture only
+    imprint_exposure: str = ""
+    imprint_focal_length_mm: Optional[float] = None
+    imprint_capture_date: str = ""
 
 
 def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport) -> WorkspaceConfig:
@@ -342,7 +347,7 @@ def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport
         config = replace(config, metadata=replace(config.metadata, capture_clipped=""))
         if config.geometry.crop_from_auto:
             config = with_auto_crop(config, True)
-    if pending.crop_ratio:
+    if pending.crop_ratio and pending.imprint_crop_rect is None:
         config = with_auto_crop(
             replace(
                 config,
@@ -350,6 +355,18 @@ def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport
             ),
             True,
         )
+    if pending.imprint_crop_rect is not None:
+        from negpy.features.geometry.logic import map_rect_between_orientations
+
+        dst_orient = (config.geometry.rotation, config.geometry.flip_horizontal, config.geometry.flip_vertical)
+        mapped_crop = map_rect_between_orientations(pending.imprint_crop_rect, (0, False, False), dst_orient)
+        config = replace(
+            config,
+            geometry=replace(config.geometry, crop_rect=mapped_crop, crop_from_auto=False, crop_detect_key=""),
+        )
+        if pending.imprint_analysis_rect is not None:
+            mapped_analysis = map_rect_between_orientations(pending.imprint_analysis_rect, (0, False, False), dst_orient)
+            config = replace(config, process=replace(config.process, analysis_rect=mapped_analysis))
     if pending.linear_raw is not None:
         # The rig's decode for this capture, over the sticky default.
         config = replace(config, process=replace(config.process, linear_raw=pending.linear_raw))
@@ -369,7 +386,14 @@ def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport
                 sensor_matrix=pending.sensor_matrix,
             ),
         )
-    if pending.capture_roll or pending.capture_frame is not None or pending.clipped:
+    if (
+        pending.capture_roll
+        or pending.capture_frame is not None
+        or pending.clipped
+        or pending.imprint_exposure
+        or pending.imprint_focal_length_mm is not None
+        or pending.imprint_capture_date
+    ):
         meta = config.metadata
         config = replace(
             config,
@@ -378,6 +402,11 @@ def _with_capture_import(config: WorkspaceConfig, pending: _PendingCaptureImport
                 capture_roll=pending.capture_roll or meta.capture_roll,
                 capture_frame=(pending.capture_frame if pending.capture_frame is not None else meta.capture_frame),
                 capture_clipped=pending.clipped or meta.capture_clipped,
+                exposure_override=pending.imprint_exposure or meta.exposure_override,
+                focal_length_mm=(
+                    pending.imprint_focal_length_mm if pending.imprint_focal_length_mm is not None else meta.focal_length_mm
+                ),
+                capture_date=pending.imprint_capture_date or meta.capture_date,
             ),
         )
     return config
@@ -1414,7 +1443,18 @@ class AppController(QObject):
         self.capture_worker.live_view_failed.connect(self.capture_live_view_failed.emit)
         self.capture_worker.live_view_unsupported.connect(self.capture_live_view_unsupported.emit)
         self.capture_worker.focus_magnifier_unavailable.connect(self.capture_focus_magnifier_unavailable.emit)
+        self.capture_worker.frame_number_captured.connect(self._on_capture_frame_number)
         self.capture_worker.finished.connect(self._on_capture_finished)
+        self.capture_worker.rig_calibration_updated.connect(self._on_rig_calibration_updated)
+        self.capture_worker.frame_uncertain.connect(self._on_capture_frame_uncertain)
+        self.capture_worker.imprint_frame_ready.connect(self._on_imprint_frame_ready)
+        self._pending_imprint_payloads: Dict[str, dict] = {}
+        saved_px_mm = self.session.repo.get_global_setting("dock_rig_px_per_mm", 0.0)
+        saved_gap_px = self.session.repo.get_global_setting("dock_rig_gap_px", 0.0)
+        if isinstance(saved_px_mm, (int, float)) and saved_px_mm > 0:
+            self.capture_worker.set_rig_calibration(
+                float(saved_px_mm), float(saved_gap_px) if isinstance(saved_gap_px, (int, float)) else 0.0
+            )
         self.capture_worker.clipping_checked.connect(self._on_capture_clipping)
         self.capture_worker.clipped.connect(self.capture_clipped.emit)
         self.capture_worker.cancelled.connect(self.capture_cancelled.emit)
@@ -8844,6 +8884,21 @@ class AppController(QObject):
         if gear and roll_id and not gear.keys() & rolls.roll_defaults(self.session.repo, roll_id).keys():
             rolls.set_roll_defaults(self.session.repo, roll_id, **gear)
 
+    def _on_capture_frame_number(self, frame_number: int) -> None:
+        self._last_captured_frame_number = int(frame_number)
+
+    def _on_rig_calibration_updated(self, px_per_mm: float, gap_px: float) -> None:
+        self.session.repo.save_global_setting("dock_rig_px_per_mm", round(float(px_per_mm), 4))
+        if gap_px > 0.0:
+            self.session.repo.save_global_setting("dock_rig_gap_px", round(float(gap_px), 2))
+
+    def _on_capture_frame_uncertain(self, frame_number: int, reason: str) -> None:
+        self.capture_status.emit(reason)
+
+    def _on_imprint_frame_ready(self, path: str, payload: object) -> None:
+        if isinstance(payload, dict):
+            self._pending_imprint_payloads[_capture_import_key(path)] = dict(payload)
+
     def _on_capture_finished(self, paths: list) -> None:
         """Feed the captured frame(s) into NegPy. An RGB triplet → RGB-Scan, C-41; a single-capture
         or Blend RGB frame → a single RAW, C-41; a white-light slide → E-6/positive; a normal camera scan →
@@ -8884,7 +8939,9 @@ class AppController(QObject):
         target_roll = (
             rolls.recognize_folder(self.session.repo, folder) if as_roll else rolls.folder_roll_id_for_path(self.session.repo, folder)
         )
-        self._save_rgb_scan_mode(rgb and not white and not single, target_roll)
+        imprint_map = getattr(self, "_pending_imprint_payloads", None)
+        is_imprint = isinstance(imprint_map, dict) and _capture_import_key(main[0]) in imprint_map
+        self._save_rgb_scan_mode(rgb and not white and not single and not is_imprint, target_roll)
         self._seed_roll_gear(target_roll, folder)
         sensor_profile = getattr(req, "sensor_profile", "") if single else ""
         sensor_matrix = SensorProfiles.get_matrix(sensor_profile) if sensor_profile else None
@@ -8892,7 +8949,16 @@ class AppController(QObject):
         if sensor_matrix is not None and target_roll:
             self._set_roll_sensor_profile(target_roll, sensor_profile, sensor_matrix)
         capture_roll = getattr(req, "roll_name", "") if req is not None else ""
-        capture_frame = getattr(req, "frame_number", None) if req is not None else None
+        emitted_frame = getattr(self, "_last_captured_frame_number", None)
+        self._last_captured_frame_number = None
+        if isinstance(emitted_frame, int) and not isinstance(emitted_frame, bool):
+            capture_frame = emitted_frame
+        else:
+            m_frame = re.search(r"_Frame(\d+)(?:_[RGBI]|_imprint)?\.[^./\\]+$", os.path.basename(main[0]))
+            if m_frame is not None and getattr(req, "whole_strip", False):
+                capture_frame = int(m_frame.group(1))
+            else:
+                capture_frame = getattr(req, "frame_number", None) if req is not None else None
         crop_ratio = getattr(req, "crop_ratio", "") if req is not None else ""
         retaken = bool(getattr(req, "is_retake", False))
         if white:  # slides / B&W negatives force a positive process
@@ -8931,12 +8997,30 @@ class AppController(QObject):
                 **_rig_fields("white"),
             )
         key = _capture_import_key(main[0])
+        imprint_payload = imprint_map.pop(key, None) if isinstance(imprint_map, dict) else None
+        if imprint_payload is not None:
+            crop_ratio = ""  # imprint stitch provides its own imprint-preserving crop_rect + picture-only analysis_rect
         pending = self._pending_capture_imports.get(key)
         if pending is not None:
             turns = self.session.repo.get_global_setting("live_view_rotation", 0)
             mirror = self.session.repo.get_global_setting("live_view_mirror", False)
+            extra_imprint = (
+                {
+                    "crop_ratio": "",
+                    "imprint_crop_rect": imprint_payload.get("crop_rect"),
+                    "imprint_analysis_rect": imprint_payload.get("picture_rect"),
+                    "imprint_exposure": str(imprint_payload.get("exposure_override") or ""),
+                    "imprint_focal_length_mm": imprint_payload.get("focal_length_mm"),
+                    "imprint_capture_date": str(imprint_payload.get("capture_date") or ""),
+                }
+                if imprint_payload is not None
+                else {}
+            )
             self._pending_capture_imports[key] = replace(
-                pending, view_turns=turns % 4 if isinstance(turns, int) else 0, view_mirror=mirror is True
+                pending,
+                view_turns=turns % 4 if isinstance(turns, int) else 0,
+                view_mirror=mirror is True,
+                **extra_imprint,
             )
         # The capture shot these three exposures for one frame, in red/green/blue order
         # (CaptureResult.paths), so hand discovery the triplet instead of asking it to
@@ -8948,7 +9032,7 @@ class AppController(QObject):
         self._discover_scanned(list(paths), main[0], as_roll, triplet, select=self._follow_capture_selection)
         # Crop to the film frame after the scan has loaded; uncovered rebate looks like a
         # bad photo and pollutes the histogram.
-        if not crop_ratio and self._follow_capture_selection and not retaken:
+        if not crop_ratio and imprint_payload is None and self._follow_capture_selection and not retaken:
             QTimer.singleShot(1500, self.apply_auto_crop)
 
     def _on_capture_clipping(self, paths: list, frame_number: int, clipped: dict) -> None:

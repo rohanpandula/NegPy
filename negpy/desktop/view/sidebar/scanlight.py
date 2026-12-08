@@ -239,6 +239,8 @@ class ScanlightSidebar(QWidget):
         self._light_verified = False  # …and light, plus a folder + a selected preset
         self._dock_dialog_open = False
         self._dock_model = ""
+        self._light_model = ""
+        self._light_format = ""
         self._dock_needs_sync = False
         self._dock_busy = False
         self._dock_state = {}
@@ -304,7 +306,9 @@ class ScanlightSidebar(QWidget):
         self.calib_window = CalibrationWindow(self, repo=self.controller.session.repo)
         self.calib_window.closed.connect(self._on_calib_window_closed)
         self.calib_window.calibrateRequested.connect(self._on_calibrate_new_preset)
+        self.calib_window.autoPatchRequested.connect(self._on_auto_base_patch)
         self._lv_target = self.lv_image  # RoiImageLabel currently fed by the live-view poll
+        self._tilt_samples: list[float] = []
 
         self._light_debounce = QTimer()
         self._light_debounce.setSingleShot(True)
@@ -455,6 +459,13 @@ class ScanlightSidebar(QWidget):
         )
         self.strip_flat_btn.setVisible(self._settings.film_transport == "strip")
         dock.addWidget(self.strip_flat_btn)
+        self.scan_imprint_btn = labeled_toggle(
+            "fa5s.stamp",
+            tr("Scan Data Imprint"),
+            self._settings.scan_imprint,
+            tr("Shoot a shifted frame of the inter-frame data imprint, stitch a wider negative, and read exposure into EXIF."),
+        )
+        dock.addWidget(self.scan_imprint_btn)
         self.dock_body.setVisible(False)
         cam.addWidget(self.dock_body)
         layout.addWidget(self.camera_body)
@@ -833,6 +844,7 @@ class ScanlightSidebar(QWidget):
         self.keep_light_btn.toggled.connect(self._on_keep_light_toggled)
         self.film_choice.currentChanged.connect(self._on_film_transport_changed)
         self.strip_flat_btn.toggled.connect(self._on_strip_flat_toggled)
+        self.scan_imprint_btn.toggled.connect(self._on_scan_imprint_toggled)
         self.eject_btn.clicked.connect(lambda _checked=False: self.controller.eject_film(self._settings.port))
         self.controller.capture_strip_finished.connect(self._on_strip_finished)
         self.controller.capture_scan_button_pressed.connect(self._on_light_scan_button)
@@ -1130,15 +1142,6 @@ class ScanlightSidebar(QWidget):
     def _select_preset_by_name(self, name: str) -> None:
         self._reload_presets(select=name)
         self._on_preset_selected(self.preset_combo.currentIndex())
-        if os.environ.get("NEGPY_AUTOSCAN"):
-            self._autoscan(900)  # the camera can take minutes to come back
-
-    def _autoscan(self, tries: int) -> None:
-        """Press Scan once it is ready: NEGPY_AUTOSCAN starts a scan in a session with no pointer."""
-        if self.scan_btn.isEnabled():
-            self.scan_btn.click()
-        elif tries > 0:
-            QTimer.singleShot(2000, lambda: self._autoscan(tries - 1))
 
     def _preset_selected(self) -> bool:
         data = self.preset_combo.currentData()
@@ -1589,6 +1592,30 @@ class ScanlightSidebar(QWidget):
         labels = [str(o.get("label", "")).strip() for o in info.get("options", [])]
         return scan_ladder(labels) if scanlight else usable_ladder(tuple(labels))
 
+    def _on_auto_base_patch(self) -> None:
+        """Propose a clean clear-base ROI from the live calibration preview; user clicks override it."""
+        if self._calibrating_preset:
+            return
+        pixmap = self.calib_window.image._pixmap
+        if pixmap is None or pixmap.isNull():
+            self.calib_window.set_status(tr("Wait for Live View to show the film before picking Auto Base."))
+            return
+        from PyQt6.QtGui import QImage
+
+        from negpy.services.capture.align import find_clear_base_roi
+
+        qimg = pixmap.toImage().convertToFormat(QImage.Format.Format_BGR888)
+        w, h, bpl = qimg.width(), qimg.height(), qimg.bytesPerLine()
+        ptr = qimg.constBits()
+        ptr.setsize(h * bpl)
+        bgr = np.frombuffer(ptr, dtype=np.uint8).reshape((h, bpl))[:, : w * 3].reshape((h, w, 3)).copy()
+        roi = find_clear_base_roi(bgr)
+        if roi is None:
+            self.calib_window.set_status(tr("No clean film base found automatically. Click a clear patch manually."))
+            return
+        self.calib_window.image.set_roi(*roi)
+        self.calib_window.set_status(tr("Clear film base found. Click the preview to adjust, or press Calibrate & Save."))
+
     def _on_calibrate_new_preset(self, name: str) -> None:
         if self._scanning:
             self.calib_window.set_status(tr("A scan is running. Wait for it to finish."))
@@ -1754,6 +1781,8 @@ class ScanlightSidebar(QWidget):
             self._apply_active_preset_camera_settings()
         self._magnifier_available = True
         self._reset_focus_meter()
+        self._tilt_samples.clear()
+        self.lv_window.set_tilt(None)
         self._lv_timer.start()
         self._set_status(tr("Live view running"))
 
@@ -1774,6 +1803,8 @@ class ScanlightSidebar(QWidget):
     def _capture_crop_ratio(self) -> str:
         if self._dock_model.lstrip("0") == "35":
             return "4:3" if self._dock_settings.get("format") == "HALF" else "3:2"
+        if self._light_moves_film and self._light_model.lstrip("0") == "35":
+            return "4:3" if self._light_format == "HALF" else "3:2"
         return ""
 
     def _invalidate_crop_guide(self) -> None:
@@ -1811,6 +1842,20 @@ class ScanlightSidebar(QWidget):
         if self._lv_target is self.lv_image:
             gray = _gray_array(pixmap)
             self.lv_window.set_focus(self._focus_meter.update(gray))
+            if self._lv_frames_seen % 4 == 1:
+                from negpy.services.capture.align import measure_preview_tilt_deg
+
+                tilt = measure_preview_tilt_deg(
+                    gray,
+                    view_turns=self.lv_window._view_turns,
+                    view_mirror=self.lv_window.mirror_btn.isChecked(),
+                )
+                if tilt is not None:
+                    self._tilt_samples.append(tilt)
+                    del self._tilt_samples[:-3]
+                    self.lv_window.set_tilt(float(np.median(self._tilt_samples)))
+                elif not self._tilt_samples:
+                    self.lv_window.set_tilt(None)
             if self.lv_window.peaking_btn.isChecked():
                 self.lv_image.set_peaking(peaking_image(focus_peaking(gray)))
             self._update_exposure_readouts(pixmap)
@@ -2214,6 +2259,10 @@ class ScanlightSidebar(QWidget):
 
     def _on_strip_flat_toggled(self, on: bool) -> None:
         self._settings = replace(self._settings, strip_flat=on)
+        self._save_settings()
+
+    def _on_scan_imprint_toggled(self, on: bool) -> None:
+        self._settings = replace(self._settings, scan_imprint=on)
         self._save_settings()
 
     @pyqtSlot(str)
@@ -2783,6 +2832,7 @@ class ScanlightSidebar(QWidget):
             advance_film=dock and s.film_transport == "next",
             whole_strip=dock and s.film_transport == "strip" and not retake,
             strip_flat=dock and s.film_transport == "strip" and s.strip_flat and not retake,
+            scan_imprint=dock and s.scan_imprint and not retake,
             shutter_ladder=self._shutter_labels(),
         )
         self._capturing = tuple(channels) + (("IR",) if req.infrared else ()) if triplet else ()
@@ -3065,6 +3115,8 @@ class ScanlightSidebar(QWidget):
         was_light = self._light_verified
         self._set_conn_status(self.light_status, status["light_ok"], tr("Light"), tr("Scanlight: {value}", value=status["light_detail"]))
         self._light_verified = status["light_ok"]
+        self._light_model = str(status.get("light_model", ""))
+        self._light_format = str(status.get("light_format", ""))
         model = status.get("dock_model", "")
         if model:
             if not self._dock_model and self.lv_btn.isChecked():

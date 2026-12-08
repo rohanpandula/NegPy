@@ -190,6 +190,16 @@ class RoiImageLabel(QLabel):
         self.update()
         self.roiChanged.emit()
 
+    def set_roi(self, x: float, y: float, w: float, h: float) -> None:
+        """Place the base-sampling patch programmatically in normalized (0..1) image coordinates."""
+        w = max(0.004, min(1.0, float(w)))
+        h = max(0.004, min(1.0, float(h)))
+        x = max(0.0, min(1.0 - w, float(x)))
+        y = max(0.0, min(1.0 - h, float(y)))
+        self._roi = (x, y, w, h)
+        self.update()
+        self.roiChanged.emit()
+
     def _set_crosshair(self, cx: float, cy: float) -> None:
         """Centre a small vertical sampling strip on (cx, cy), clamped inside the frame.
 
