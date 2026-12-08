@@ -486,3 +486,17 @@ def test_advance_jogs_by_pitch_on_a_strip_the_dock_has_not_indexed(sim, dock):
     assert sim.moved_mm == pytest.approx(76.0)
     assert sim.lines.count("JOG 19.00") == 4  # each frame takes two moves under the dock's limit
     assert "FRAME NEXT" not in sim.lines
+
+
+def test_film_present_reads_the_dock_sensor(sim, dock):
+    sim.frames, sim.frame = 2, 0
+    assert dock.film_present() is True
+    assert dock.supports_jog is True
+    assert sim.expmode == "BRGB"  # querying STATE? does not switch to continuous mode
+    sim.frame = 1  # last frame in window: film sensor drops before the next advance
+    assert dock.film_present() is False
+
+
+def test_dock_format_reads_state_fmt(sim, dock):
+    sim.fmt = "HALF"
+    assert dock.dock_format() == "HALF"

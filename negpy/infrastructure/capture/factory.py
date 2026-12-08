@@ -33,11 +33,13 @@ def discover_light() -> str:
 
 
 def open_light(port: Optional[str] = None):
-    # NEGPY_DOCK_DRIVER=upstream selects upstream's Dock driver, which lets the Dock align each frame.
-    if os.environ.get("NEGPY_DOCK_DRIVER", "").lower() == "upstream":
+    """Open the attached light source: upstream `lights.open_light` by default, or the legacy
+    `lento_transport` driver only when explicitly requested via `NEGPY_DOCK_DRIVER=legacy`."""
+    driver = os.environ.get("NEGPY_DOCK_DRIVER", "").lower()
+    if driver not in ("legacy", "transport"):
         from negpy.infrastructure.capture import lights
 
-        return lights.open_light(port)
+        return lights.open_light(port or simulated.dock_port() or None)
     forced = simulated.dock_port() or port
     if simulated.enabled() and not forced:
         return Scanlight(None)

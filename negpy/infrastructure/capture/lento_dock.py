@@ -142,6 +142,8 @@ class LentoDock:
     stops the reader thread, so the serial port releases.
     """
 
+    supports_jog = True
+
     def __init__(
         self,
         port: Optional[str] = None,
@@ -264,6 +266,20 @@ class LentoDock:
         if self._continuous:
             self._command("CONTRGB 0 0 0", r"^(OK|CONTRGB|ERR)")
         self._light_on = False
+
+    def film_present(self) -> bool:
+        """True while the dock's film sensor reports film in the path."""
+        self._command("STATE?", r"^STATE\b")
+        return self._state.get("film") == "1"
+
+    def dock_format(self) -> str:
+        """Film format reported by the dock (e.g. 'FULL', 'HALF'), or empty when unreported."""
+        if "fmt" not in self._state:
+            try:
+                self._command("STATE?", r"^STATE\b")
+            except Exception:
+                pass
+        return self._state.get("fmt", "")
 
     def advance_frame(self) -> Optional[int]:
         """Move the film one frame and wait until the frame is in the window. Returns the dock's
@@ -412,16 +428,24 @@ class LentoDock:
     def _restore(self) -> None:
         if not self._continuous:
             return
-        self._command("CONTRGB 0 0 0", r"^(OK|CONTRGB|ERR)")
-        self._command("CONTHOLD 0", r"^(OK|CONTHOLD|ERR)")
         expmode = self._saved.get("EXPMODE", "BRGB")
-        self._command(f"EXPMODE {'BRGB' if expmode == 'CONT' else expmode}", r"^(EXPMODE=|ERR)")
         mode = self._saved.get("MODE", "AUTO")
-        self._command(f"MODE {'AUTO' if mode == 'SEMI' else mode}", r"^(MODE=|ERR)")
+        steps: list[tuple[str, str]] = [
+            ("CONTRGB 0 0 0", r"^(OK|CONTRGB|ERR)"),
+            ("CONTHOLD 0", r"^(OK|CONTHOLD|ERR)"),
+            (f"EXPMODE {'BRGB' if expmode == 'CONT' else expmode}", r"^(EXPMODE=|ERR)"),
+            (f"MODE {'AUTO' if mode == 'SEMI' else mode}", r"^(MODE=|ERR)"),
+        ]
         if self._saved.get("BTNMODE"):
-            self._command(f"BTNMODE {self._saved['BTNMODE']}", r"^(BTNMODE=|ERR)")
+            steps.append((f"BTNMODE {self._saved['BTNMODE']}", r"^(BTNMODE=|ERR)"))
         if self._saved.get("SLEEP"):
-            self._command(f"SLEEP {self._saved['SLEEP']}", r"^(SLEEP\b|ERR)")
+            steps.append((f"SLEEP {self._saved['SLEEP']}", r"^(SLEEP\b|ERR)"))
+        for cmd, expect in steps:
+            try:
+                self._command(cmd, expect)
+            except ValueError as exc:
+                # After an eject the dock temporarily reports ERR LOCKED on MODE changes; continue restoring.
+                logger.debug("Lento Dock ignored %r on restore: %s", cmd, exc)
         self._continuous = self._light_on = False
 
     def _send(self, cmd: str) -> None:
