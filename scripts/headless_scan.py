@@ -282,6 +282,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         start_levels, start_shutter = normalize_start_point(args.iso, args.aperture, candidates=candidates)
 
         cal = CalibrationService(light, cam, linear_demosaic)
+        single_capture = bool(args.single_shot or args.mode in ("bw", "e6"))
         with tempfile.TemporaryDirectory(prefix="negpy-cal-") as tmp:
             scratch = os.path.join(tmp, "cal.arw")
             res = cal.calibrate(
@@ -291,9 +292,12 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 start_shutter=start_shutter,
                 candidates=candidates,
                 progress=lambda msg: _log(f"[cal] {msg}"),
+                single_capture=single_capture,
             )
 
         preset = {
+            "mode": args.mode,
+            "single_capture": single_capture,
             "r": int(res.channels["R"].level),
             "g": int(res.channels["G"].level),
             "b": int(res.channels["B"].level),
@@ -334,6 +338,8 @@ def _load_preset(path: Optional[str], args: argparse.Namespace) -> dict[str, Any
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     return {
+        "mode": getattr(args, "mode", "c41"),
+        "single_capture": bool(getattr(args, "single_shot", False) or getattr(args, "mode", "c41") in ("bw", "e6")),
         "r": args.r,
         "g": args.g,
         "b": args.b,
@@ -405,6 +411,9 @@ def cmd_strip(args: argparse.Namespace) -> int:
     if hasattr(worker, "frame_uncertain"):
         worker.frame_uncertain.connect(_on_uncertain)
 
+    mode = str(args.mode or preset.get("mode") or "c41").lower()
+    single_capture = bool(args.single_shot or preset.get("single_capture") or mode in ("bw", "e6"))
+    # On Lento Dock (no dedicated white LED), B&W/E-6 shoots R+G+B simultaneously in one exposure (`single_capture=True`).
     req_kwargs: dict[str, Any] = {
         "roll_name": args.roll,
         "frame_number": args.start_frame,
@@ -414,6 +423,7 @@ def cmd_strip(args: argparse.Namespace) -> int:
         "iso": str(preset.get("iso") or ""),
         "aperture": str(preset.get("aperture") or ""),
         "port": args.port or "",
+        "single_capture": single_capture,
         "whole_strip": True,
         "advance_film": False,
         "strip_flat": False,
@@ -477,7 +487,7 @@ def cmd_strip(args: argparse.Namespace) -> int:
 
 
 def _discover_frame_inputs(in_dir: str) -> list[tuple[int, str, list[str]]]:
-    """Find frames in `in_dir`: prefers `*_imprint.tif`, else RGB RAW triplets `*_R/_G/_B.*`."""
+    """Find frames in `in_dir`: prefers `*_imprint.tif`, then RGB RAW triplets `*_R/_G/_B.*`, then single RAWs (B&W/E-6)."""
     tifs = sorted(glob.glob(os.path.join(in_dir, "*_imprint.tif")) + glob.glob(os.path.join(in_dir, "*_imprint.tiff")))
     if tifs:
         out: list[tuple[int, str, list[str]]] = []
@@ -487,8 +497,8 @@ def _discover_frame_inputs(in_dir: str) -> list[tuple[int, str, list[str]]]:
             out.append((fnum, "tif", [p]))
         return sorted(out, key=lambda x: x[0])
 
-    # Fallback: RGB triplets ending in _R.<ext>
     triplets: list[tuple[int, str, list[str]]] = []
+    used: set[str] = set()
     for r_path in sorted(glob.glob(os.path.join(in_dir, "*_R.*"))):
         base, ext = os.path.splitext(r_path)
         stem = base[:-2]
@@ -497,7 +507,22 @@ def _discover_frame_inputs(in_dir: str) -> list[tuple[int, str, list[str]]]:
             m = re.search(r"Frame(\d+)", os.path.basename(r_path), re.IGNORECASE)
             fnum = int(m.group(1)) if m else len(triplets) + 1
             triplets.append((fnum, "triplet", [r_path, g_path, b_path]))
-    return sorted(triplets, key=lambda x: x[0])
+            used.update((r_path, g_path, b_path))
+    if triplets:
+        return sorted(triplets, key=lambda x: x[0])
+
+    # Single-exposure RAWs (e.g. B&W / E-6 white-light captures)
+    raw_exts = (".arw", ".dng", ".nef", ".cr2", ".cr3", ".raf", ".orf", ".rw2")
+    singles: list[tuple[int, str, list[str]]] = []
+    for name in sorted(os.listdir(in_dir)):
+        full = os.path.join(in_dir, name)
+        if full in used or not os.path.isfile(full):
+            continue
+        if os.path.splitext(name)[1].lower() in raw_exts:
+            m = re.search(r"Frame(\d+)", name, re.IGNORECASE)
+            fnum = int(m.group(1)) if m else len(singles) + 1
+            singles.append((fnum, "single_raw", [full]))
+    return sorted(singles, key=lambda x: x[0])
 
 
 def _load_rgb_f32(kind: str, paths: list[str]) -> np.ndarray:
@@ -505,6 +530,10 @@ def _load_rgb_f32(kind: str, paths: list[str]) -> np.ndarray:
         arr = tifffile.imread(paths[0]).astype(np.float32)
         return arr / 65535.0 if float(arr.max()) > 2.0 else arr
     from negpy.infrastructure.capture.raw_demosaic import linear_demosaic
+
+    if kind == "single_raw":
+        rgb = linear_demosaic(paths[0]).astype(np.float32)
+        return rgb / 65535.0 if float(rgb.max()) > 2.0 else rgb
 
     rgb = np.stack(
         [
@@ -661,6 +690,9 @@ def cmd_export(args: argparse.Namespace) -> int:
     transform = ImageCms.buildTransform(src_icc, dst_icc, "RGB", "RGB", renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
     srgb_icc_bytes = open(dst_icc, "rb").read()
 
+    process_map = {"c41": ProcessMode.C41.value, "bw": ProcessMode.BW.value, "e6": ProcessMode.E6.value}
+    process_mode = process_map.get(str(args.mode).lower(), ProcessMode.C41.value)
+
     engine = DarkroomEngine()
     exported: list[dict[str, Any]] = []
     target_px = float(args.mp) * 1_000_000.0 if args.mp and args.mp > 0 else 0.0
@@ -702,11 +734,12 @@ def cmd_export(args: argparse.Namespace) -> int:
                     picture_rect = (px1, picture_rect[1], picture_rect[2], picture_rect[3])
 
         focal = args.focal if args.focal is not None else imp_data.get("focal_length_mm")
+        lens_model = args.lens_model or (f"{float(focal):g}mm" if focal is not None else "")
         cfg_meta = MetadataConfig(
             camera_make=args.camera_make,
             camera_model=args.camera_model,
             lens_make=args.lens_make,
-            lens_model=args.lens_model,
+            lens_model=lens_model,
             focal_length_mm=float(focal) if focal is not None else None,
             film=args.film,
             film_iso=int(args.iso) if args.iso else None,
@@ -718,7 +751,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         )
         cfg_render = WorkspaceConfig(
             process=ProcessConfig(
-                process_mode=ProcessMode.C41.value,
+                process_mode=process_mode,
                 analysis_buffer=0.05,
                 analysis_rect=picture_rect,
             ),
@@ -843,7 +876,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("eject", help="Eject film strip from the Lento Dock")
 
-    cal = sub.add_parser("calibrate", help="Calibrate RGB levels and shutter on clear film base")
+    cal = sub.add_parser("calibrate", help="Calibrate RGB or white-light levels and shutter on clear film base")
+    cal.add_argument("--mode", choices=("c41", "bw", "e6"), default="c41", help="Film process (bw/e6 auto-uses single-shot white light)")
+    cal.add_argument("--single-shot", action="store_true", help="Solve for single-exposure combined R+G+B white light")
     cal.add_argument("--out-preset", default=None, help="Save calibrated JSON preset to this path")
     cal.add_argument("--preview", default=None, help="Save preview JPEG with clear-base ROI overlay")
     cal.add_argument("--auto-base", action="store_true", help="Auto-detect clear film base ROI")
@@ -855,6 +890,8 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--out", required=True, help="Output folder for captures and scan_report.json")
     st.add_argument("--roll", default="Roll", help="Roll prefix for filenames")
     st.add_argument("--preset", default=None, help="Calibrated JSON preset from `calibrate`")
+    st.add_argument("--mode", choices=("c41", "bw", "e6"), default=None, help="Override process mode (bw/e6 uses single-shot white light)")
+    st.add_argument("--single-shot", action="store_true", help="Shoot one combined R+G+B white-light exposure per frame")
     st.add_argument("--r", type=int, default=162)
     st.add_argument("--g", type=int, default=244)
     st.add_argument("--b", type=int, default=74)
@@ -872,8 +909,9 @@ def build_parser() -> argparse.ArgumentParser:
     osh.add_argument("--test-rotations", action="store_true", help="Show CCW90 vs CW90 side by side")
 
     ex = sub.add_parser("export", help="Render scanned frames via DarkroomEngine, stamp EXIF, and build contact sheet")
-    ex.add_argument("--in", dest="input_dir", required=True, help="Folder of scanned TIFFs or RGB triplets")
+    ex.add_argument("--in", dest="input_dir", required=True, help="Folder of scanned TIFFs, RGB triplets, or single RAWs")
     ex.add_argument("--out", default=None, help="Output JPEG folder (default: <in>/exports)")
+    ex.add_argument("--mode", choices=("c41", "bw", "e6"), default="c41", help="NegPy darkroom process mode")
     ex.add_argument("--prefix", default=None, help="Output filename prefix")
     ex.add_argument("--roll", default="")
     ex.add_argument("--mp", type=float, default=12.0, help="Target megapixels (0 = native resolution)")
@@ -881,8 +919,8 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--camera-make", default="")
     ex.add_argument("--camera-model", default="")
     ex.add_argument("--lens-make", default="")
-    ex.add_argument("--lens-model", default="")
-    ex.add_argument("--focal", type=float, default=None, help="Override focal length in mm")
+    ex.add_argument("--lens-model", default="", help="Fixed lens model (omit for mixed lenses so F6 per-frame focal length is used)")
+    ex.add_argument("--focal", type=float, default=None, help="Override focal length in mm (omit for mixed lenses)")
     ex.add_argument("--film", default="")
     ex.add_argument("--iso", type=int, default=None)
     ex.add_argument("--portraits", default=None, help="Comma-separated frame numbers to rotate CCW 90 deg")

@@ -111,3 +111,74 @@ def test_headless_scan_cli_help_and_orient_and_export(tmp_path: Path):
     assert exif2["Exif"][piexif.ExifIFD.ExposureTime] == (1, 125)
     assert exif2["Exif"][piexif.ExifIFD.FNumber] == (28, 10)
     assert exif2["Exif"][piexif.ExifIFD.ExposureBiasValue] == (-7, 10)
+
+
+def test_headless_scan_bw_mode_and_mixed_lens_per_frame_focal_length(tmp_path: Path):
+    rng = np.random.default_rng(11)
+    in_dir = tmp_path / "bw_roll"
+    in_dir.mkdir()
+    meta = {}
+    for idx, fl in ((1, 35.0), (2, 50.0)):
+        h, w = 240, 360
+        img = np.full((h, w, 3), 0.70, dtype=np.float32)
+        yy, xx = np.mgrid[12 : h - 12, 20 : w - 10].astype(np.float32)
+        tex = 0.30 + 0.12 * np.sin(xx / 7.0) * np.cos(yy / 9.0) + rng.uniform(-0.02, 0.02, (h - 24, w - 30))
+        img[12 : h - 12, 20 : w - 10] = np.clip(tex[..., None], 0.08, 0.55)
+        fname = f"HP5_Frame{idx:03d}_imprint.tif"
+        tifffile.imwrite(in_dir / fname, np.round(img * 65535.0).astype(np.uint16), photometric="rgb", compression="zlib")
+        meta[fname] = {
+            "crop_rect": [0.02, 0.05, 0.98, 0.95],
+            "picture_rect": [0.10, 0.05, 0.98, 0.95],
+            "imprint_data": {
+                "shutter": "1/250s",
+                "aperture": 4.0,
+                "ev_comp": 0.0,
+                "focal_length_mm": fl,
+                "exposure_override": "1/250s f/4 +0ev",
+                "raw_text": f"250 F4 0.0 {int(fl)}mm",
+            },
+        }
+    (in_dir / "imprint_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "headless_scan.py"
+    exp_dir = tmp_path / "bw_exports"
+    p_ex = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "export",
+            "--in",
+            str(in_dir),
+            "--out",
+            str(exp_dir),
+            "--mode",
+            "bw",
+            "--prefix",
+            "HP5",
+            "--mp",
+            "0.2",
+            "--camera-make",
+            "Nikon",
+            "--camera-model",
+            "F6",
+            "--film",
+            "Ilford HP5 Plus 400",
+            "--iso",
+            "400",
+            "--contact-sheet",
+            "",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(p_ex.stdout)
+    assert data["ok"] is True
+    assert data["count"] == 2
+
+    ex1 = piexif.load(str(exp_dir / "HP5_Frame001.jpg"))
+    ex2 = piexif.load(str(exp_dir / "HP5_Frame002.jpg"))
+    assert ex1["Exif"][piexif.ExifIFD.LensModel] == b"35mm"
+    assert ex2["Exif"][piexif.ExifIFD.LensModel] == b"50mm"
+    assert ex1["Exif"][piexif.ExifIFD.FocalLength] == (35, 1)
+    assert ex2["Exif"][piexif.ExifIFD.FocalLength] == (50, 1)
