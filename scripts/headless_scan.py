@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""Headless, JSON-first film scanning CLI built on NegPy's public capture & rendering APIs.
+
+Designed for hybrid scanning: fast deterministic local CV runs the inner motor/calibration/decode
+loop, while structured JSON output, live-view snapshots, uncertain-frame flags, and review sheets
+let an AI/VLM agent (or operator) supervise preflight, rescue anomalies, pick portrait rotations,
+and QA final contact sheets.
+
+Works cleanly on both upstream NegPy (`main`) and forks with optional camera alignment / imprint
+modules (`negpy.services.capture.align`, `negpy.services.capture.imprint`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import io
+import json
+import math
+import os
+import re
+import sys
+import tempfile
+import time
+from typing import Any, Optional
+
+import numpy as np
+import tifffile
+from PIL import Image, ImageCms, ImageDraw, ImageFont
+
+
+def _log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def _emit(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, indent=2), flush=True)
+
+
+def _open_light(port: Optional[str] = None):
+    """Open the attached light via upstream `lights.open_light` (or fork `factory.open_light`)."""
+    try:
+        from negpy.infrastructure.capture import lights
+
+        return lights.open_light(port)
+    except Exception:
+        from negpy.infrastructure.capture import factory
+
+        return factory.open_light(port)
+
+
+def _open_camera():
+    from negpy.infrastructure.capture.gphoto import GphotoCamera
+
+    cam = GphotoCamera()
+    cam.open()
+    return cam
+
+
+def _analyze_preview_bgr(bgr: np.ndarray) -> dict[str, Any]:
+    """Run optional local CV preview metrics if `negpy.services.capture.align` is available."""
+    metrics: dict[str, Any] = {"width": int(bgr.shape[1]), "height": int(bgr.shape[0])}
+    try:
+        from negpy.services.capture import align as _align
+    except ImportError:
+        return metrics
+
+    for name, fn_name in (
+        ("tilt_deg", "measure_preview_tilt_deg"),
+        ("is_clear_film", "is_clear_film"),
+        ("is_dense_film", "is_dense_film"),
+    ):
+        fn = getattr(_align, fn_name, None)
+        if fn is not None:
+            try:
+                val = fn(bgr)
+                metrics[name] = round(float(val), 3) if isinstance(val, (int, float)) and not isinstance(val, bool) else bool(val)
+            except Exception:
+                pass
+
+    find_roi = getattr(_align, "find_clear_base_roi", None)
+    if find_roi is not None:
+        try:
+            roi = find_roi(bgr)
+            if roi is not None:
+                metrics["clear_base_roi"] = [round(float(v), 4) for v in roi]
+        except Exception:
+            pass
+
+    find_f6 = getattr(_align, "find_f6_imprint_in_band", None)
+    if find_f6 is not None:
+        try:
+            x_f6 = find_f6(bgr)
+            if x_f6 is not None:
+                metrics["f6_imprint_x_px"] = round(float(x_f6), 1)
+                metrics["f6_imprint_x_norm"] = round(float(x_f6) / max(1, bgr.shape[1]), 4)
+        except Exception:
+            pass
+    return metrics
+
+
+def _save_preview_jpeg(bgr: np.ndarray, out_path: str, roi_norm: Optional[tuple[float, float, float, float]] = None) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    rgb = bgr[..., ::-1] if bgr.ndim == 3 and bgr.shape[2] >= 3 else bgr
+    im = Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8))
+    if roi_norm is not None:
+        draw = ImageDraw.Draw(im)
+        w, h = im.size
+        x, y, rw, rh = roi_norm
+        draw.rectangle([x * w, y * h, (x + rw) * w, (y + rh) * h], outline=(0, 255, 128), width=3)
+    im.save(out_path, format="JPEG", quality=90)
+
+
+def _grab_preview(cam, light, levels: tuple[int, int, int], out_path: Optional[str] = None) -> tuple[np.ndarray, dict[str, Any]]:
+    light.set_color(*levels)
+    time.sleep(0.25)
+    cam.start_preview()
+    bgr, _seq = cam.wait_preview_frame(after_seq=-1, timeout=4.0)
+    if bgr is None:
+        raise RuntimeError("Timed out waiting for camera live-view preview frame")
+    metrics = _analyze_preview_bgr(bgr)
+    if out_path:
+        roi = tuple(metrics["clear_base_roi"]) if "clear_base_roi" in metrics else None
+        _save_preview_jpeg(bgr, out_path, roi_norm=roi)
+        metrics["preview_path"] = os.path.abspath(out_path)
+    return bgr, metrics
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: status
+# ---------------------------------------------------------------------------
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    info: dict[str, Any] = {"ok": True, "camera": None, "dock": None}
+
+    try:
+        cam = _open_camera()
+        try:
+            settings = cam.read_settings()
+            info["camera"] = {
+                "connected": True,
+                "model": getattr(cam, "model", lambda: "unknown")() if callable(getattr(cam, "model", None)) else str(getattr(cam, "model", "")),
+                "iso": settings.get("iso"),
+                "aperture": settings.get("aperture"),
+                "shutter": settings.get("shutter"),
+            }
+        finally:
+            cam.close()
+    except Exception as exc:
+        info["camera"] = {"connected": False, "error": str(exc)}
+
+    try:
+        light = _open_light(args.port)
+        try:
+            name, has_rgb, has_ir = light.describe()
+            dock_info: dict[str, Any] = {
+                "connected": True,
+                "name": name,
+                "port": getattr(light, "port", ""),
+                "has_rgb": bool(has_rgb),
+                "has_ir": bool(has_ir),
+                "moves_film": hasattr(light, "advance_frame"),
+                "supports_jog": bool(getattr(light, "supports_jog", False)),
+                "temp_c": getattr(light, "last_temp_c", None),
+            }
+            if hasattr(light, "film_present"):
+                dock_info["film_present"] = bool(light.film_present())
+            if hasattr(light, "dock_format"):
+                dock_info["format"] = str(light.dock_format())
+            if hasattr(light, "strip_waiting"):
+                dock_info["strip_waiting"] = bool(light.strip_waiting())
+            info["dock"] = dock_info
+        finally:
+            light.close()
+    except Exception as exc:
+        info["dock"] = {"connected": False, "error": str(exc)}
+
+    info["ok"] = bool((info["camera"] or {}).get("connected")) and bool((info["dock"] or {}).get("connected"))
+    _emit(info)
+    return 0 if info["ok"] else 1
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: preview
+# ---------------------------------------------------------------------------
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    light = _open_light(args.port)
+    cam = _open_camera()
+    try:
+        _bgr, metrics = _grab_preview(cam, light, (args.r, args.g, args.b), out_path=args.out)
+        _emit({"ok": True, **metrics})
+        return 0
+    finally:
+        try:
+            light.off()
+        except Exception:
+            pass
+        cam.close()
+        light.close()
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: jog
+# ---------------------------------------------------------------------------
+
+
+def cmd_jog(args: argparse.Namespace) -> int:
+    light = _open_light(args.port)
+    cam = None
+    try:
+        nudge = getattr(light, "nudge_mm", None)
+        if nudge is None:
+            raise RuntimeError("Attached light does not support JOG (nudge_mm)")
+        nudge(args.mm)
+        out: dict[str, Any] = {"ok": True, "moved_mm": args.mm}
+        if hasattr(light, "film_present"):
+            out["film_present"] = bool(light.film_present())
+        if args.preview:
+            cam = _open_camera()
+            _bgr, metrics = _grab_preview(cam, light, (args.r, args.g, args.b), out_path=args.preview)
+            out["preview"] = metrics
+        _emit(out)
+        return 0
+    finally:
+        if cam is not None:
+            cam.close()
+        try:
+            light.off()
+        except Exception:
+            pass
+        light.close()
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: eject
+# ---------------------------------------------------------------------------
+
+
+def cmd_eject(args: argparse.Namespace) -> int:
+    light = _open_light(args.port)
+    try:
+        eject = getattr(light, "eject", None)
+        if eject is None:
+            raise RuntimeError("Attached light does not support eject")
+        eject()
+        _emit({"ok": True, "ejected": True})
+        return 0
+    finally:
+        light.close()
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: calibrate
+# ---------------------------------------------------------------------------
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    from negpy.infrastructure.capture.raw_demosaic import linear_demosaic
+    from negpy.services.capture.calibration import CalibrationService, Roi, normalize_start_point, scan_ladder
+
+    light = _open_light(args.port)
+    cam = _open_camera()
+    try:
+        roi_tuple = (0.35, 0.35, 0.30, 0.30)
+        preview_metrics: dict[str, Any] = {}
+        if args.roi:
+            parts = [float(v.strip()) for v in args.roi.split(",")]
+            if len(parts) != 4:
+                raise ValueError("--roi expects x,y,w,h in normalized [0, 1] coordinates")
+            roi_tuple = (parts[0], parts[1], parts[2], parts[3])
+        elif args.auto_base or args.preview:
+            _bgr, preview_metrics = _grab_preview(cam, light, (180, 180, 180), out_path=args.preview)
+            if args.auto_base and "clear_base_roi" in preview_metrics:
+                r = preview_metrics["clear_base_roi"]
+                roi_tuple = (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+
+        settings = cam.read_settings()
+        candidates = scan_ladder(settings.get("shutter_choices") or ())
+        start_levels, start_shutter = normalize_start_point(args.iso, args.aperture, candidates=candidates)
+
+        cal = CalibrationService(light, cam, linear_demosaic)
+        with tempfile.TemporaryDirectory(prefix="negpy-cal-") as tmp:
+            scratch = os.path.join(tmp, "cal.arw")
+            res = cal.calibrate(
+                Roi(*roi_tuple),
+                scratch,
+                start_levels=start_levels,
+                start_shutter=start_shutter,
+                candidates=candidates,
+                progress=lambda msg: _log(f"[cal] {msg}"),
+            )
+
+        preset = {
+            "r": int(res.channels["R"].level),
+            "g": int(res.channels["G"].level),
+            "b": int(res.channels["B"].level),
+            "shutter_r": res.channels["R"].shutter,
+            "shutter_g": res.channels["G"].shutter,
+            "shutter_b": res.channels["B"].shutter,
+            "iso": args.iso,
+            "aperture": args.aperture,
+            "roi": list(roi_tuple),
+            "clip_fraction": {k: round(float(v.clip_fraction), 5) for k, v in res.channels.items()},
+            "spread_stops": round(float(res.spread_stops), 3),
+        }
+        if args.out_preset:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out_preset)), exist_ok=True)
+            with open(args.out_preset, "w", encoding="utf-8") as f:
+                json.dump(preset, f, indent=2)
+            preset["preset_path"] = os.path.abspath(args.out_preset)
+        if preview_metrics:
+            preset["preview"] = preview_metrics
+        _emit({"ok": True, **preset})
+        return 0
+    finally:
+        try:
+            light.off()
+        except Exception:
+            pass
+        cam.close()
+        light.close()
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: strip (unattended scan with uncertain-frame flagging + review sheet)
+# ---------------------------------------------------------------------------
+
+
+def _load_preset(path: Optional[str], args: argparse.Namespace) -> dict[str, Any]:
+    if path:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    return {
+        "r": args.r,
+        "g": args.g,
+        "b": args.b,
+        "shutter_r": args.shutter,
+        "shutter_g": args.shutter,
+        "shutter_b": args.shutter,
+        "iso": args.iso,
+        "aperture": args.aperture,
+    }
+
+
+def cmd_strip(args: argparse.Namespace) -> int:
+    from negpy.desktop.workers.capture_worker import CaptureRequest, CaptureWorker
+
+    os.makedirs(args.out, exist_ok=True)
+    preset = _load_preset(args.preset, args)
+    levels = (int(preset["r"]), int(preset["g"]), int(preset["b"]))
+    shutters = (
+        str(preset.get("shutter_r") or preset.get("shutter") or ""),
+        str(preset.get("shutter_g") or preset.get("shutter") or ""),
+        str(preset.get("shutter_b") or preset.get("shutter") or ""),
+    )
+
+    worker = CaptureWorker()
+    captured_frames: list[dict[str, Any]] = []
+    imprint_meta: dict[str, Any] = {}
+    uncertain: list[dict[str, Any]] = []
+    errors: list[str] = []
+    strip_done = {"scanned": 0, "at_end": False}
+
+    def _on_status(msg: str) -> None:
+        _log(f"[strip] {msg}")
+
+    def _on_error(msg: str) -> None:
+        _log(f"[ERROR] {msg}")
+        errors.append(msg)
+
+    def _on_imprint_ready(tiff_path: str, payload: object) -> None:
+        if isinstance(payload, dict):
+            imprint_meta[os.path.basename(tiff_path)] = payload
+
+    def _on_uncertain(frame_num: int, reason: str) -> None:
+        uncertain.append({"frame": int(frame_num), "reason": str(reason)})
+
+    def _on_finished(paths: list[str]) -> None:
+        if not paths:
+            return
+        entry: dict[str, Any] = {"frame": len(captured_frames) + args.start_frame, "paths": list(paths)}
+        first = paths[0]
+        bname = os.path.basename(first)
+        if bname in imprint_meta:
+            imp = imprint_meta[bname]
+            entry["imprint"] = imp
+            if not imp.get("exposure_override"):
+                uncertain.append({"frame": entry["frame"], "reason": "exif_missing"})
+        captured_frames.append(entry)
+        _log(f"[frame {entry['frame']:02d}] saved {bname}")
+
+    def _on_strip_finished(scanned: int, at_end: bool) -> None:
+        strip_done["scanned"] = int(scanned)
+        strip_done["at_end"] = bool(at_end)
+
+    worker.status.connect(_on_status)
+    worker.error.connect(_on_error)
+    worker.finished.connect(_on_finished)
+    worker.strip_finished.connect(_on_strip_finished)
+    if hasattr(worker, "imprint_frame_ready"):
+        worker.imprint_frame_ready.connect(_on_imprint_ready)
+    if hasattr(worker, "frame_uncertain"):
+        worker.frame_uncertain.connect(_on_uncertain)
+
+    req_kwargs: dict[str, Any] = {
+        "roll_name": args.roll,
+        "frame_number": args.start_frame,
+        "output_dir": os.path.abspath(args.out),
+        "levels": levels,
+        "shutters": shutters,
+        "iso": str(preset.get("iso") or ""),
+        "aperture": str(preset.get("aperture") or ""),
+        "port": args.port or "",
+        "whole_strip": True,
+        "advance_film": False,
+        "strip_flat": False,
+    }
+    if "scan_imprint" in CaptureRequest.__dataclass_fields__:
+        req_kwargs["scan_imprint"] = bool(args.imprint)
+    req = CaptureRequest(**req_kwargs)
+
+    t0 = time.time()
+    try:
+        worker.arm()
+        worker.run_capture(req)
+    finally:
+        worker.shutdown()
+
+    if imprint_meta:
+        meta_path = os.path.join(args.out, "imprint_metadata.json")
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(imprint_meta, f, indent=2)
+
+    # Check aspect ratios of any stitched imprint TIFFs and flag anomalies automatically
+    for entry in captured_frames:
+        first = entry["paths"][0]
+        if first.lower().endswith((".tif", ".tiff")) and os.path.exists(first):
+            with tifffile.TiffFile(first) as tf:
+                h, w = tf.pages[0].shape[:2]
+            ratio = w / max(1, h)
+            entry["shape"] = [int(w), int(h)]
+            entry["aspect"] = round(ratio, 3)
+            if ratio < 1.38 or ratio > 1.72:
+                uncertain.append({"frame": entry["frame"], "reason": f"aspect_out_of_range ({ratio:.2f})"})
+
+    report = {
+        "ok": len(errors) == 0 and len(captured_frames) > 0,
+        "roll": args.roll,
+        "output_dir": os.path.abspath(args.out),
+        "frames_scanned": len(captured_frames),
+        "at_end": strip_done["at_end"],
+        "elapsed_s": round(time.time() - t0, 1),
+        "uncertain_frames": uncertain,
+        "errors": errors,
+        "frames": captured_frames,
+    }
+    report_path = os.path.join(args.out, "scan_report.json")
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    report["report_path"] = report_path
+
+    if args.review_sheet and captured_frames:
+        sheet_out = os.path.join(args.out, "review_sheet.jpg") if args.review_sheet == "auto" else args.review_sheet
+        _render_quick_orient_sheet(args.out, sheet_out, frames=None, test_rotations=False)
+        report["review_sheet"] = os.path.abspath(sheet_out)
+
+    _emit(report)
+    return 0 if report["ok"] else 1
+
+
+# ---------------------------------------------------------------------------
+# Helpers for export & orientation sheet
+# ---------------------------------------------------------------------------
+
+
+def _discover_frame_inputs(in_dir: str) -> list[tuple[int, str, list[str]]]:
+    """Find frames in `in_dir`: prefers `*_imprint.tif`, else RGB RAW triplets `*_R/_G/_B.*`."""
+    tifs = sorted(glob.glob(os.path.join(in_dir, "*_imprint.tif")) + glob.glob(os.path.join(in_dir, "*_imprint.tiff")))
+    if tifs:
+        out: list[tuple[int, str, list[str]]] = []
+        for idx, p in enumerate(tifs, 1):
+            m = re.search(r"Frame(\d+)", os.path.basename(p), re.IGNORECASE)
+            fnum = int(m.group(1)) if m else idx
+            out.append((fnum, "tif", [p]))
+        return sorted(out, key=lambda x: x[0])
+
+    # Fallback: RGB triplets ending in _R.<ext>
+    triplets: list[tuple[int, str, list[str]]] = []
+    for r_path in sorted(glob.glob(os.path.join(in_dir, "*_R.*"))):
+        base, ext = os.path.splitext(r_path)
+        stem = base[:-2]
+        g_path, b_path = f"{stem}_G{ext}", f"{stem}_B{ext}"
+        if os.path.exists(g_path) and os.path.exists(b_path):
+            m = re.search(r"Frame(\d+)", os.path.basename(r_path), re.IGNORECASE)
+            fnum = int(m.group(1)) if m else len(triplets) + 1
+            triplets.append((fnum, "triplet", [r_path, g_path, b_path]))
+    return sorted(triplets, key=lambda x: x[0])
+
+
+def _load_rgb_f32(kind: str, paths: list[str]) -> np.ndarray:
+    if kind == "tif":
+        arr = tifffile.imread(paths[0]).astype(np.float32)
+        return arr / 65535.0 if float(arr.max()) > 2.0 else arr
+    from negpy.infrastructure.capture.raw_demosaic import linear_demosaic
+
+    rgb = np.stack(
+        [
+            linear_demosaic(paths[0])[..., 0].astype(np.float32),
+            linear_demosaic(paths[1])[..., 1].astype(np.float32),
+            linear_demosaic(paths[2])[..., 2].astype(np.float32),
+        ],
+        axis=-1,
+    )
+    return rgb / 65535.0 if float(rgb.max()) > 2.0 else rgb
+
+
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for p in ("/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Helvetica.ttc"):
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _quick_invert_u8(rgb_f32: np.ndarray, step: int = 10) -> np.ndarray:
+    small = rgb_f32[::step, ::step, :]
+    hi = np.maximum(np.percentile(small, 95, axis=(0, 1)), 1e-4)
+    inv = np.clip(1.0 - small / hi, 0.0, 1.0) ** 0.5
+    return np.round(inv * 255.0).astype(np.uint8)
+
+
+def _render_quick_orient_sheet(in_dir: str, out_path: str, frames: Optional[set[int]], test_rotations: bool) -> dict[str, Any]:
+    items = _discover_frame_inputs(in_dir)
+    if frames:
+        items = [it for it in items if it[0] in frames]
+    if not items:
+        raise RuntimeError(f"No frames found in {in_dir}")
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    font = _load_font(16)
+
+    if test_rotations:
+        tw, th = 260, 390
+        sheet = Image.new("RGB", (len(items) * (tw + 12) + 12, 2 * (th + 32) + 12), (20, 20, 22))
+        draw = ImageDraw.Draw(sheet)
+        for ci, (fnum, kind, paths) in enumerate(items):
+            u8 = _quick_invert_u8(_load_rgb_f32(kind, paths))
+            for ri, (k, tag) in enumerate(((1, "CCW90 (--portraits)"), (3, "CW90 (--portrait-cw)"))):
+                rot = np.rot90(u8, k)
+                pil = Image.fromarray(rot).resize((tw, th), Image.Resampling.BILINEAR)
+                x, y = 12 + ci * (tw + 12), 12 + ri * (th + 32)
+                sheet.paste(pil, (x, y + 22))
+                draw.text((x + 4, y + 2), f"F{fnum:02d} {tag}", fill=(245, 230, 175), font=font)
+    else:
+        cols = min(6, max(1, len(items)))
+        rows = math.ceil(len(items) / cols)
+        cw, ch = 360, 240
+        sheet = Image.new("RGB", (cols * (cw + 12) + 12, rows * (ch + 28) + 12), (18, 18, 20))
+        draw = ImageDraw.Draw(sheet)
+        for idx, (fnum, kind, paths) in enumerate(items):
+            r, c = divmod(idx, cols)
+            u8 = _quick_invert_u8(_load_rgb_f32(kind, paths))
+            pil = Image.fromarray(u8)
+            s = min(cw / pil.width, ch / pil.height)
+            pil = pil.resize((max(1, round(pil.width * s)), max(1, round(pil.height * s))), Image.Resampling.BILINEAR)
+            x, y = 12 + c * (cw + 12), 12 + r * (ch + 28)
+            sheet.paste(pil, (x + (cw - pil.width) // 2, y + 22 + (ch - pil.height) // 2))
+            draw.text((x + 4, y + 2), f"F{fnum:02d}", fill=(245, 230, 175), font=font)
+
+    sheet.save(out_path, format="JPEG", quality=88)
+    return {"ok": True, "path": os.path.abspath(out_path), "frame_count": len(items), "mode": "rotations" if test_rotations else "grid"}
+
+
+def cmd_orient_sheet(args: argparse.Namespace) -> int:
+    frames = {int(x) for x in args.frames.split(",") if x.strip()} if args.frames else None
+    res = _render_quick_orient_sheet(args.input_dir, args.out, frames, test_rotations=bool(args.test_rotations))
+    _emit(res)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: export (DarkroomEngine + EXIF + optional imprint decode + contact sheet)
+# ---------------------------------------------------------------------------
+
+
+def _parse_int_set(raw: Optional[str]) -> set[int]:
+    if not raw:
+        return set()
+    return {int(tok.strip()) for tok in raw.split(",") if tok.strip()}
+
+
+def _build_contact_sheet(
+    exported: list[dict[str, Any]],
+    out_path: str,
+    title: str,
+    subtitle: str,
+) -> None:
+    font_num = _load_font(15)
+    font_exif = _load_font(13)
+    font_hdr = _load_font(28)
+    font_sub = _load_font(17)
+
+    cols = 6 if len(exported) > 12 else min(4, max(1, len(exported)))
+    rows = math.ceil(len(exported) / cols)
+    cell_w, cell_h, cap_h = 460, 315, 46
+    pad_x, pad_y, header_h = 22, 18, 84
+
+    sheet = Image.new("RGB", (pad_x + cols * (cell_w + pad_x), header_h + rows * (cell_h + cap_h + pad_y) + pad_y), (16, 16, 18))
+    draw = ImageDraw.Draw(sheet)
+    draw.text((pad_x, 18), title, fill=(242, 242, 245), font=font_hdr)
+    draw.text((pad_x, 54), subtitle, fill=(160, 162, 170), font=font_sub)
+
+    for idx, item in enumerate(exported):
+        r, c = divmod(idx, cols)
+        cx = pad_x + c * (cell_w + pad_x)
+        cy = header_h + r * (cell_h + cap_h + pad_y)
+        draw.rectangle([cx, cy, cx + cell_w, cy + cell_h], fill=(8, 8, 10), outline=(42, 42, 46), width=1)
+        with Image.open(item["path"]) as im:
+            s = min((cell_w - 8) / im.width, (cell_h - 8) / im.height)
+            thumb = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.Resampling.LANCZOS)
+        sheet.paste(thumb, (cx + (cell_w - thumb.width) // 2, cy + (cell_h - thumb.height) // 2))
+        draw.text((cx + 4, cy + cell_h + 7), item["caption_line1"], fill=(242, 224, 186), font=font_num)
+        draw.text((cx + 4, cy + cell_h + 27), item["caption_line2"], fill=(134, 138, 150), font=font_exif)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    sheet.save(out_path, format="JPEG" if out_path.lower().endswith((".jpg", ".jpeg")) else "PNG", quality=92)
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    from negpy.domain.models import GeometryConfig, MetadataConfig, ProcessConfig, WorkspaceConfig
+    from negpy.features.metadata.writer import embed_metadata
+    from negpy.features.process.models import ProcessMode
+    from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE, ColorSpace, ColorSpaceRegistry
+    from negpy.services.rendering.engine import DarkroomEngine
+
+    try:
+        from negpy.services.capture import imprint as _imprint
+    except ImportError:
+        _imprint = None
+
+    items = _discover_frame_inputs(args.input_dir)
+    if not items:
+        raise RuntimeError(f"No TIFF or RGB triplet frames found in {args.input_dir}")
+
+    out_dir = args.out or os.path.join(args.input_dir, "exports")
+    os.makedirs(out_dir, exist_ok=True)
+
+    meta_path = os.path.join(args.input_dir, "imprint_metadata.json")
+    imprint_meta: dict[str, Any] = json.load(open(meta_path, encoding="utf-8")) if os.path.exists(meta_path) else {}
+
+    portrait_ccw = _parse_int_set(args.portraits)
+    portrait_cw = _parse_int_set(args.portrait_cw)
+
+    src_icc = ColorSpaceRegistry.get_icc_path(WORKING_COLOR_SPACE)
+    dst_icc = ColorSpaceRegistry.get_icc_path(ColorSpace.SRGB.value)
+    transform = ImageCms.buildTransform(src_icc, dst_icc, "RGB", "RGB", renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
+    srgb_icc_bytes = open(dst_icc, "rb").read()
+
+    engine = DarkroomEngine()
+    exported: list[dict[str, Any]] = []
+    target_px = float(args.mp) * 1_000_000.0 if args.mp and args.mp > 0 else 0.0
+
+    for fnum, kind, paths in items:
+        rgb_f32 = _load_rgb_f32(kind, paths)
+        h, w = rgb_f32.shape[:2]
+        bname = os.path.basename(paths[0])
+        info = imprint_meta.get(bname, {})
+
+        crop_rect = tuple(info["crop_rect"]) if info.get("crop_rect") else None
+        picture_rect = tuple(info["picture_rect"]) if info.get("picture_rect") else None
+        imp_data = info.get("imprint_data") or {}
+
+        # Optional fresh red-LED left-trim & 7-segment EXIF decode on stitched imprint TIFFs
+        if kind == "tif" and _imprint is not None and (args.decode_imprints or not imp_data):
+            search_w = min(w, int(w * 0.36))
+            band = _imprint.locate_red_imprint_band(rgb_f32[:, :search_w, :])
+            if band is not None:
+                x_lo, x_hi = band
+                pad = max(12, int(round((x_hi - x_lo) * 0.28)))
+                strip = rgb_f32[int(h * 0.10) : int(h * 0.95), max(0, x_lo - pad) : min(w, x_hi + pad), :]
+                decoded = _imprint.read_f6_imprint(strip)
+                if decoded.field_count > 0:
+                    imp_data = {
+                        "shutter": decoded.shutter,
+                        "aperture": decoded.aperture,
+                        "ev_comp": decoded.ev_comp,
+                        "focal_length_mm": decoded.focal_length_mm,
+                        "capture_date": decoded.capture_date,
+                        "raw_text": decoded.raw_text,
+                        "exposure_override": decoded.exposure_override(),
+                    }
+                if crop_rect is not None:
+                    cx1 = max(0, x_lo - 48) / w
+                    crop_rect = (cx1, crop_rect[1], crop_rect[2], crop_rect[3])
+                if picture_rect is not None:
+                    px1 = max(picture_rect[0], min(picture_rect[2] - 0.05, (x_hi + 42) / w))
+                    picture_rect = (px1, picture_rect[1], picture_rect[2], picture_rect[3])
+
+        focal = args.focal if args.focal is not None else imp_data.get("focal_length_mm")
+        cfg_meta = MetadataConfig(
+            camera_make=args.camera_make,
+            camera_model=args.camera_model,
+            lens_make=args.lens_make,
+            lens_model=args.lens_model,
+            focal_length_mm=float(focal) if focal is not None else None,
+            film=args.film,
+            film_iso=int(args.iso) if args.iso else None,
+            format="35mm",
+            capture_roll=args.roll or os.path.basename(os.path.abspath(args.input_dir)),
+            capture_frame=fnum,
+            exposure_override=str(imp_data.get("exposure_override") or ""),
+            capture_date=str(imp_data.get("capture_date") or ""),
+        )
+        cfg_render = WorkspaceConfig(
+            process=ProcessConfig(
+                process_mode=ProcessMode.C41.value,
+                analysis_buffer=0.05,
+                analysis_rect=picture_rect,
+            ),
+            geometry=GeometryConfig(
+                rotation=0,
+                crop_from_auto=(crop_rect is None),
+                crop_rect=crop_rect,
+            ),
+            metadata=cfg_meta,
+        )
+
+        rendered = engine.process(rgb_f32, cfg_render, source_hash=f"headless_{fnum:03d}")
+        if fnum in portrait_ccw:
+            rendered = np.ascontiguousarray(np.rot90(rendered, 1))
+        elif fnum in portrait_cw:
+            rendered = np.ascontiguousarray(np.rot90(rendered, 3))
+
+        rh, rw = rendered.shape[:2]
+        if target_px > 0:
+            scale = math.sqrt(target_px / float(rh * rw))
+            new_w, new_h = max(1, round(rw * scale)), max(1, round(rh * scale))
+        else:
+            new_w, new_h = rw, rh
+
+        u8 = np.round(np.clip(rendered, 0.0, 1.0) * 255.0).astype(np.uint8)
+        pil_adobe = Image.fromarray(u8, mode="RGB")
+        if (new_w, new_h) != (rw, rh):
+            pil_adobe = pil_adobe.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        pil_srgb = ImageCms.applyTransform(pil_adobe, transform)
+
+        buf = io.BytesIO()
+        pil_srgb.save(buf, format="JPEG", quality=args.quality, subsampling=0, icc_profile=srgb_icc_bytes)
+        jpg_bytes = embed_metadata(buf.getvalue(), cfg_meta, source_exif=None)
+
+        prefix = args.prefix or args.roll or "Frame"
+        out_name = f"{prefix}_Frame{fnum:03d}.jpg"
+        out_path = os.path.join(out_dir, out_name)
+        with open(out_path, "wb") as f:
+            f.write(jpg_bytes)
+
+        # Build caption for optional contact sheet
+        parts = [f"F{fnum:02d}"]
+        if imp_data.get("shutter"):
+            parts.append(str(imp_data["shutter"]))
+        if imp_data.get("aperture") is not None:
+            parts.append(f"f/{float(imp_data['aperture']):g}")
+        elif "Lo" in str(imp_data.get("raw_text") or ""):
+            parts.append("Lo")
+        if imp_data.get("ev_comp") is not None:
+            ev = float(imp_data["ev_comp"])
+            parts.append("0.0ev" if abs(ev) < 1e-6 else f"{ev:+.1f}ev")
+        if focal is not None:
+            parts.append(f"{float(focal):g}mm")
+        cam_str = " ".join(p for p in (args.camera_make, args.camera_model) if p)
+        sub_parts = [p for p in (cam_str, args.film, f"ISO {args.iso}" if args.iso else "") if p]
+
+        rec = {
+            "frame": fnum,
+            "path": os.path.abspath(out_path),
+            "width": new_w,
+            "height": new_h,
+            "mp": round((new_w * new_h) / 1e6, 2),
+            "aspect": round(max(new_w, new_h) / max(1, min(new_w, new_h)), 3),
+            "exif": imp_data,
+            "caption_line1": " · ".join(parts),
+            "caption_line2": " · ".join(sub_parts),
+        }
+        exported.append(rec)
+        _log(f"[export] {out_name} {new_w}x{new_h} ({rec['mp']:.2f}MP) | {rec['caption_line1']}")
+
+    contact_sheet_path = None
+    if args.contact_sheet:
+        contact_sheet_path = (
+            os.path.join(out_dir, f"{args.prefix or args.roll or 'Roll'}_ContactSheet_EXIF.jpg")
+            if args.contact_sheet == "auto"
+            else args.contact_sheet
+        )
+        hdr_parts = [p for p in (f"{args.camera_make} {args.camera_model}".strip().upper(), args.film.upper(), f"{float(args.focal):g}mm" if args.focal else "", f"{len(exported)}-FRAME CONTACT SHEET") if p]
+        _build_contact_sheet(
+            exported,
+            contact_sheet_path,
+            title=" · ".join(hdr_parts),
+            subtitle="NegPy Headless Scan · Lento Dock 35 + Sony A7CR",
+        )
+
+    _emit(
+        {
+            "ok": True,
+            "output_dir": os.path.abspath(out_dir),
+            "count": len(exported),
+            "contact_sheet": os.path.abspath(contact_sheet_path) if contact_sheet_path else None,
+            "frames": [{k: v for k, v in r.items() if not k.startswith("caption_")} for r in exported],
+        }
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="headless_scan.py", description="JSON-first headless film scanning CLI for NegPy.")
+    p.add_argument("--port", default=None, help="Explicit light/dock serial port (default: auto-discover)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Probe camera and Lento Dock status as JSON")
+
+    pr = sub.add_parser("preview", help="Grab live-view JPEG and local CV metrics")
+    pr.add_argument("--out", required=True, help="Output JPEG path")
+    pr.add_argument("--r", type=int, default=180)
+    pr.add_argument("--g", type=int, default=180)
+    pr.add_argument("--b", type=int, default=180)
+
+    jg = sub.add_parser("jog", help="Move film by signed mm via Lento Dock JOG")
+    jg.add_argument("--mm", type=float, required=True, help="Signed millimeters (+ forward, - back)")
+    jg.add_argument("--preview", default=None, help="Optional JPEG path to grab live view after jogging")
+    jg.add_argument("--r", type=int, default=180)
+    jg.add_argument("--g", type=int, default=180)
+    jg.add_argument("--b", type=int, default=180)
+
+    sub.add_parser("eject", help="Eject film strip from the Lento Dock")
+
+    cal = sub.add_parser("calibrate", help="Calibrate RGB levels and shutter on clear film base")
+    cal.add_argument("--out-preset", default=None, help="Save calibrated JSON preset to this path")
+    cal.add_argument("--preview", default=None, help="Save preview JPEG with clear-base ROI overlay")
+    cal.add_argument("--auto-base", action="store_true", help="Auto-detect clear film base ROI")
+    cal.add_argument("--roi", default=None, help="Explicit normalized ROI x,y,w,h")
+    cal.add_argument("--iso", default="100")
+    cal.add_argument("--aperture", default="8")
+
+    st = sub.add_parser("strip", help="Scan a whole strip unattended with uncertain-frame flagging")
+    st.add_argument("--out", required=True, help="Output folder for captures and scan_report.json")
+    st.add_argument("--roll", default="Roll", help="Roll prefix for filenames")
+    st.add_argument("--preset", default=None, help="Calibrated JSON preset from `calibrate`")
+    st.add_argument("--r", type=int, default=162)
+    st.add_argument("--g", type=int, default=244)
+    st.add_argument("--b", type=int, default=74)
+    st.add_argument("--shutter", default="1/4")
+    st.add_argument("--iso", default="100")
+    st.add_argument("--aperture", default="8")
+    st.add_argument("--start-frame", type=int, default=1)
+    st.add_argument("--imprint", action="store_true", help="Enable inter-frame data imprint stitch + EXIF decode")
+    st.add_argument("--review-sheet", default="auto", help="Path for quick thumbnail sheet ('auto' or '')")
+
+    osh = sub.add_parser("orient-sheet", help="Render quick thumbnail or CCW90/CW90 orientation-check sheet")
+    osh.add_argument("--in", dest="input_dir", required=True, help="Folder of scanned TIFFs or RGB triplets")
+    osh.add_argument("--out", required=True, help="Output JPEG path")
+    osh.add_argument("--frames", default=None, help="Comma-separated frame numbers to include")
+    osh.add_argument("--test-rotations", action="store_true", help="Show CCW90 vs CW90 side by side")
+
+    ex = sub.add_parser("export", help="Render scanned frames via DarkroomEngine, stamp EXIF, and build contact sheet")
+    ex.add_argument("--in", dest="input_dir", required=True, help="Folder of scanned TIFFs or RGB triplets")
+    ex.add_argument("--out", default=None, help="Output JPEG folder (default: <in>/exports)")
+    ex.add_argument("--prefix", default=None, help="Output filename prefix")
+    ex.add_argument("--roll", default="")
+    ex.add_argument("--mp", type=float, default=12.0, help="Target megapixels (0 = native resolution)")
+    ex.add_argument("--quality", type=int, default=94)
+    ex.add_argument("--camera-make", default="")
+    ex.add_argument("--camera-model", default="")
+    ex.add_argument("--lens-make", default="")
+    ex.add_argument("--lens-model", default="")
+    ex.add_argument("--focal", type=float, default=None, help="Override focal length in mm")
+    ex.add_argument("--film", default="")
+    ex.add_argument("--iso", type=int, default=None)
+    ex.add_argument("--portraits", default=None, help="Comma-separated frame numbers to rotate CCW 90 deg")
+    ex.add_argument("--portrait-cw", default=None, help="Comma-separated frame numbers to rotate CW 90 deg")
+    ex.add_argument("--decode-imprints", action="store_true", help="Re-run red-LED left-trim and F6 7-segment EXIF decode")
+    ex.add_argument("--contact-sheet", default="auto", help="Contact sheet path ('auto' or '')")
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "status": cmd_status,
+        "preview": cmd_preview,
+        "jog": cmd_jog,
+        "eject": cmd_eject,
+        "calibrate": cmd_calibrate,
+        "strip": cmd_strip,
+        "orient-sheet": cmd_orient_sheet,
+        "export": cmd_export,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
