@@ -50,10 +50,20 @@ def _open_light(port: Optional[str] = None):
 
 
 def _open_camera():
+    import subprocess as _sp
     from negpy.infrastructure.capture.gphoto import GphotoCamera
 
     cam = GphotoCamera()
-    cam.open()
+    try:
+        cam.open()
+    except Exception as exc:
+        if sys.platform == "darwin" and "-53" in str(exc):
+            _sp.run(["killall", "-9", "ptpcamerad"], capture_output=True)
+            time.sleep(0.25)
+            cam = GphotoCamera()
+            cam.open()
+        else:
+            raise
     return cam
 
 
@@ -90,7 +100,7 @@ def _analyze_preview_bgr(bgr: np.ndarray) -> dict[str, Any]:
     find_f6 = getattr(_align, "find_f6_imprint_in_band", None)
     if find_f6 is not None:
         try:
-            x_f6 = find_f6(bgr)
+            x_f6 = find_f6(bgr, 0, bgr.shape[1])
             if x_f6 is not None:
                 metrics["f6_imprint_x_px"] = round(float(x_f6), 1)
                 metrics["f6_imprint_x_norm"] = round(float(x_f6) / max(1, bgr.shape[1]), 4)
@@ -278,7 +288,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 roi_tuple = (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
 
         settings = cam.read_settings()
-        candidates = scan_ladder(settings.get("shutter_choices") or ())
+        shutter_opts = [opt["label"] for opt in (settings.get("shutter") or {}).get("options", []) if isinstance(opt, dict) and opt.get("label")]
+        candidates = scan_ladder(shutter_opts)
         start_levels, start_shutter = normalize_start_point(args.iso, args.aperture, candidates=candidates)
 
         cal = CalibrationService(light, cam, linear_demosaic)
@@ -291,7 +302,7 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 start_levels=start_levels,
                 start_shutter=start_shutter,
                 candidates=candidates,
-                progress=lambda msg: _log(f"[cal] {msg}"),
+                progress=lambda frac, msg: _log(f"[cal {int(round(frac * 100)):3d}%] {msg}"),
                 single_capture=single_capture,
             )
 
@@ -352,7 +363,12 @@ def _load_preset(path: Optional[str], args: argparse.Namespace) -> dict[str, Any
 
 
 def cmd_strip(args: argparse.Namespace) -> int:
+    import subprocess as _sp
     from negpy.desktop.workers.capture_worker import CaptureRequest, CaptureWorker
+
+    if sys.platform == "darwin":
+        _sp.run(["killall", "-9", "ptpcamerad"], capture_output=True)
+        time.sleep(0.2)
 
     os.makedirs(args.out, exist_ok=True)
     preset = _load_preset(args.preset, args)
@@ -417,7 +433,7 @@ def cmd_strip(args: argparse.Namespace) -> int:
     req_kwargs: dict[str, Any] = {
         "roll_name": args.roll,
         "frame_number": args.start_frame,
-        "output_dir": os.path.abspath(args.out),
+        "output_folder": os.path.abspath(args.out),
         "levels": levels,
         "shutters": shutters,
         "iso": str(preset.get("iso") or ""),
