@@ -182,3 +182,128 @@ def test_headless_scan_bw_mode_and_mixed_lens_per_frame_focal_length(tmp_path: P
     assert ex2["Exif"][piexif.ExifIFD.LensModel] == b"50mm"
     assert ex1["Exif"][piexif.ExifIFD.FocalLength] == (35, 1)
     assert ex2["Exif"][piexif.ExifIFD.FocalLength] == (50, 1)
+
+
+def test_headless_scan_calibration_preset_library_roundtrip(tmp_path: Path):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "headless_scan.py"
+    lib_path = tmp_path / "capture_calibrations.json"
+
+    # Save two presets with distinct stock/camera/light metadata
+    p1 = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "presets",
+            "--library",
+            str(lib_path),
+            "save",
+            "--stock",
+            "Kodak Portra 800",
+            "--mode",
+            "c41",
+            "--camera",
+            "Sony ILCE-7CR",
+            "--light",
+            "Lento Dock 35",
+            "--light-fw",
+            "1.0.264",
+            "--r",
+            "201",
+            "--g",
+            "249",
+            "--b",
+            "80",
+            "--shutter",
+            "1/4",
+            "--iso",
+            "100",
+            "--aperture",
+            "8",
+            "--notes",
+            "Test Portra 800",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    d1 = json.loads(p1.stdout)
+    assert d1["ok"] is True
+    assert d1["name"] == "Kodak Portra 800 (Sony ILCE-7CR + Lento Dock 35)"
+    assert d1["preset"]["camera"] == "Sony ILCE-7CR"
+    assert d1["preset"]["light"] == "Lento Dock 35"
+    assert d1["preset"]["light_firmware"] == "1.0.264"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "presets",
+            "--library",
+            str(lib_path),
+            "save",
+            "--stock",
+            "Ilford HP5 Plus 400",
+            "--mode",
+            "bw",
+            "--camera",
+            "Fujifilm X-T5",
+            "--light",
+            "Scanlight v4",
+            "--w",
+            "180",
+            "--shutter",
+            "1/15",
+            "--iso",
+            "125",
+            "--aperture",
+            "8",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    # Filter list by stock, camera, light
+    ls_portra = json.loads(
+        subprocess.run(
+            [sys.executable, str(script), "presets", "--library", str(lib_path), "list", "--stock", "portra", "--light", "lento"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ls_portra["count"] == 1
+    assert ls_portra["presets"][0]["r"] == 201
+
+    # Case-insensitive show lookup
+    sh = json.loads(
+        subprocess.run(
+            [sys.executable, str(script), "presets", "--library", str(lib_path), "show", "--name", "kodak portra 800 (sony ilce-7cr + lento dock 35)"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert sh["ok"] is True
+    assert sh["preset"]["shutter_r"] == "1/4"
+
+    # Delete preset
+    dl = json.loads(
+        subprocess.run(
+            [sys.executable, str(script), "presets", "--library", str(lib_path), "delete", "--name", d1["name"]],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert dl["ok"] is True
+    ls_all = json.loads(
+        subprocess.run(
+            [sys.executable, str(script), "presets", "--library", str(lib_path), "list"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ls_all["count"] == 1
+

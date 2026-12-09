@@ -13,6 +13,7 @@ modules (`negpy.services.capture.align`, `negpy.services.capture.imprint`).
 from __future__ import annotations
 
 import argparse
+import datetime
 import glob
 import io
 import json
@@ -320,6 +321,209 @@ def cmd_goto(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Persistent Calibration Library (~Documents/NegPy/capture_calibrations.json)
+# ---------------------------------------------------------------------------
+
+
+def default_calibrations_path() -> str:
+    """Return path to NegPy's persistent headless calibration preset library."""
+    env_path = os.environ.get("NEGPY_CALIBRATIONS_PATH")
+    if env_path:
+        return os.path.abspath(os.path.expanduser(env_path))
+    try:
+        from negpy.kernel.system.config import APP_CONFIG
+
+        base_dir = os.path.dirname(os.path.abspath(APP_CONFIG.settings_db_path))
+    except Exception:
+        base_dir = os.path.expanduser("~/Documents/NegPy")
+    return os.path.join(base_dir, "capture_calibrations.json")
+
+
+def load_calibration_library(path: Optional[str] = None) -> dict[str, dict[str, Any]]:
+    lib_path = path or default_calibrations_path()
+    if not os.path.exists(lib_path):
+        return {}
+    with open(lib_path, encoding="utf-8") as f:
+        raw = json.load(f)
+    if isinstance(raw, dict) and isinstance(raw.get("calibrations"), dict):
+        return {str(k): dict(v) for k, v in raw["calibrations"].items() if isinstance(v, dict)}
+    return {}
+
+
+def save_calibration_library(entries: dict[str, dict[str, Any]], path: Optional[str] = None) -> str:
+    lib_path = os.path.abspath(path or default_calibrations_path())
+    os.makedirs(os.path.dirname(lib_path), exist_ok=True)
+    payload = {
+        "version": 1,
+        "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "calibrations": dict(sorted(entries.items(), key=lambda kv: kv[0].lower())),
+    }
+    tmp = lib_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp, lib_path)
+    return lib_path
+
+
+def _sync_to_ui_preset_store(name: str, entry: dict[str, Any]) -> bool:
+    """Mirror a saved calibration into NegPy desktop UI's `PresetStore` (`scanlight_presets`)."""
+    try:
+        from negpy.infrastructure.storage.repository import StorageRepository
+        from negpy.kernel.system.config import APP_CONFIG
+        from negpy.services.capture.presets import PresetStore, ScanlightPreset
+
+        repo = StorageRepository(APP_CONFIG.edits_db_path, APP_CONFIG.settings_db_path)
+        store = PresetStore(repo)
+        preset = ScanlightPreset(
+            r_level=int(entry.get("r", 0)),
+            g_level=int(entry.get("g", 0)),
+            b_level=int(entry.get("b", 0)),
+            w_level=int(entry.get("w", 0)),
+            shutter_r=str(entry.get("shutter_r") or entry.get("shutter") or ""),
+            shutter_g=str(entry.get("shutter_g") or entry.get("shutter") or ""),
+            shutter_b=str(entry.get("shutter_b") or entry.get("shutter") or ""),
+            iso=str(entry.get("iso") or ""),
+            aperture=str(entry.get("aperture") or ""),
+            single_capture=bool(entry.get("single_capture", False)),
+        )
+        store.save(name, preset)
+        return True
+    except Exception as exc:
+        _log(f"[warn] Could not sync preset '{name}' to NegPy UI PresetStore: {exc}")
+        return False
+
+
+def _delete_from_ui_preset_store(name: str) -> bool:
+    try:
+        from negpy.infrastructure.storage.repository import StorageRepository
+        from negpy.kernel.system.config import APP_CONFIG
+        from negpy.services.capture.presets import PresetStore
+
+        repo = StorageRepository(APP_CONFIG.edits_db_path, APP_CONFIG.settings_db_path)
+        PresetStore(repo).delete(name)
+        return True
+    except Exception:
+        return False
+
+
+def _auto_preset_name(stock: str, camera: str, light: str) -> str:
+    stock_clean = stock.strip() or "Film Stock"
+    rig_parts = [p.strip() for p in (camera, light) if p and p.strip()]
+    return f"{stock_clean} ({' + '.join(rig_parts)})" if rig_parts else stock_clean
+
+
+def save_calibration_entry(
+    name: str,
+    entry: dict[str, Any],
+    *,
+    library_path: Optional[str] = None,
+    sync_ui: bool = True,
+) -> tuple[str, bool]:
+    """Save one richly annotated calibration entry to the JSON library (and optionally NegPy UI)."""
+    entries = load_calibration_library(library_path)
+    normalized = dict(entry)
+    normalized["name"] = name
+    normalized.setdefault("calibrated_at", datetime.date.today().isoformat())
+    entries[name] = normalized
+    saved_path = save_calibration_library(entries, library_path)
+    ui_synced = False
+    if sync_ui and library_path is None and not os.environ.get("NEGPY_CALIBRATIONS_PATH"):
+        ui_synced = _sync_to_ui_preset_store(name, normalized)
+    return saved_path, ui_synced
+
+
+def find_calibration_entry(name: str, *, library_path: Optional[str] = None) -> Optional[dict[str, Any]]:
+    entries = load_calibration_library(library_path)
+    if name in entries:
+        return entries[name]
+    lower = name.strip().lower()
+    for k, v in entries.items():
+        if k.strip().lower() == lower:
+            return v
+    return None
+
+
+def cmd_presets(args: argparse.Namespace) -> int:
+    lib_path = getattr(args, "library", None)
+    action = args.preset_action
+    if action == "list":
+        entries = load_calibration_library(lib_path)
+        items = list(entries.values())
+        if args.stock:
+            q = args.stock.strip().lower()
+            items = [e for e in items if q in str(e.get("film_stock", "")).lower() or q in str(e.get("name", "")).lower()]
+        if args.camera:
+            q = args.camera.strip().lower()
+            items = [e for e in items if q in str(e.get("camera", "")).lower()]
+        if args.light:
+            q = args.light.strip().lower()
+            items = [e for e in items if q in str(e.get("light", "")).lower()]
+        if args.mode:
+            q = args.mode.strip().lower()
+            items = [e for e in items if str(e.get("mode", "")).lower() == q]
+        _emit({"ok": True, "library": os.path.abspath(lib_path or default_calibrations_path()), "count": len(items), "presets": items})
+        return 0
+
+    if action == "show":
+        entry = find_calibration_entry(args.name, library_path=lib_path)
+        if entry is None:
+            _emit({"ok": False, "error": f"Preset not found: {args.name}"})
+            return 1
+        _emit({"ok": True, "preset": entry})
+        return 0
+
+    if action == "delete":
+        entries = load_calibration_library(lib_path)
+        target_key = next((k for k in entries if k == args.name or k.strip().lower() == args.name.strip().lower()), None)
+        if target_key is None:
+            _emit({"ok": False, "error": f"Preset not found: {args.name}"})
+            return 1
+        del entries[target_key]
+        saved_path = save_calibration_library(entries, lib_path)
+        ui_deleted = False
+        if not args.no_ui_sync and lib_path is None and not os.environ.get("NEGPY_CALIBRATIONS_PATH"):
+            ui_deleted = _delete_from_ui_preset_store(target_key)
+        _emit({"ok": True, "deleted": target_key, "library": saved_path, "ui_synced": ui_deleted})
+        return 0
+
+    if action == "save":
+        base: dict[str, Any] = {}
+        if args.from_file:
+            with open(args.from_file, encoding="utf-8") as f:
+                base = json.load(f)
+        mode = args.mode or base.get("mode", "c41")
+        shutter = args.shutter or base.get("shutter_r") or base.get("shutter") or ""
+        entry: dict[str, Any] = {
+            **base,
+            "film_stock": args.stock or base.get("film_stock", ""),
+            "mode": mode,
+            "format": args.format or base.get("format", "35mm"),
+            "camera": args.camera or base.get("camera", ""),
+            "scanning_lens": args.scanning_lens if args.scanning_lens is not None else base.get("scanning_lens", ""),
+            "light": args.light or base.get("light", ""),
+            "light_firmware": args.light_fw if args.light_fw is not None else base.get("light_firmware", ""),
+            "single_capture": bool(args.single_shot or base.get("single_capture", mode in ("bw", "e6"))),
+            "r": int(args.r) if args.r is not None else int(base.get("r", 0)),
+            "g": int(args.g) if args.g is not None else int(base.get("g", 0)),
+            "b": int(args.b) if args.b is not None else int(base.get("b", 0)),
+            "w": int(args.w) if args.w is not None else int(base.get("w", 0)),
+            "shutter_r": args.shutter_r or shutter or str(base.get("shutter_r", "")),
+            "shutter_g": args.shutter_g or shutter or str(base.get("shutter_g", "")),
+            "shutter_b": args.shutter_b or shutter or str(base.get("shutter_b", "")),
+            "iso": args.iso or str(base.get("iso", "")),
+            "aperture": args.aperture if args.aperture is not None else str(base.get("aperture", "")),
+            "notes": args.notes if args.notes is not None else str(base.get("notes", "")),
+            "calibrated_at": args.date or str(base.get("calibrated_at") or datetime.date.today().isoformat()),
+        }
+        name = args.name or _auto_preset_name(entry["film_stock"], entry["camera"], entry["light"])
+        saved_path, ui_synced = save_calibration_entry(name, entry, library_path=lib_path, sync_ui=not args.no_ui_sync)
+        _emit({"ok": True, "name": name, "library": saved_path, "ui_synced": ui_synced, "preset": {**entry, "name": name}})
+        return 0
+
+    raise ValueError(f"Unknown presets action: {action}")
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: calibrate
 # ---------------------------------------------------------------------------
 
@@ -363,12 +567,24 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 single_capture=single_capture,
             )
 
-        preset = {
+        light_name, _has_rgb, _has_ir = light.describe()
+        light_fw = str(getattr(light, "firmware_version", "") or getattr(light, "fw_version", "") or "")
+        dock_fmt = str(light.dock_format()) if hasattr(light, "dock_format") else "35mm"
+        cam_model = str(getattr(cam, "model", "") or "")
+
+        preset: dict[str, Any] = {
+            "film_stock": str(getattr(args, "stock", "") or ""),
             "mode": args.mode,
+            "format": dock_fmt or "35mm",
+            "camera": cam_model,
+            "scanning_lens": str(getattr(args, "scanning_lens", "") or ""),
+            "light": light_name,
+            "light_firmware": light_fw,
             "single_capture": single_capture,
             "r": int(res.channels["R"].level),
             "g": int(res.channels["G"].level),
             "b": int(res.channels["B"].level),
+            "w": 0,
             "shutter_r": res.channels["R"].shutter,
             "shutter_g": res.channels["G"].shutter,
             "shutter_b": res.channels["B"].shutter,
@@ -377,12 +593,29 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
             "roi": list(roi_tuple),
             "clip_fraction": {k: round(float(v.clip_fraction), 5) for k, v in res.channels.items()},
             "spread_stops": round(float(res.spread_stops), 3),
+            "calibrated_at": datetime.date.today().isoformat(),
+            "notes": str(getattr(args, "notes", "") or ""),
         }
         if args.out_preset:
             os.makedirs(os.path.dirname(os.path.abspath(args.out_preset)), exist_ok=True)
             with open(args.out_preset, "w", encoding="utf-8") as f:
                 json.dump(preset, f, indent=2)
             preset["preset_path"] = os.path.abspath(args.out_preset)
+        if getattr(args, "save_preset", None):
+            save_name = (
+                _auto_preset_name(preset["film_stock"], cam_model, light_name)
+                if args.save_preset == "auto"
+                else str(args.save_preset)
+            )
+            lib_path, ui_synced = save_calibration_entry(
+                save_name,
+                preset,
+                library_path=getattr(args, "library", None),
+                sync_ui=not bool(getattr(args, "no_ui_sync", False)),
+            )
+            preset["saved_preset_name"] = save_name
+            preset["library"] = lib_path
+            preset["ui_synced"] = ui_synced
         if preview_metrics:
             preset["preview"] = preview_metrics
         _emit({"ok": True, **preset})
@@ -403,8 +636,13 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
 
 def _load_preset(path: Optional[str], args: argparse.Namespace) -> dict[str, Any]:
     if path:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        saved = find_calibration_entry(path, library_path=getattr(args, "library", None))
+        if saved is not None:
+            return saved
+        raise FileNotFoundError(f"Calibration preset not found as file or saved library entry: {path}")
     return {
         "mode": getattr(args, "mode", "c41"),
         "single_capture": bool(getattr(args, "single_shot", False) or getattr(args, "mode", "c41") in ("bw", "e6")),
@@ -969,6 +1207,12 @@ def build_parser() -> argparse.ArgumentParser:
     cal = sub.add_parser("calibrate", help="Calibrate RGB or white-light levels and shutter on clear film base")
     cal.add_argument("--mode", choices=("c41", "bw", "e6"), default="c41", help="Film process (bw/e6 auto-uses single-shot white light)")
     cal.add_argument("--single-shot", action="store_true", help="Solve for single-exposure combined R+G+B white light")
+    cal.add_argument("--stock", default="", help="Film stock label to record (e.g. 'Kodak Portra 800')")
+    cal.add_argument("--scanning-lens", default="", help="Optional macro scanning lens label (e.g. 'Sigma 70mm f/2.8 Macro')")
+    cal.add_argument("--notes", default="", help="Optional freeform calibration notes")
+    cal.add_argument("--save-preset", default=None, help="Save into NegPy calibration library under this name (or 'auto')")
+    cal.add_argument("--library", default=None, help="Override calibration library JSON path")
+    cal.add_argument("--no-ui-sync", action="store_true", help="Do not mirror saved preset into NegPy UI PresetStore")
     cal.add_argument("--out-preset", default=None, help="Save calibrated JSON preset to this path")
     cal.add_argument("--preview", default=None, help="Save preview JPEG with clear-base ROI overlay")
     cal.add_argument("--auto-base", action="store_true", help="Auto-detect clear film base ROI")
@@ -976,10 +1220,53 @@ def build_parser() -> argparse.ArgumentParser:
     cal.add_argument("--iso", default="100")
     cal.add_argument("--aperture", default="8")
 
+    ps = sub.add_parser("presets", help="Manage persistent film-base calibration presets (camera + stock + light)")
+    ps.add_argument("--library", default=None, help="Override calibration library JSON path")
+    ps_sub = ps.add_subparsers(dest="preset_action", required=True)
+
+    ps_ls = ps_sub.add_parser("list", help="List saved calibration presets")
+    ps_ls.add_argument("--stock", default=None, help="Filter by film stock substring")
+    ps_ls.add_argument("--camera", default=None, help="Filter by camera substring")
+    ps_ls.add_argument("--light", default=None, help="Filter by light source substring")
+    ps_ls.add_argument("--mode", choices=("c41", "bw", "e6"), default=None)
+
+    ps_sh = ps_sub.add_parser("show", help="Show one saved calibration preset")
+    ps_sh.add_argument("--name", required=True)
+
+    ps_sv = ps_sub.add_parser("save", help="Save or update a calibration preset (and sync to NegPy UI)")
+    ps_sv.add_argument("--name", default=None, help="Preset name (default: '<stock> (<camera> + <light>)')")
+    ps_sv.add_argument("--from-file", default=None, help="Load numeric calibration values from an existing preset JSON")
+    ps_sv.add_argument("--stock", default="", help="Film stock name (e.g. 'Kodak Portra 800')")
+    ps_sv.add_argument("--mode", choices=("c41", "bw", "e6"), default=None)
+    ps_sv.add_argument("--format", default=None, help="Film format (default: 35mm)")
+    ps_sv.add_argument("--camera", default="", help="Scanning camera body (e.g. 'Sony ILCE-7CR')")
+    ps_sv.add_argument("--scanning-lens", default=None, help="Scanning macro lens")
+    ps_sv.add_argument("--light", default="", help="Light source / dock (e.g. 'Lento Dock 35')")
+    ps_sv.add_argument("--light-fw", default=None, help="Light firmware version (e.g. '1.0.264')")
+    ps_sv.add_argument("--single-shot", action="store_true")
+    ps_sv.add_argument("--r", type=int, default=None)
+    ps_sv.add_argument("--g", type=int, default=None)
+    ps_sv.add_argument("--b", type=int, default=None)
+    ps_sv.add_argument("--w", type=int, default=None)
+    ps_sv.add_argument("--shutter", default=None)
+    ps_sv.add_argument("--shutter-r", default=None)
+    ps_sv.add_argument("--shutter-g", default=None)
+    ps_sv.add_argument("--shutter-b", default=None)
+    ps_sv.add_argument("--iso", default=None)
+    ps_sv.add_argument("--aperture", default=None)
+    ps_sv.add_argument("--notes", default=None)
+    ps_sv.add_argument("--date", default=None, help="Calibration date (YYYY-MM-DD)")
+    ps_sv.add_argument("--no-ui-sync", action="store_true")
+
+    ps_dl = ps_sub.add_parser("delete", help="Delete a saved calibration preset")
+    ps_dl.add_argument("--name", required=True)
+    ps_dl.add_argument("--no-ui-sync", action="store_true")
+
     st = sub.add_parser("strip", help="Scan a whole strip unattended with uncertain-frame flagging")
     st.add_argument("--out", required=True, help="Output folder for captures and scan_report.json")
     st.add_argument("--roll", default="Roll", help="Roll prefix for filenames")
-    st.add_argument("--preset", default=None, help="Calibrated JSON preset from `calibrate`")
+    st.add_argument("--preset", default=None, help="Calibrated JSON preset path OR saved calibration library name")
+    st.add_argument("--library", default=None, help="Override calibration library JSON path")
     st.add_argument("--mode", choices=("c41", "bw", "e6"), default=None, help="Override process mode (bw/e6 uses single-shot white light)")
     st.add_argument("--single-shot", action="store_true", help="Shoot one combined R+G+B white-light exposure per frame")
     st.add_argument("--r", type=int, default=162)
@@ -1030,6 +1317,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "eject": cmd_eject,
         "goto": cmd_goto,
         "calibrate": cmd_calibrate,
+        "presets": cmd_presets,
         "strip": cmd_strip,
         "orient-sheet": cmd_orient_sheet,
         "export": cmd_export,
