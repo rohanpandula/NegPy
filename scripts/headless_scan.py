@@ -180,6 +180,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                 dock_info["format"] = str(light.dock_format())
             if hasattr(light, "strip_waiting"):
                 dock_info["strip_waiting"] = bool(light.strip_waiting())
+            if hasattr(light, "position_mm"):
+                dock_info["position_mm"] = light.position_mm()
             info["dock"] = dock_info
         finally:
             light.close()
@@ -259,6 +261,61 @@ def cmd_eject(args: argparse.Namespace) -> int:
         _emit({"ok": True, "ejected": True})
         return 0
     finally:
+        light.close()
+
+
+def cmd_goto(args: argparse.Namespace) -> int:
+    """Jump to a target frame (1-indexed), feeding a waiting strip first if needed."""
+    light = _open_light(args.port)
+    cam = None
+    try:
+        if hasattr(light, "take_control"):
+            light.take_control()
+        if getattr(light, "strip_waiting", lambda: False)() and not getattr(light, "film_present", lambda: True)():
+            light.insert_strip()
+        target = max(1, int(args.frame))
+        jumped = None
+        if hasattr(light, "goto_frame"):
+            try:
+                jumped = light.goto_frame(target)
+            except ValueError:
+                jumped = None
+        if jumped is None:
+            for _ in range(target - 1):
+                if light.advance_frame() is None:
+                    break
+        out: dict[str, Any] = {"ok": True, "frame": target, "position_mm": light.position_mm() if hasattr(light, "position_mm") else None}
+        if args.preview:
+            cam = _open_camera()
+            if args.white > 0:
+                light.set_color(w=args.white)
+                time.sleep(0.3)
+                cam.start_preview()
+                bgr, _seq = cam.wait_preview_frame(after_seq=-1, timeout=4.0)
+                if bgr is not None:
+                    _save_preview_jpeg(bgr, args.preview)
+                    out["preview"] = _analyze_preview_bgr(bgr)
+                    out["preview"]["preview_path"] = os.path.abspath(args.preview)
+            else:
+                _bgr, metrics = _grab_preview(cam, light, (args.r, args.g, args.b), out_path=args.preview)
+                out["preview"] = metrics
+        _emit(out)
+        return 0
+    finally:
+        if cam is not None:
+            cam.close()
+        if args.keep_light:
+            if args.white > 0:
+                light.set_color(w=args.white)
+            else:
+                light.set_color(args.r, args.g, args.b)
+            if hasattr(light, "_continuous"):
+                light._continuous = False
+        else:
+            try:
+                light.off()
+            except Exception:
+                pass
         light.close()
 
 
@@ -428,14 +485,22 @@ def cmd_strip(args: argparse.Namespace) -> int:
         worker.frame_uncertain.connect(_on_uncertain)
 
     mode = str(args.mode or preset.get("mode") or "c41").lower()
-    single_capture = bool(args.single_shot or preset.get("single_capture") or mode in ("bw", "e6"))
-    # On Lento Dock (no dedicated white LED), B&W/E-6 shoots R+G+B simultaneously in one exposure (`single_capture=True`).
+    use_white_led = mode in ("bw", "e6") and not args.single_shot
+    single_capture = bool(args.single_shot or (preset.get("single_capture") and not use_white_led))
+    # B&W and E-6 use the Lento Dock's dedicated broadband white LED (`EXPMODE BWHITE` + `IDLE 100`) via `white_mode=True`.
+    from negpy.infrastructure.capture.settings import WhiteCaptureMode
+
+    white_mode_enum = {"bw": WhiteCaptureMode.BW, "e6": WhiteCaptureMode.E6}.get(mode, WhiteCaptureMode.AUTO)
     req_kwargs: dict[str, Any] = {
         "roll_name": args.roll,
         "frame_number": args.start_frame,
         "output_folder": os.path.abspath(args.out),
         "levels": levels,
         "shutters": shutters,
+        "w_level": 255 if use_white_led else 0,
+        "shutter_w": str(preset.get("shutter_w") or shutters[0] or ""),
+        "white_mode": use_white_led,
+        "white_process_mode": white_mode_enum,
         "iso": str(preset.get("iso") or ""),
         "aperture": str(preset.get("aperture") or ""),
         "port": args.port or "",
@@ -892,6 +957,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("eject", help="Eject film strip from the Lento Dock")
 
+    gt = sub.add_parser("goto", help="Feed waiting strip and jump to a 1-indexed frame")
+    gt.add_argument("--frame", type=int, required=True, help="1-indexed frame number")
+    gt.add_argument("--preview", default=None, help="Optional JPEG path to grab live view on arrival")
+    gt.add_argument("--keep-light", action="store_true", help="Leave framing light lit for manual focus check")
+    gt.add_argument("--white", type=int, default=0, help="Use dedicated white LED (1-255) instead of RGB")
+    gt.add_argument("--r", type=int, default=35)
+    gt.add_argument("--g", type=int, default=35)
+    gt.add_argument("--b", type=int, default=35)
+
     cal = sub.add_parser("calibrate", help="Calibrate RGB or white-light levels and shutter on clear film base")
     cal.add_argument("--mode", choices=("c41", "bw", "e6"), default="c41", help="Film process (bw/e6 auto-uses single-shot white light)")
     cal.add_argument("--single-shot", action="store_true", help="Solve for single-exposure combined R+G+B white light")
@@ -954,6 +1028,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "preview": cmd_preview,
         "jog": cmd_jog,
         "eject": cmd_eject,
+        "goto": cmd_goto,
         "calibrate": cmd_calibrate,
         "strip": cmd_strip,
         "orient-sheet": cmd_orient_sheet,
