@@ -1606,18 +1606,25 @@ def cmd_export(args: argparse.Namespace) -> int:
             "crosstalk_process": process_mode,
         }
         if damped_b is not None:
-            proc_kwargs.update(
-                {
-                    "use_luma_average": True,
-                    "use_color_average": True,
-                    "locked_floors": damped_b.floors,
-                    "locked_ceils": damped_b.ceils,
-                    "film_base": roll_base_log,
-                }
-            )
-            if pooled_neutral_axis is not None:
-                proc_kwargs["use_cast_average"] = True
-                proc_kwargs["locked_neutral_axis"] = pooled_neutral_axis
+            if getattr(args, "lock_roll_wb", False):
+                proc_kwargs.update(
+                    {
+                        "use_luma_average": True,
+                        "use_color_average": True,
+                        "locked_floors": damped_b.floors,
+                        "locked_ceils": damped_b.ceils,
+                        "film_base": roll_base_log,
+                    }
+                )
+                if pooled_neutral_axis is not None:
+                    proc_kwargs["use_cast_average"] = True
+                    proc_kwargs["locked_neutral_axis"] = pooled_neutral_axis
+            elif roll_base_log is not None:
+                # Default on mixed-lighting rolls: anchor physical clear film base (manual_dmin)
+                # for consistent black borders while letting each scene's own lighting (daylight vs
+                # tungsten) balance naturally without cross-scene cast contamination.
+                proc_kwargs["manual_dmin"] = roll_base_log
+                proc_kwargs["film_base"] = roll_base_log
 
         def _make_cfg(d_val: float, c_val: float, m_val: float, y_val: float) -> WorkspaceConfig:
             return WorkspaceConfig(
@@ -1973,8 +1980,9 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--decode-imprints", action="store_true", help="Re-run red-LED trim and F6 7-segment EXIF decode")
     ex.add_argument("--flat", default="auto", help="Flat-field gain map: 'auto', station key, .npz/.tif path, or 'none'")
     ex.add_argument("--flat-library", default=None, help="Override station_flats.json path")
-    ex.add_argument("--no-roll-dmin", action="store_true", help="Disable roll-wide uniformity-filtered Dmin pooling and damped per-frame balance")
-    ex.add_argument("--roll-damp", type=float, default=0.35, help="Per-frame balance damping around roll Dmin baseline (0=locked roll, 1=independent)")
+    ex.add_argument("--no-roll-dmin", action="store_true", help="Disable roll-wide uniformity-filtered Dmin pooling")
+    ex.add_argument("--lock-roll-wb", action="store_true", help="Also lock damped roll-wide floors/neutral axis (for single-lighting rolls; omit on mixed daylight/tungsten rolls)")
+    ex.add_argument("--roll-damp", type=float, default=0.35, help="Per-frame balance damping when --lock-roll-wb is active (0=locked roll, 1=independent)")
     ex.add_argument("--grade", default=None, help="Optional two-tier roll_grade.json path (auto-discovered in <in>/roll_grade.json)")
     ex.add_argument("--crosstalk-profile", default=None, help="Stock 3x3 dye-crosstalk preset name from NegPy's CrosstalkProfiles")
     ex.add_argument("--crosstalk-strength", type=float, default=0.0, help="Dye-crosstalk unmix strength (0..1; defaults to 0.65 if profile set)")
